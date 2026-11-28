@@ -1,0 +1,21 @@
+# Send owl events to Vector with: --log-format vector --vector-addr 127.0.0.1:9000
+[sources.owl_socket]
+type = "socket"
+mode = "tcp"
+address = "0.0.0.0:9000"
+framing.method = "newline_delimited"
+decoding.codec = "json"
+
+[sinks.owl_events]
+type = "console"
+inputs = ["owl_socket"]
+target = "stdout"
+encoding.codec = "json"
+
+# Alternative to the socket source above: replace [sources.owl_socket] with
+# this file source and change the sink input to ["owl_file"].
+# [sources.owl_file]
+# type = "file"
+# include = ["/var/log/owl/events.jsonl"]
+# read_from = "beginning"
+# decoding.codec = "json"

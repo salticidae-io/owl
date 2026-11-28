@@ -1,0 +1,28 @@
+# syntax=docker/dockerfile:1
+
+FROM rust:1-bookworm AS builder
+WORKDIR /build
+
+# Cache dependency builds separately from application sources.
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir src && echo "fn main() {}" > src/main.rs \
+    && cargo build --release --locked \
+    && rm -rf src
+
+COPY src ./src
+RUN touch src/main.rs && cargo build --release --locked
+
+FROM debian:bookworm-slim
+RUN useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin owl \
+    && mkdir -p /data \
+    && chown owl:owl /data
+COPY --from=builder /build/target/release/owl /usr/local/bin/owl
+
+USER owl
+WORKDIR /data
+VOLUME ["/data"]
+ENV RUST_LOG=info
+EXPOSE 2222 3306
+
+ENTRYPOINT ["/usr/local/bin/owl"]
+CMD ["--listen", "0.0.0.0:2222", "--mysql-listen", "0.0.0.0:3306", "--host-key", "/data/owl_host_key", "--log-file", "/data/events.jsonl"]
