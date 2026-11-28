@@ -1,0 +1,118 @@
+# owl
+
+`owl` is a multi-service honeypot written in safe Rust (`#![forbid(unsafe_code)]`).
+It pretends to be an ordinary Ubuntu server and records everything attackers do
+as structured JSON events.
+
+## Services
+
+| Service | Default port | What it emulates |
+|---------|--------------|------------------|
+| SSH     | `2222`       | OpenSSH (`SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5`) with password and public-key auth, then an interactive fake Linux shell |
+| MariaDB | `3306`       | MariaDB 10.11 wire protocol (`mysql_native_password`, auth switch), with a fake catalog (`wordpress`, `shop`, `mysql`, `information_schema`, ...) |
+| HTTP    | `8080`       | nginx or Apache persona, bait routes (`/wp-login.php`, `/phpmyadmin/`, `/.git/config`, ...) and ACME HTTP-01 challenges |
+| HTTPS   | `8443`       | Same persona over TLS, using a self-signed, file-based, or Let's Encrypt certificate |
+
+### Fake Linux environment
+
+After an SSH login the attacker gets a shell with an in-memory filesystem
+(`/etc/passwd`, `/proc/cpuinfo`, `/home/<user>`, `/var/log`, MariaDB and web
+server configs, ...) and a process table. Supported commands include `ls`, `cd`,
+`pwd`, `cat`, `echo`, `whoami`, `id`, `uname`, `hostname`, `ps`, `uptime`, `w`,
+`free`, `df`, `ifconfig`/`ip`, `env`, `history`, `mkdir`, `touch`, `rm`,
+`wget`/`curl` (fake), `sudo`, `clear` and `exit`, as well as `;`, `&&`, `|`
+and `>` redirection. Changes only exist for that session.
+
+### Authentication policy
+
+Public keys are always accepted and their fingerprints logged. Passwords from a
+built-in weak-password list are accepted immediately. Any other password is
+accepted after three failed attempts from the same IP address. MariaDB uses the
+same policy and logs a password whenever it can recover it from the native
+password scramble.
+
+## Building
+
+```sh
+cargo build --release
+./target/release/owl --help
+```
+
+Cryptography uses `ring` (through `russh` and `rustls`); `aws-lc-rs` is not used.
+
+## Usage
+
+```sh
+RUST_LOG=info ./target/release/owl --hostname web01 --log-file events.jsonl
+```
+
+### Options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--listen ADDR:PORT` | `0.0.0.0:2222` | SSH listener |
+| `--host-key PATH` | `owl_host_key` | SSH host key; an Ed25519 key is generated if the file is missing |
+| `--hostname NAME` | `ubuntu` | Hostname shown in the fake system |
+| `--mysql-listen ADDR:PORT` | `0.0.0.0:3306` | MariaDB listener |
+| `--no-mysql` | | Disable MariaDB |
+| `--http-listen ADDR:PORT` | `0.0.0.0:8080` | HTTP listener |
+| `--https-listen ADDR:PORT` | `0.0.0.0:8443` | HTTPS listener |
+| `--no-http` / `--no-https` | | Disable the HTTP or HTTPS listener |
+| `--web-server nginx\|apache` | `nginx` | Web server persona |
+| `--tls-mode self-signed\|file\|acme` | `self-signed` | Where the HTTPS certificate comes from |
+| `--tls-cert PATH` / `--tls-key PATH` | | PEM certificate chain and key (required for `file`) |
+| `--acme-domain DOMAIN` | | Domain to request from ACME (repeatable) |
+| `--acme-ip IP` | | IP address to request from ACME (repeatable) |
+| `--acme-email EMAIL` | | ACME account contact |
+| `--acme-directory production\|staging\|URL` | `production` | Let's Encrypt environment or a custom `https://` directory |
+| `--acme-cache DIR` | `acme-cache` | Account credentials and issued certificates |
+| `--acme-profile PROFILE` | `shortlived` if IPs are requested | ACME certificate profile |
+| `--log-file PATH` | stderr | Event log destination |
+| `--log-format legacy\|vector` | `legacy` | Event JSON schema |
+| `--vector-addr HOST:PORT` | | Also stream Vector events over TCP |
+
+### TLS certificates
+
+- **self-signed**: generated at startup for the hostname and any configured identifiers.
+- **file**: `--tls-mode file --tls-cert fullchain.pem --tls-key privkey.pem`.
+- **acme**: issued on demand from Let's Encrypt through HTTP-01, for domains
+  (`--acme-domain`) and/or IP addresses (`--acme-ip`). A self-signed certificate
+  is served until issuance finishes. Certificates are cached and renewed
+  automatically when less than a third of their lifetime remains. The HTTP
+  listener must be reachable on public port 80 (for example, by forwarding
+  80 to 8080).
+
+```sh
+owl --tls-mode acme --acme-domain honeypot.example.com --acme-email ops@example.com \
+    --acme-directory staging
+```
+
+## Event logging
+
+Each event is a single JSON line (`connect`, auth attempts, shell commands,
+`mysql_query`, `http_request`, disconnects, ...). `--log-format vector` emits a
+schema meant for [Vector](https://vector.dev) with RFC 3339 `timestamp`,
+`message`, `host`, `service`, `event_type`, `src_ip`, `src_port`, `username`,
+and structured authentication fields. See [`vector.toml`](vector.toml) for an
+example Vector configuration that reads events from either the TCP socket or the
+log file.
+
+## Docker
+
+```sh
+docker build -t owl .
+docker run -p 22:2222 -p 3306:3306 -p 80:8080 -p 443:8443 -v owl-data:/data owl
+```
+
+The container runs as an unprivileged user and stores the host key, ACME cache
+and `events.jsonl` in the `/data` volume. Arguments after the image name replace
+the default command, so pass every option you need.
+
+## Disclaimer
+
+`owl` is meant for research and threat intelligence. Run it on isolated hosts,
+and make sure you are allowed to collect the data it records where you deploy it.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
