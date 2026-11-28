@@ -1,3 +1,4 @@
+use crate::config::WebServer;
 use crate::fs::{Entry, FakeFs};
 use crate::procs;
 
@@ -27,6 +28,7 @@ pub struct Shell {
     cwd: String,
     username: String,
     hostname: String,
+    web_server: WebServer,
     home: String,
     env: Vec<(String, String)>,
     history: Vec<String>,
@@ -36,7 +38,11 @@ pub struct Shell {
 }
 
 impl Shell {
-    pub fn new(username: impl Into<String>, hostname: impl Into<String>) -> Self {
+    pub fn new_with_web_server(
+        username: impl Into<String>,
+        hostname: impl Into<String>,
+        web_server: WebServer,
+    ) -> Self {
         let username = username.into();
         let hostname = hostname.into();
         let home = if username == "root" {
@@ -44,7 +50,7 @@ impl Shell {
         } else {
             format!("/home/{username}")
         };
-        let mut fs = FakeFs::default();
+        let mut fs = FakeFs::for_web_server(web_server);
         let _ = fs.write("/etc/hostname", format!("{hostname}\n"));
         if username != "root" && username != "ubuntu" {
             let _ = fs.mkdir(&home);
@@ -54,6 +60,7 @@ impl Shell {
             cwd: home.clone(),
             username: username.clone(),
             hostname,
+            web_server,
             home: home.clone(),
             env: vec![
                 ("HOME".into(), home.clone()),
@@ -292,12 +299,12 @@ impl Shell {
             }
             "ps" => {
                 output.push_str(&if args.iter().any(|arg| arg == "-ef" || arg == "-e" || arg == "-f") {
-                    procs::ps_ef()
+                    procs::ps_ef_for(self.web_server)
                 } else {
-                    procs::ps_aux()
+                    procs::ps_aux_for(self.web_server)
                 });
             }
-            "top" => output.push_str(&format!("top - 08:31:02 up 12 days,  3:14,  1 user,  load average: 0.02, 0.04, 0.01\n{}", procs::ps_aux())),
+            "top" => output.push_str(&format!("top - 08:31:02 up 12 days,  3:14,  1 user,  load average: 0.02, 0.04, 0.01\n{}", procs::ps_aux_for(self.web_server))),
             "uptime" => output.push_str(" 08:31:02 up 12 days,  3:14,  1 user,  load average: 0.02, 0.04, 0.01\n"),
             "w" => output.push_str(" 08:31:02 up 12 days,  3:14,  1 user,  load average: 0.02, 0.04, 0.01\nUSER     TTY      FROM             LOGIN@   IDLE   JCPU   PCPU WHAT\nubuntu   pts/0    192.0.2.10       08:30    0.00s  0.02s  0.00s -bash\n"),
             "free" => output.push_str("               total        used        free      shared  buff/cache   available\nMem:         2048000      594000      712000        12000      742000     1430000\nSwap:              0           0           0\n"),
@@ -474,12 +481,13 @@ fn to_terminal_bytes(text: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::Shell;
+    use crate::config::WebServer;
 
     #[test]
     fn returns_fake_system_command_output() {
-        let mut shell = Shell::new("ubuntu", "ubuntu");
+        let mut shell = Shell::new_with_web_server("ubuntu", "ubuntu", WebServer::Nginx);
         assert_eq!(shell.run_line("whoami").text, "ubuntu\n");
-        let mut custom_shell = Shell::new("operator", "sandbox");
+        let mut custom_shell = Shell::new_with_web_server("operator", "sandbox", WebServer::Nginx);
         assert_eq!(custom_shell.run_line("pwd").text, "/home/operator\n");
         assert!(
             custom_shell
@@ -498,8 +506,21 @@ mod tests {
     }
 
     #[test]
+    fn configured_web_server_is_reflected_in_processes_and_filesystem() {
+        let mut apache = Shell::new_with_web_server("ubuntu", "web01", WebServer::Apache);
+        assert!(apache.run_line("ps aux").text.contains("/usr/sbin/apache2"));
+        assert!(
+            apache
+                .run_line("cat /etc/apache2/apache2.conf")
+                .text
+                .contains("ServerRoot")
+        );
+        assert!(!apache.run_line("ps aux").text.contains("nginx:"));
+    }
+
+    #[test]
     fn handles_line_editing_and_exit() {
-        let mut shell = Shell::new("ubuntu", "ubuntu");
+        let mut shell = Shell::new_with_web_server("ubuntu", "ubuntu", WebServer::Nginx);
         let (output, ended) = shell.handle_input(b"pwd\x1b[A\r");
         assert!(String::from_utf8_lossy(&output).contains("\r\n/home/ubuntu\r\n"));
         assert!(!ended);

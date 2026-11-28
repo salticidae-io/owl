@@ -1,3 +1,5 @@
+use crate::config::WebServer;
+
 #[derive(Debug, Clone)]
 pub struct Process {
     pub pid: u32,
@@ -7,8 +9,8 @@ pub struct Process {
     pub command: &'static str,
 }
 
-pub fn processes() -> Vec<Process> {
-    vec![
+pub fn processes_for(web_server: WebServer) -> Vec<Process> {
+    let mut processes = vec![
         Process {
             pid: 1,
             user: "root",
@@ -58,14 +60,25 @@ pub fn processes() -> Vec<Process> {
             mem: "2.1",
             command: "/usr/sbin/mariadbd",
         },
-    ]
+    ];
+    processes.push(Process {
+        pid: 905,
+        user: "root",
+        cpu: "0.1",
+        mem: "0.8",
+        command: match web_server {
+            WebServer::Nginx => "nginx: master process /usr/sbin/nginx -g daemon off;",
+            WebServer::Apache => "/usr/sbin/apache2 -k start",
+        },
+    });
+    processes
 }
 
-pub fn ps_aux() -> String {
+pub fn ps_aux_for(web_server: WebServer) -> String {
     let mut output = String::from(
         "USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND\n",
     );
-    for process in processes() {
+    for process in processes_for(web_server) {
         output.push_str(&format!(
             "{:<10} {:>5} {:>4} {:>4} {:>6} {:>5} {:<8} S    08:30   0:00 {}\n",
             process.user,
@@ -85,9 +98,9 @@ pub fn ps_aux() -> String {
     output
 }
 
-pub fn ps_ef() -> String {
+pub fn ps_ef_for(web_server: WebServer) -> String {
     let mut output = String::from("UID          PID    PPID  C STIME TTY          TIME CMD\n");
-    for process in processes() {
+    for process in processes_for(web_server) {
         let parent = match process.pid {
             1 => 0,
             642 => 1,
@@ -106,17 +119,32 @@ pub fn ps_ef() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{processes, ps_aux, ps_ef};
+    use super::{processes_for, ps_aux_for, ps_ef_for};
+    use crate::config::WebServer;
 
     #[test]
     fn process_views_have_expected_headers_and_services() {
-        assert!(ps_aux().contains("USER         PID"));
-        assert!(ps_ef().contains("sshd -D"));
-        assert!(processes().iter().any(|process| process.command == "-bash"));
+        assert!(ps_aux_for(WebServer::Nginx).contains("USER         PID"));
+        assert!(ps_ef_for(WebServer::Nginx).contains("sshd -D"));
         assert!(
-            processes()
+            processes_for(WebServer::Nginx)
+                .iter()
+                .any(|process| process.command == "-bash")
+        );
+        assert!(
+            processes_for(WebServer::Nginx)
                 .iter()
                 .any(|process| process.command == "/usr/sbin/mariadbd")
+        );
+        assert!(
+            processes_for(WebServer::Nginx)
+                .iter()
+                .any(|process| process.command.starts_with("nginx:"))
+        );
+        assert!(
+            processes_for(WebServer::Apache)
+                .iter()
+                .any(|process| process.command == "/usr/sbin/apache2 -k start")
         );
     }
 }

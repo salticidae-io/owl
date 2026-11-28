@@ -153,6 +153,12 @@ fn vector_event_line(
         Value::String(
             if kind.starts_with("mysql_") {
                 "mysql"
+            } else if kind.starts_with("http_") {
+                if fields.get("tls").and_then(Value::as_bool) == Some(true) {
+                    "https"
+                } else {
+                    "http"
+                }
             } else {
                 "ssh"
             }
@@ -280,6 +286,24 @@ mod tests {
         assert_eq!(event["src_port"], 3306);
         assert_eq!(event["username"], "root");
         assert_eq!(event["accepted"], true);
+    }
+
+    #[test]
+    fn http_service_label_tracks_tls() {
+        for (tls, expected) in [(false, "http"), (true, "https")] {
+            let fields = Map::from_iter([("tls".to_string(), Value::Bool(tls))]);
+            let event: Value = serde_json::from_slice(&super::vector_event_line(
+                0,
+                "http_request",
+                "127.0.0.1:8080",
+                None,
+                None,
+                fields,
+                "webhost",
+            ))
+            .unwrap();
+            assert_eq!(event["service"], expected);
+        }
     }
 
     #[test]

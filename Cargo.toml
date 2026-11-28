@@ -5,10 +5,16 @@ edition = "2024"
 
 [dependencies]
 env_logger = "0.11"
+httpdate = "1"
 log = "0.4"
 rand = "0.10"
+rcgen = { version = "0.14", features = ["ring"] }
 ring = "0.17"
 russh = { version = "0.65.4", default-features = false, features = ["ring", "rsa", "flate2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
+x509-parser = "0.18"

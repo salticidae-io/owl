@@ -7,8 +7,10 @@ mod mysql;
 mod procs;
 mod shell;
 mod ssh;
+mod tls;
+mod web;
 
-use config::Config;
+use config::{Config, TlsMode};
 use events::EventLogger;
 use russh::keys::{Algorithm, PrivateKey, decode_secret_key};
 use russh::server::Server as _;
@@ -53,22 +55,70 @@ async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         ..Default::default()
     };
     let ssh_config = Arc::new(ssh_config);
-    let listener = TcpListener::bind(config.listen).await?;
-    log::info!("SSH honeypot listening on {}", config.listen);
-    let mut ssh_server = ssh::SshServer::new(events.clone(), config.hostname.clone());
-    if config.no_mysql {
+    let ssh_listen = config.listen;
+    let mut ssh_server =
+        ssh::SshServer::new(events.clone(), config.hostname.clone(), config.web_server);
+    let ssh_future = async move {
+        let listener = TcpListener::bind(ssh_listen).await?;
+        log::info!("SSH honeypot listening on {ssh_listen}");
         ssh_server.run_on_socket(ssh_config, &listener).await?;
+        Ok::<(), Box<dyn Error>>(())
+    };
+
+    let mysql_listen = config.mysql_listen;
+    let mysql_events = events.clone();
+    let mysql_hostname = config.hostname.clone();
+    let no_mysql = config.no_mysql;
+    let mysql_future = async move {
+        if no_mysql {
+            std::future::pending::<()>().await;
+        } else {
+            mysql::serve(mysql_listen, mysql_events, mysql_hostname).await?;
+        }
+        Ok::<(), Box<dyn Error>>(())
+    };
+
+    let tls_setup = if !config.no_https || config.tls_mode == TlsMode::Acme {
+        Some(tls::configure(&config).await?)
     } else {
-        let ssh_future = async {
-            ssh_server.run_on_socket(ssh_config, &listener).await?;
-            Ok::<(), Box<dyn Error>>(())
-        };
-        let mysql_future = async {
-            mysql::serve(config.mysql_listen, events, config.hostname).await?;
-            Ok::<(), Box<dyn Error>>(())
-        };
-        tokio::try_join!(ssh_future, mysql_future)?;
-    }
+        None
+    };
+    let challenges = tls_setup.as_ref().map_or_else(
+        || Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+        |(_, challenges, _)| challenges.clone(),
+    );
+    let web_settings = web::WebSettings {
+        persona: config.web_server,
+        events: events.clone(),
+        hostname: config.hostname.clone(),
+        challenges,
+    };
+    let http_listen = config.http_listen;
+    let no_http = config.no_http;
+    let http_settings = web_settings.clone();
+    let http_future = async move {
+        if no_http {
+            std::future::pending::<()>().await;
+        } else {
+            web::serve_http(http_listen, http_settings).await?;
+        }
+        Ok::<(), Box<dyn Error>>(())
+    };
+
+    let https_listen = config.https_listen;
+    let no_https = config.no_https;
+    let https_settings = web_settings;
+    let tls_config = tls_setup.map(|(tls_config, _, _)| tls_config);
+    let https_future = async move {
+        if no_https {
+            std::future::pending::<()>().await;
+        } else if let Some(tls_config) = tls_config {
+            web::serve_https(https_listen, https_settings, tls_config).await?;
+        }
+        Ok::<(), Box<dyn Error>>(())
+    };
+
+    tokio::try_join!(ssh_future, mysql_future, http_future, https_future)?;
     Ok(())
 }
 

@@ -1,3 +1,4 @@
+use crate::config::WebServer;
 use crate::events::EventLogger;
 use crate::shell::Shell;
 use russh::keys::HashAlg;
@@ -11,11 +12,16 @@ use std::net::SocketAddr;
 pub struct SshServer {
     events: EventLogger,
     hostname: String,
+    web_server: WebServer,
 }
 
 impl SshServer {
-    pub fn new(events: EventLogger, hostname: String) -> Self {
-        Self { events, hostname }
+    pub fn new(events: EventLogger, hostname: String, web_server: WebServer) -> Self {
+        Self {
+            events,
+            hostname,
+            web_server,
+        }
     }
 }
 
@@ -23,6 +29,7 @@ pub struct SshSession {
     events: EventLogger,
     peer: String,
     hostname: String,
+    web_server: WebServer,
     username: Option<String>,
     password_attempts: usize,
     shells: HashMap<ChannelId, Shell>,
@@ -32,12 +39,13 @@ pub struct SshSession {
 }
 
 impl SshSession {
-    fn new(events: EventLogger, peer: String, hostname: String) -> Self {
+    fn new(events: EventLogger, peer: String, hostname: String, web_server: WebServer) -> Self {
         events.record("connect", &peer, None, None);
         Self {
             events,
             peer,
             hostname,
+            web_server,
             username: None,
             password_attempts: 0,
             shells: HashMap::new(),
@@ -49,9 +57,9 @@ impl SshSession {
 
     fn ensure_shell(&mut self, channel: ChannelId) -> &mut Shell {
         let username = self.username.as_deref().unwrap_or("ubuntu");
-        self.shells
-            .entry(channel)
-            .or_insert_with(|| Shell::new(username, self.hostname.clone()))
+        self.shells.entry(channel).or_insert_with(|| {
+            Shell::new_with_web_server(username, self.hostname.clone(), self.web_server)
+        })
     }
 
     fn log_disconnect(&mut self) {
@@ -130,6 +138,7 @@ impl Server for SshServer {
             self.events.clone(),
             peer.map_or_else(|| "unknown".to_string(), |address| address.to_string()),
             self.hostname.clone(),
+            self.web_server,
         )
     }
 
@@ -200,7 +209,11 @@ impl Handler for SshSession {
     ) -> Result<(), Self::Error> {
         self.shells.insert(
             channel.id(),
-            Shell::new(self.username.as_deref().unwrap_or("ubuntu"), &self.hostname),
+            Shell::new_with_web_server(
+                self.username.as_deref().unwrap_or("ubuntu"),
+                &self.hostname,
+                self.web_server,
+            ),
         );
         let _ = reply.accept().await;
         Ok(())

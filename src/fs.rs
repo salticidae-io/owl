@@ -1,3 +1,4 @@
+use crate::config::WebServer;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,6 +15,12 @@ pub struct FakeFs {
 
 impl Default for FakeFs {
     fn default() -> Self {
+        Self::for_web_server(WebServer::Nginx)
+    }
+}
+
+impl FakeFs {
+    pub fn for_web_server(web_server: WebServer) -> Self {
         let mut fs = Self {
             entries: BTreeMap::new(),
         };
@@ -23,7 +30,13 @@ impl Default for FakeFs {
             "/boot",
             "/dev",
             "/etc",
+            "/etc/apache2",
+            "/etc/apache2/sites-available",
+            "/etc/apache2/sites-enabled",
             "/etc/mysql",
+            "/etc/nginx",
+            "/etc/nginx/sites-available",
+            "/etc/nginx/sites-enabled",
             "/etc/ssh",
             "/home",
             "/home/ubuntu",
@@ -40,6 +53,7 @@ impl Default for FakeFs {
             "/proc/817",
             "/proc/824",
             "/proc/901",
+            "/proc/905",
             "/root",
             "/run",
             "/sbin",
@@ -53,13 +67,15 @@ impl Default for FakeFs {
             "/var",
             "/var/log",
             "/var/tmp",
+            "/var/www",
+            "/var/www/html",
         ] {
             fs.entries.insert(path.to_string(), Entry::Directory);
         }
         for (path, contents) in [
             (
                 "/etc/passwd",
-                "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\nubuntu:x:1000:1000:Ubuntu:/home/ubuntu:/bin/bash\n",
+                "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\nwww-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\nubuntu:x:1000:1000:Ubuntu:/home/ubuntu:/bin/bash\n",
             ),
             ("/etc/hostname", "ubuntu\n"),
             (
@@ -103,6 +119,54 @@ impl Default for FakeFs {
             fs.entries
                 .insert(path.to_string(), Entry::File(contents.to_string()));
         }
+        match web_server {
+            WebServer::Nginx => {
+                fs.entries.insert(
+                    "/etc/nginx/nginx.conf".into(),
+                    Entry::File(
+                        "user www-data;\nworker_processes auto;\nhttp { include /etc/nginx/sites-enabled/*; }\n"
+                            .into(),
+                    ),
+                );
+                fs.entries.insert(
+                    "/etc/nginx/sites-enabled/default".into(),
+                    Entry::File(
+                        "server { listen 80 default_server; root /var/www/html; index index.html; }\n"
+                            .into(),
+                    ),
+                );
+                fs.entries.insert(
+                    "/proc/905/cmdline".into(),
+                    Entry::File("nginx: master process /usr/sbin/nginx -g daemon off;\0".into()),
+                );
+            }
+            WebServer::Apache => {
+                fs.entries.insert(
+                    "/etc/apache2/apache2.conf".into(),
+                    Entry::File(
+                        "ServerRoot /etc/apache2\nPidFile /var/run/apache2/apache2.pid\nIncludeOptional sites-enabled/*.conf\n"
+                            .into(),
+                    ),
+                );
+                fs.entries.insert(
+                    "/etc/apache2/sites-enabled/000-default.conf".into(),
+                    Entry::File(
+                        "<VirtualHost *:80>\n DocumentRoot /var/www/html\n</VirtualHost>\n".into(),
+                    ),
+                );
+                fs.entries.insert(
+                    "/proc/905/cmdline".into(),
+                    Entry::File("/usr/sbin/apache2 -k start\0".into()),
+                );
+            }
+        }
+        fs.entries.insert(
+            "/var/www/html/index.html".into(),
+            Entry::File(match web_server {
+                WebServer::Nginx => "<h1>Welcome to nginx!</h1>\n".into(),
+                WebServer::Apache => "<h1>Apache2 Ubuntu Default Page</h1>\n".into(),
+            }),
+        );
         fs.entries
             .insert("/bin/sh".into(), Entry::Symlink("/bin/bash".into()));
         fs
@@ -247,6 +311,7 @@ fn parent(path: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::{Entry, FakeFs};
+    use crate::config::WebServer;
 
     #[test]
     fn resolves_relative_home_and_parent_paths() {
@@ -271,5 +336,15 @@ mod tests {
         assert_eq!(fs.remove("/tmp/demo", false), Err("Directory not empty"));
         fs.remove("/tmp/demo", true).unwrap();
         assert!(fs.entry("/tmp/demo/file").is_none());
+    }
+
+    #[test]
+    fn web_persona_seeds_its_matching_server_configuration() {
+        let nginx = FakeFs::for_web_server(WebServer::Nginx);
+        let apache = FakeFs::for_web_server(WebServer::Apache);
+        assert!(nginx.read("/etc/nginx/nginx.conf").is_some());
+        assert!(nginx.read("/etc/apache2/apache2.conf").is_none());
+        assert!(apache.read("/etc/apache2/apache2.conf").is_some());
+        assert!(apache.read("/etc/nginx/nginx.conf").is_none());
     }
 }

@@ -2,6 +2,19 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebServer {
+    Nginx,
+    Apache,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsMode {
+    SelfSigned,
+    File,
+    Acme,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogFormat {
     Legacy,
     Vector,
@@ -17,6 +30,20 @@ pub struct Config {
     pub log_format: LogFormat,
     pub vector_addr: Option<String>,
     pub hostname: String,
+    pub http_listen: SocketAddr,
+    pub https_listen: SocketAddr,
+    pub no_http: bool,
+    pub no_https: bool,
+    pub web_server: WebServer,
+    pub tls_mode: TlsMode,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    pub acme_domains: Vec<String>,
+    pub acme_ips: Vec<String>,
+    pub acme_email: Option<String>,
+    pub acme_directory: String,
+    pub acme_cache: PathBuf,
+    pub acme_profile: Option<String>,
 }
 
 impl Config {
@@ -29,6 +56,20 @@ impl Config {
         let mut log_format = LogFormat::Legacy;
         let mut vector_addr = None;
         let mut hostname = String::from("ubuntu");
+        let mut http_listen = "0.0.0.0:8080".parse().expect("static socket address");
+        let mut https_listen = "0.0.0.0:8443".parse().expect("static socket address");
+        let mut no_http = false;
+        let mut no_https = false;
+        let mut web_server = WebServer::Nginx;
+        let mut tls_mode = TlsMode::SelfSigned;
+        let mut tls_cert = None;
+        let mut tls_key = None;
+        let mut acme_domains = Vec::new();
+        let mut acme_ips = Vec::new();
+        let mut acme_email = None;
+        let mut acme_directory = String::from("production");
+        let mut acme_cache = PathBuf::from("acme-cache");
+        let mut acme_profile = None;
         let mut args = args.into_iter();
         let _program = args.next();
 
@@ -60,11 +101,84 @@ impl Config {
                 }
                 "--vector-addr" => vector_addr = Some(next_value(&mut args, &arg)?),
                 "--hostname" => hostname = next_value(&mut args, &arg)?,
+                "--http-listen" => {
+                    http_listen = next_value(&mut args, &arg)?.parse().map_err(|_| {
+                        "--http-listen must be a socket address such as 0.0.0.0:8080".to_string()
+                    })?;
+                }
+                "--https-listen" => {
+                    https_listen = next_value(&mut args, &arg)?.parse().map_err(|_| {
+                        "--https-listen must be a socket address such as 0.0.0.0:8443".to_string()
+                    })?;
+                }
+                "--no-http" => no_http = true,
+                "--no-https" => no_https = true,
+                "--web-server" => {
+                    web_server = match next_value(&mut args, &arg)?.as_str() {
+                        "nginx" => WebServer::Nginx,
+                        "apache" => WebServer::Apache,
+                        value => {
+                            return Err(format!(
+                                "--web-server must be either nginx or apache, got {value}"
+                            ));
+                        }
+                    };
+                }
+                "--tls-mode" => {
+                    tls_mode = match next_value(&mut args, &arg)?.as_str() {
+                        "self-signed" => TlsMode::SelfSigned,
+                        "file" => TlsMode::File,
+                        "acme" => TlsMode::Acme,
+                        value => {
+                            return Err(format!(
+                                "--tls-mode must be self-signed, file, or acme, got {value}"
+                            ));
+                        }
+                    };
+                }
+                "--tls-cert" => tls_cert = Some(PathBuf::from(next_value(&mut args, &arg)?)),
+                "--tls-key" => tls_key = Some(PathBuf::from(next_value(&mut args, &arg)?)),
+                "--acme-domain" => acme_domains.push(next_value(&mut args, &arg)?),
+                "--acme-ip" => acme_ips.push(next_value(&mut args, &arg)?),
+                "--acme-email" => acme_email = Some(next_value(&mut args, &arg)?),
+                "--acme-directory" => acme_directory = next_value(&mut args, &arg)?,
+                "--acme-cache" => acme_cache = PathBuf::from(next_value(&mut args, &arg)?),
+                "--acme-profile" => acme_profile = Some(next_value(&mut args, &arg)?),
                 "--help" | "-h" => {
-                    return Err("usage: owl [--listen ADDRESS:PORT] [--mysql-listen ADDRESS:PORT] [--no-mysql] [--host-key PATH] [--log-file PATH] [--log-format legacy|vector] [--vector-addr HOST:PORT] [--hostname NAME]".into());
+                    return Err("usage: owl [--listen ADDRESS:PORT] [--mysql-listen ADDRESS:PORT] [--no-mysql] [--host-key PATH] [--log-file PATH] [--log-format legacy|vector] [--vector-addr HOST:PORT] [--hostname NAME] [--http-listen ADDRESS:PORT] [--https-listen ADDRESS:PORT] [--no-http] [--no-https] [--web-server nginx|apache] [--tls-mode self-signed|file|acme] [--tls-cert PATH] [--tls-key PATH] [--acme-domain DOMAIN] [--acme-ip IP] [--acme-email EMAIL] [--acme-directory production|staging|URL] [--acme-cache DIR] [--acme-profile PROFILE]".into());
                 }
                 _ => return Err(format!("unknown argument: {arg}")),
             }
+        }
+
+        if tls_mode == TlsMode::File && (tls_cert.is_none() || tls_key.is_none()) {
+            return Err("--tls-mode file requires both --tls-cert and --tls-key".into());
+        }
+        if tls_mode == TlsMode::Acme {
+            if acme_domains.is_empty() && acme_ips.is_empty() {
+                return Err(
+                    "--tls-mode acme requires at least one --acme-domain or --acme-ip".into(),
+                );
+            }
+            if no_http {
+                return Err(
+                    "--tls-mode acme requires the HTTP listener for HTTP-01 challenges".into(),
+                );
+            }
+            for address in &acme_ips {
+                address.parse::<std::net::IpAddr>().map_err(|_| {
+                    format!("--acme-ip must be an IPv4 or IPv6 address, got {address}")
+                })?;
+            }
+            if acme_profile.is_none() && !acme_ips.is_empty() {
+                acme_profile = Some("shortlived".into());
+            }
+        }
+        if acme_directory != "production"
+            && acme_directory != "staging"
+            && !acme_directory.starts_with("https://")
+        {
+            return Err("--acme-directory must be production, staging, or an https:// URL".into());
         }
 
         Ok(Self {
@@ -76,6 +190,20 @@ impl Config {
             log_format,
             vector_addr,
             hostname,
+            http_listen,
+            https_listen,
+            no_http,
+            no_https,
+            web_server,
+            tls_mode,
+            tls_cert,
+            tls_key,
+            acme_domains,
+            acme_ips,
+            acme_email,
+            acme_directory,
+            acme_cache,
+            acme_profile,
         })
     }
 }
@@ -87,7 +215,7 @@ fn next_value(args: &mut impl Iterator<Item = String>, option: &str) -> Result<S
 
 #[cfg(test)]
 mod tests {
-    use super::Config;
+    use super::{Config, TlsMode, WebServer};
 
     #[test]
     fn mysql_listener_defaults_to_port_3306() {
@@ -126,5 +254,49 @@ mod tests {
     #[test]
     fn invalid_log_format_is_rejected() {
         assert!(Config::parse_args(["owl", "--log-format", "json"].map(str::to_string)).is_err());
+    }
+
+    #[test]
+    fn web_and_tls_options_are_parsed() {
+        let config = Config::parse_args(
+            [
+                "owl",
+                "--http-listen",
+                "127.0.0.1:8081",
+                "--no-https",
+                "--web-server",
+                "apache",
+                "--tls-mode",
+                "acme",
+                "--acme-ip",
+                "192.0.2.10",
+            ]
+            .map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(config.http_listen.to_string(), "127.0.0.1:8081");
+        assert!(config.no_https);
+        assert_eq!(config.web_server, WebServer::Apache);
+        assert_eq!(config.tls_mode, TlsMode::Acme);
+        assert_eq!(config.acme_profile.as_deref(), Some("shortlived"));
+    }
+
+    #[test]
+    fn invalid_tls_modes_are_rejected() {
+        assert!(Config::parse_args(["owl", "--tls-mode", "file"].map(str::to_string)).is_err());
+        assert!(
+            Config::parse_args(
+                [
+                    "owl",
+                    "--tls-mode",
+                    "acme",
+                    "--acme-domain",
+                    "example.test",
+                    "--no-http"
+                ]
+                .map(str::to_string)
+            )
+            .is_err()
+        );
     }
 }
