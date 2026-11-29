@@ -33,8 +33,6 @@ pub struct SshSession {
     username: Option<String>,
     password_attempts: usize,
     shells: HashMap<ChannelId, Shell>,
-    pending_commands: HashMap<ChannelId, String>,
-    escaped_input: HashMap<ChannelId, bool>,
     disconnected: bool,
 }
 
@@ -49,8 +47,6 @@ impl SshSession {
             username: None,
             password_attempts: 0,
             shells: HashMap::new(),
-            pending_commands: HashMap::new(),
-            escaped_input: HashMap::new(),
             disconnected: false,
         }
     }
@@ -70,44 +66,22 @@ impl SshSession {
         }
     }
 
-    fn record_interactive_input(&mut self, channel: ChannelId, data: &[u8]) {
-        let mut escaped = self.escaped_input.remove(&channel).unwrap_or(false);
-        let mut commands = Vec::new();
-        let pending = self.pending_commands.entry(channel).or_default();
-        for &byte in data {
-            if escaped {
-                if byte == b'[' || byte == b'O' {
-                    continue;
-                }
-                if (b'@'..=b'~').contains(&byte) {
-                    escaped = false;
-                }
-                continue;
-            }
-            match byte {
-                0x1b => escaped = true,
-                b'\r' | b'\n' => {
-                    if !pending.is_empty() {
-                        commands.push(std::mem::take(pending));
-                    }
-                }
-                0x03 => pending.clear(),
-                0x08 | 0x7f => {
-                    pending.pop();
-                }
-                0x20..=0x7e => pending.push(char::from(byte)),
-                _ => {}
-            }
-        }
-        if escaped {
-            self.escaped_input.insert(channel, true);
-        }
+    fn record_executed_commands(&mut self, channel: ChannelId, mode: &str) {
+        let commands = self.ensure_shell(channel).take_executed();
         for command in commands {
-            self.events.record(
-                "command",
+            let fields = Map::from_iter([
+                ("command".to_string(), Value::String(command.line.clone())),
+                ("command_mode".to_string(), Value::String(mode.to_string())),
+                ("cwd".to_string(), Value::String(command.cwd)),
+                ("exit_status".to_string(), Value::from(command.status)),
+                ("channel".to_string(), Value::String(format!("{channel:?}"))),
+            ]);
+            self.events.record_with(
+                "ssh_command",
                 &self.peer,
                 self.username.as_deref(),
-                Some(&command),
+                Some(&command.line),
+                fields,
             );
         }
     }
@@ -252,13 +226,8 @@ impl Handler for SshSession {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let command = String::from_utf8_lossy(data).trim().to_string();
-        self.events.record(
-            "command",
-            &self.peer,
-            self.username.as_deref(),
-            Some(&command),
-        );
         let result = self.ensure_shell(channel).run_line(&command);
+        self.record_executed_commands(channel, "exec");
         session.channel_success(channel)?;
         if !result.text.is_empty() {
             session.data(channel, result.text.into_bytes())?;
@@ -274,8 +243,8 @@ impl Handler for SshSession {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.record_interactive_input(channel, data);
         let (response, ended) = self.ensure_shell(channel).handle_input(data);
+        self.record_executed_commands(channel, "interactive");
         if !response.is_empty() {
             session.data(channel, response)?;
         }
@@ -305,8 +274,6 @@ impl Handler for SshSession {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.shells.remove(&channel);
-        self.pending_commands.remove(&channel);
-        self.escaped_input.remove(&channel);
         if self.shells.is_empty() {
             self.log_disconnect();
         }

@@ -111,8 +111,9 @@ owl --tls-mode acme --acme-domain honeypot.example.com --acme-email ops@example.
 
 ## Event logging
 
-Each event is a single JSON line (`ssh_connect`, SSH auth attempts and shell
-commands, `ssh_disconnect`, `mysql_connect`, MariaDB auth attempts and queries,
+Each event is a single JSON line (`ssh_connect`, SSH auth attempts and
+`ssh_command` events for SSH exec requests and interactive shell lines,
+`ssh_disconnect`, `mysql_connect`, MariaDB auth attempts and queries,
 `mysql_disconnect`, `http_request`, ...). `--log-format vector` emits a schema
 meant for [Vector](https://vector.dev) with RFC 3339 `timestamp`,
 `message`, `host`, `service`, `event_type`, `src_ip`, `src_port`, `username`,
@@ -128,6 +129,9 @@ Non-empty HTTP request bodies are logged in full; URL-encoded forms
 also include decoded fields, and binary bodies are represented as base64. All
 request headers are logged in order with their original casing, including
 duplicate headers.
+Requests for currently active ACME HTTP-01 challenge tokens (`GET` and `HEAD`)
+are not recorded as `http_request` events; requests with unknown tokens remain
+logged.
 
 ### ClickHouse
 

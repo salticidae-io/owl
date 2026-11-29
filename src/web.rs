@@ -144,15 +144,24 @@ where
             Ok(Ok(Some(request))) => request,
         };
         let close = connection_should_close(&request);
+        let is_validation = is_acme_validation(&request, &settings);
         let response = route_request(&request, &settings);
-        log_request(
-            &settings,
-            peer,
-            &request,
-            tls,
-            sni.as_deref(),
-            response.status,
-        );
+        if is_validation {
+            log::debug!(
+                "skipping HTTP request event for ACME validation from {peer}: {} {}",
+                request.method,
+                request.path
+            );
+        } else {
+            log_request(
+                &settings,
+                peer,
+                &request,
+                tls,
+                sni.as_deref(),
+                response.status,
+            );
+        }
         write_response(
             reader.get_mut(),
             settings.persona,
@@ -293,6 +302,20 @@ fn connection_should_close(request: &Request) -> bool {
                 .headers
                 .get("connection")
                 .is_some_and(|value| value.eq_ignore_ascii_case("keep-alive")))
+}
+
+fn is_acme_validation(request: &Request, settings: &WebSettings) -> bool {
+    if !matches!(request.method.as_str(), "GET" | "HEAD") {
+        return false;
+    }
+    let Some(token) = request.path.strip_prefix("/.well-known/acme-challenge/") else {
+        return false;
+    };
+    !token.is_empty()
+        && settings
+            .challenges
+            .read()
+            .is_ok_and(|challenges| challenges.contains_key(token))
 }
 
 fn route_request(request: &Request, settings: &WebSettings) -> Response {
@@ -723,8 +746,8 @@ fn body_detail(body: &[u8]) -> String {
 mod tests {
     use super::{
         MAX_BODY_SIZE, MAX_HEADER_SIZE, ParseError, Request, Response, WebSettings, base64_encode,
-        body_detail, error_response, parse_form, read_request, request_fields, route_request,
-        server_name, url_decode, write_response,
+        body_detail, error_response, is_acme_validation, parse_form, read_request, request_fields,
+        route_request, server_name, url_decode, write_response,
     };
     use crate::config::{LogFormat, WebServer};
     use crate::events::EventLogger;
@@ -943,6 +966,46 @@ mod tests {
             route_request(&req("/.well-known/acme-challenge/token"), &nginx).body,
             b"token.response"
         );
+    }
+
+    #[test]
+    fn only_active_acme_validation_requests_are_excluded_from_logging() {
+        let settings = settings(WebServer::Nginx);
+        settings
+            .challenges
+            .write()
+            .unwrap()
+            .insert("active-token".into(), "account.key".into());
+        let request = |method: &str, path: &str| Request {
+            method: method.into(),
+            path: path.into(),
+            query: None,
+            version: "HTTP/1.1".into(),
+            headers: HashMap::new(),
+            raw_headers: Vec::new(),
+            body: Vec::new(),
+        };
+
+        assert!(is_acme_validation(
+            &request("GET", "/.well-known/acme-challenge/active-token"),
+            &settings
+        ));
+        assert!(is_acme_validation(
+            &request("HEAD", "/.well-known/acme-challenge/active-token"),
+            &settings
+        ));
+        assert!(!is_acme_validation(
+            &request("GET", "/.well-known/acme-challenge/unknown-token"),
+            &settings
+        ));
+        assert!(!is_acme_validation(
+            &request("GET", "/other/active-token"),
+            &settings
+        ));
+        assert!(!is_acme_validation(
+            &request("POST", "/.well-known/acme-challenge/active-token"),
+            &settings
+        ));
     }
 
     #[tokio::test]
