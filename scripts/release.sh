@@ -87,7 +87,7 @@ finish_release() {
     remote_tag_output=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}") || \
         die "could not check whether tag $tag exists on origin"
     remote_tag_commit=$(printf '%s\n' "$remote_tag_output" | awk -v ref="refs/tags/$tag" \
-        '$2 == ref "^{}" { peeled = $1 } $2 == ref { direct = $1 } END { print peeled != "" ? peeled : direct }')
+        '$2 == ref "^{}" { peeled = $1 } $2 == ref { direct = $1 } END { print (peeled != "" ? peeled : direct) }')
     if [[ -n $remote_tag_commit && $remote_tag_commit != "$merge_commit" ]]; then
         die "origin tag $tag does not point to the release PR merge commit"
     fi
