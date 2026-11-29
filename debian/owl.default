@@ -1,0 +1,2 @@
+RUST_LOG=info
+OWL_ARGS="--listen 0.0.0.0:2222 --mysql-listen 0.0.0.0:3306 --http-listen 0.0.0.0:8080 --https-listen 0.0.0.0:8443 --web-server nginx --tls-mode self-signed --acme-cache /var/lib/owl/acme --host-key /var/lib/owl/owl_host_key --log-file /var/lib/owl/events.jsonl --user owl --group owl"
