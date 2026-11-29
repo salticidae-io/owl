@@ -1,9 +1,10 @@
 [package]
 name = "owl"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 license = "Apache-2.0"
 readme = "README.md"
+description = "Multi-service Linux honeypot with simulated SSH, MariaDB, HTTP and HTTPS"
 
 [dependencies]
 env_logger = "0.11"
@@ -21,3 +22,18 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
 x509-parser = "0.18"
 nix = { version = "0.30", features = ["user", "fs", "process"] }
+
+[package.metadata.deb]
+maintainer = "salticidae-io"
+extended-description = "A research honeypot that emulates common Linux services and provides structured event logging with a fake interactive system."
+section = "net"
+priority = "optional"
+depends = "$auto, adduser"
+conf-files = ["/etc/default/owl"]
+maintainer-scripts = "debian/"
+assets = [
+    ["target/release/owl", "usr/bin/owl", "755"],
+    ["README.md", "usr/share/doc/owl/README.md", "644"],
+    ["debian/owl.service", "usr/lib/systemd/system/owl.service", "644"],
+    ["debian/owl.default", "etc/default/owl", "644"],
+]

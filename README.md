@@ -120,6 +120,31 @@ With `--chroot`, all files needed after startup (including the ACME cache and, f
 ACME issuance, DNS/TLS trust configuration) must be available inside the chroot;
 the host key, file-based TLS certificate, and log are opened before entering it.
 
+## Ubuntu packages
+
+The GitHub Actions workflow builds `.deb` packages for Ubuntu 24.04 Noble and
+Ubuntu 26.04 Resolute on `amd64` and `arm64`. Workflow runs publish downloadable
+artifacts, and version tags beginning with `v` attach all four packages to the
+GitHub release.
+
+Install a downloaded package and its dependencies with:
+
+```sh
+sudo apt install ./owl_*.deb
+```
+
+The package installs `/etc/default/owl` and a systemd unit, but does not enable
+or start the service automatically. Review the default ports and arguments in
+`/etc/default/owl`, then enable it when ready:
+
+```sh
+sudo systemctl enable --now owl
+```
+
+The service starts as root to bind listeners and open its files, then drops to
+the package's `owl` account. Persistent keys, ACME data, and event logs are kept
+in `/var/lib/owl`; purging the package removes that state directory.
+
 ## Disclaimer
 
 `owl` is meant for research and threat intelligence. Run it on isolated hosts,
