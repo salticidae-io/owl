@@ -30,3 +30,26 @@ encoding.codec = "json"
 # include = ["/var/log/owl/events.jsonl"]
 # read_from = "beginning"
 # decoding.codec = "json"
+
+# ClickHouse: first apply clickhouse/schema.sql. The transform keeps `form`
+# compatible with its String column while retaining its structured JSON value.
+# Uncomment this transform and sink; comment out or remove the console sink above
+# if you do not also want events written to stdout.
+# [transforms.owl_clickhouse_form]
+# type = "remap"
+# inputs = ["owl_socket", "owl_http"]
+# source = '''
+# if exists(.form) {
+#   .form = encode_json(.form)
+# }
+# '''
+#
+# [sinks.owl_clickhouse]
+# type = "clickhouse"
+# inputs = ["owl_clickhouse_form"]
+# endpoint = "http://127.0.0.1:8123"
+# database = "owl"
+# table = "events"
+# format = "json_each_row"
+# date_time_best_effort = true
+# skip_unknown_fields = true

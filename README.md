@@ -129,6 +129,24 @@ also include decoded fields, and binary bodies are represented as base64. All
 request headers are logged in order with their original casing, including
 duplicate headers.
 
+### ClickHouse
+
+The ClickHouse schema in [`clickhouse/schema.sql`](clickhouse/schema.sql)
+creates the `owl.events` table for Vector-format events. Apply it to your
+ClickHouse server with:
+
+```sh
+clickhouse-client --multiquery < clickhouse/schema.sql
+```
+
+The commented `owl_clickhouse` sink in [`vector.toml`](vector.toml) shows how
+to send the TCP and HTTP Vector sources to that table. Uncomment the remap
+transform and sink, then configure the endpoint for your ClickHouse server.
+The transform encodes decoded form fields as JSON text for the table's `form`
+column; the schema also keeps both normalized headers and the original ordered
+header list, with IPv6 source addresses available in the materialized
+`src_ip_v6` column.
+
 ## Docker
 
 ```sh

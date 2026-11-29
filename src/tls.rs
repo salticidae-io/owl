@@ -68,6 +68,22 @@ struct AcmeSettings {
     profile: Option<String>,
 }
 
+pub struct AcmeTask {
+    settings: AcmeSettings,
+    store: Arc<CertStore>,
+    provider: Arc<CryptoProvider>,
+    challenges: ChallengeMap,
+}
+
+impl AcmeTask {
+    pub fn start(self) {
+        log::info!("starting ACME issuance and renewal task");
+        tokio::spawn(async move {
+            acme_renewal_loop(self.settings, self.store, self.provider, self.challenges).await;
+        });
+    }
+}
+
 pub fn acme_preflight(config: &Config) -> Vec<(log::Level, String)> {
     let mut messages = Vec::new();
     if config.tls_mode != TlsMode::Acme {
@@ -320,7 +336,12 @@ fn is_publicly_routable_ip(ip: IpAddr) -> bool {
 
 pub async fn configure(
     config: &Config,
-) -> io::Result<(Arc<rustls::ServerConfig>, ChallengeMap, Arc<CertStore>)> {
+) -> io::Result<(
+    Arc<rustls::ServerConfig>,
+    ChallengeMap,
+    Arc<CertStore>,
+    Option<AcmeTask>,
+)> {
     log::info!("configuring TLS in {:?} mode", config.tls_mode);
     let provider = Arc::new(ring::default_provider());
     let initial_key = match config.tls_mode {
@@ -388,24 +409,25 @@ pub async fn configure(
         .with_cert_resolver(store.clone());
     let challenges = Arc::new(RwLock::new(Default::default()));
 
-    if config.tls_mode == TlsMode::Acme {
-        let settings = AcmeSettings {
-            domains: config.acme_domains.clone(),
-            ips: config.acme_ips.clone(),
-            email: config.acme_email.clone(),
-            directory: config.acme_directory.clone(),
-            cache: config.acme_cache.clone(),
-            profile: config.acme_profile.clone(),
-        };
-        let store = store.clone();
-        let challenges_for_task = challenges.clone();
-        log::info!("starting ACME issuance and renewal task");
-        tokio::spawn(async move {
-            acme_renewal_loop(settings, store, provider, challenges_for_task).await;
-        });
-    }
+    let acme_task = if config.tls_mode == TlsMode::Acme {
+        Some(AcmeTask {
+            settings: AcmeSettings {
+                domains: config.acme_domains.clone(),
+                ips: config.acme_ips.clone(),
+                email: config.acme_email.clone(),
+                directory: config.acme_directory.clone(),
+                cache: config.acme_cache.clone(),
+                profile: config.acme_profile.clone(),
+            },
+            store: store.clone(),
+            provider,
+            challenges: challenges.clone(),
+        })
+    } else {
+        None
+    };
 
-    Ok((Arc::new(server_config), challenges, store))
+    Ok((Arc::new(server_config), challenges, store, acme_task))
 }
 
 fn certificate_names(config: &Config) -> Vec<String> {
@@ -970,7 +992,7 @@ mod tests {
         let config =
             Config::parse_args(["owl", "--hostname", "localhost", "--no-http"].map(str::to_string))
                 .unwrap();
-        let (server_config, _, store) = configure(&config).await.unwrap();
+        let (server_config, _, store, _) = configure(&config).await.unwrap();
         let certificate = store.current().unwrap().cert[0].clone();
         let mut roots = RootCertStore::empty();
         roots.add(certificate).unwrap();
@@ -1032,7 +1054,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.tls_mode, TlsMode::File);
-        let (server_config, _, _) = configure(&config).await.unwrap();
+        let (server_config, _, _, _) = configure(&config).await.unwrap();
         assert_eq!(server_config.alpn_protocols.len(), 0);
         fs::remove_dir_all(directory).unwrap();
     }
