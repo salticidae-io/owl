@@ -12,7 +12,7 @@ ExecStart=/usr/bin/owl $OWL_ARGS
 Restart=on-failure
 RestartSec=5s
 UMask=0027
-NoNewPrivileges=yes
+# owl sets PR_SET_NO_NEW_PRIVS itself immediately after dropping privileges.
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=strict

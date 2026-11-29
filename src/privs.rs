@@ -51,7 +51,7 @@ pub fn drop_privileges(config: &Config) -> io::Result<()> {
                 error,
                 target_uid,
                 target_gid,
-                Some("needs CAP_SETGID; check systemd CapabilityBoundingSet and the container user namespace"),
+                Some("needs CAP_SETGID; check systemd CapabilityBoundingSet and NoNewPrivileges=, and the container user namespace"),
             )
         })?;
         setuid(target_uid).map_err(|error| {
@@ -60,7 +60,7 @@ pub fn drop_privileges(config: &Config) -> io::Result<()> {
                 error,
                 target_uid,
                 target_gid,
-                Some("needs CAP_SETUID; check systemd CapabilityBoundingSet and the container user namespace"),
+                Some("needs CAP_SETUID; check systemd CapabilityBoundingSet and NoNewPrivileges=, and the container user namespace"),
             )
         })?;
     }
@@ -229,5 +229,18 @@ mod tests {
         assert!(error.to_string().contains("setgroups([65534])"));
         assert!(error.to_string().contains("uid 65534 gid 65534"));
         assert!(error.to_string().contains("CAP_SETGID"));
+
+        let error = syscall_error(
+            "setuid(65534)",
+            Errno::EPERM,
+            Uid::from_raw(65534),
+            Gid::from_raw(65534),
+            Some(
+                "needs CAP_SETUID; check systemd CapabilityBoundingSet and NoNewPrivileges=, and the container user namespace",
+            ),
+        );
+
+        assert!(error.to_string().contains("CAP_SETUID"));
+        assert!(error.to_string().contains("NoNewPrivileges="));
     }
 }
