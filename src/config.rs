@@ -1,5 +1,7 @@
+use serde::Deserialize;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebServer {
@@ -21,6 +23,14 @@ pub enum LogFormat {
 }
 
 #[derive(Debug, Clone)]
+pub struct VectorHttp {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub batch_size: usize,
+    pub flush_interval: Duration,
+}
+
+#[derive(Debug, Clone)]
 pub struct Config {
     pub ssh_listen: SocketAddr,
     pub mysql_listen: SocketAddr,
@@ -29,6 +39,7 @@ pub struct Config {
     pub log_file: Option<PathBuf>,
     pub log_format: LogFormat,
     pub vector_addr: Option<String>,
+    pub vector_http: Option<VectorHttp>,
     pub hostname: String,
     pub http_listen: SocketAddr,
     pub https_listen: SocketAddr,
@@ -50,8 +61,99 @@ pub struct Config {
     pub keep_root: bool,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    hostname: Option<String>,
+    web_server: Option<String>,
+    ssh: Option<SshFileConfig>,
+    mysql: Option<ServiceFileConfig>,
+    http: Option<ServiceFileConfig>,
+    https: Option<ServiceFileConfig>,
+    tls: Option<TlsFileConfig>,
+    acme: Option<AcmeFileConfig>,
+    logging: Option<LoggingFileConfig>,
+    privileges: Option<PrivilegesFileConfig>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SshFileConfig {
+    listen: Option<String>,
+    host_key: Option<PathBuf>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceFileConfig {
+    enabled: Option<bool>,
+    listen: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TlsFileConfig {
+    mode: Option<String>,
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcmeFileConfig {
+    domains: Option<Vec<String>>,
+    ips: Option<Vec<String>>,
+    email: Option<String>,
+    directory: Option<String>,
+    cache: Option<PathBuf>,
+    profile: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoggingFileConfig {
+    file: Option<PathBuf>,
+    format: Option<String>,
+    vector_addr: Option<String>,
+    vector_http: Option<VectorHttpFileConfig>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VectorHttpFileConfig {
+    url: String,
+    #[serde(default)]
+    headers: std::collections::BTreeMap<String, String>,
+    batch_size: Option<usize>,
+    flush_interval_ms: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivilegesFileConfig {
+    user: Option<String>,
+    group: Option<String>,
+    chroot: Option<PathBuf>,
+    keep_root: Option<bool>,
+}
+
 impl Config {
     pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
+        let mut raw_args = args.into_iter();
+        let _program = raw_args.next();
+        let mut config_path = None;
+        let mut cli_args = Vec::new();
+        while let Some(arg) = raw_args.next() {
+            if arg == "--config" {
+                if config_path.is_some() {
+                    return Err("--config may only be specified once".into());
+                }
+                config_path = Some(PathBuf::from(next_value(&mut raw_args, &arg)?));
+            } else {
+                cli_args.push(arg);
+            }
+        }
+
         let mut ssh_listen = "0.0.0.0:2222".parse().expect("static socket address");
         let mut mysql_listen = "0.0.0.0:3306".parse().expect("static socket address");
         let mut no_mysql = false;
@@ -59,6 +161,7 @@ impl Config {
         let mut log_file = None;
         let mut log_format = LogFormat::Legacy;
         let mut vector_addr = None;
+        let mut vector_http = None;
         let mut hostname = String::from("ubuntu");
         let mut http_listen = "0.0.0.0:8080".parse().expect("static socket address");
         let mut https_listen = "0.0.0.0:8443".parse().expect("static socket address");
@@ -78,8 +181,103 @@ impl Config {
         let mut group = None;
         let mut chroot = None;
         let mut keep_root = false;
-        let mut args = args.into_iter();
-        let _program = args.next();
+        let mut args = cli_args.into_iter();
+        let mut acme_domains_cli = false;
+        let mut acme_ips_cli = false;
+        let mut vector_http_headers_cli = false;
+
+        if let Some(path) = config_path {
+            let contents = std::fs::read_to_string(&path)
+                .map_err(|error| format!("cannot read config file {}: {error}", path.display()))?;
+            let file: FileConfig = serde_saphyr::from_str(&contents)
+                .map_err(|error| format!("cannot parse config file {}: {error}", path.display()))?;
+            if let Some(value) = file.hostname {
+                hostname = value;
+            }
+            if let Some(value) = file.web_server {
+                web_server = parse_web_server(&value)?;
+            }
+            if let Some(ssh) = file.ssh {
+                if let Some(value) = ssh.listen {
+                    ssh_listen = parse_socket(&value, "ssh.listen")?;
+                }
+                if let Some(value) = ssh.host_key {
+                    host_key = value;
+                }
+            }
+            if let Some(mysql) = file.mysql {
+                if let Some(value) = mysql.enabled {
+                    no_mysql = !value;
+                }
+                if let Some(value) = mysql.listen {
+                    mysql_listen = parse_socket(&value, "mysql.listen")?;
+                }
+            }
+            if let Some(http) = file.http {
+                if let Some(value) = http.enabled {
+                    no_http = !value;
+                }
+                if let Some(value) = http.listen {
+                    http_listen = parse_socket(&value, "http.listen")?;
+                }
+            }
+            if let Some(https) = file.https {
+                if let Some(value) = https.enabled {
+                    no_https = !value;
+                }
+                if let Some(value) = https.listen {
+                    https_listen = parse_socket(&value, "https.listen")?;
+                }
+            }
+            if let Some(tls) = file.tls {
+                if let Some(value) = tls.mode {
+                    tls_mode = parse_tls_mode(&value)?;
+                }
+                tls_cert = tls.cert.or(tls_cert);
+                tls_key = tls.key.or(tls_key);
+            }
+            if let Some(acme) = file.acme {
+                if let Some(value) = acme.domains {
+                    acme_domains = value;
+                }
+                if let Some(value) = acme.ips {
+                    acme_ips = value;
+                }
+                acme_email = acme.email.or(acme_email);
+                if let Some(value) = acme.directory {
+                    acme_directory = value;
+                }
+                if let Some(value) = acme.cache {
+                    acme_cache = value;
+                }
+                acme_profile = acme.profile.or(acme_profile);
+            }
+            if let Some(logging) = file.logging {
+                log_file = logging.file.or(log_file);
+                if let Some(value) = logging.format {
+                    log_format = parse_log_format(&value)?;
+                }
+                vector_addr = logging.vector_addr.or(vector_addr);
+                if let Some(http) = logging.vector_http {
+                    vector_http = Some(VectorHttp {
+                        url: http.url,
+                        headers: http.headers.into_iter().collect(),
+                        batch_size: http.batch_size.unwrap_or(100),
+                        flush_interval: Duration::from_millis(
+                            http.flush_interval_ms.unwrap_or(1_000),
+                        ),
+                    });
+                }
+            }
+            if let Some(privileges) = file.privileges {
+                user = privileges.user.or(user);
+                group = privileges.group.or(group);
+                chroot = privileges.chroot.or(chroot);
+                if let Some(value) = privileges.keep_root {
+                    keep_root = value;
+                }
+            }
+        }
 
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -94,20 +292,41 @@ impl Config {
                     })?;
                 }
                 "--no-mysql" => no_mysql = true,
+                "--mysql" => no_mysql = false,
                 "--host-key" => host_key = PathBuf::from(next_value(&mut args, &arg)?),
                 "--log-file" => log_file = Some(PathBuf::from(next_value(&mut args, &arg)?)),
                 "--log-format" => {
-                    log_format = match next_value(&mut args, &arg)?.as_str() {
-                        "legacy" => LogFormat::Legacy,
-                        "vector" => LogFormat::Vector,
-                        value => {
-                            return Err(format!(
-                                "--log-format must be either legacy or vector, got {value}"
-                            ));
-                        }
-                    };
+                    log_format = parse_log_format(&next_value(&mut args, &arg)?)?;
                 }
                 "--vector-addr" => vector_addr = Some(next_value(&mut args, &arg)?),
+                "--vector-http-url" => {
+                    vector_http.get_or_insert_with(default_vector_http).url =
+                        next_value(&mut args, &arg)?;
+                }
+                "--vector-http-header" => {
+                    let value = next_value(&mut args, &arg)?;
+                    let (name, value) = value.split_once(':').ok_or_else(|| {
+                        "--vector-http-header must use the form 'Name: value'".to_string()
+                    })?;
+                    let name = name.trim();
+                    let value = value.trim();
+                    validate_http_header(name, value)?;
+                    let http = vector_http.get_or_insert_with(default_vector_http);
+                    if !vector_http_headers_cli {
+                        http.headers.clear();
+                        vector_http_headers_cli = true;
+                    }
+                    http.headers.push((name.to_string(), value.to_string()));
+                }
+                "--vector-http-batch-size" => {
+                    let value = next_value(&mut args, &arg)?;
+                    let batch_size = value.parse::<usize>().map_err(|_| {
+                        "--vector-http-batch-size must be a positive integer".to_string()
+                    })?;
+                    vector_http
+                        .get_or_insert_with(default_vector_http)
+                        .batch_size = batch_size;
+                }
                 "--hostname" => hostname = next_value(&mut args, &arg)?,
                 "--http-listen" => {
                     http_listen = next_value(&mut args, &arg)?.parse().map_err(|_| {
@@ -120,34 +339,31 @@ impl Config {
                     })?;
                 }
                 "--no-http" => no_http = true,
+                "--http" => no_http = false,
                 "--no-https" => no_https = true,
+                "--https" => no_https = false,
                 "--web-server" => {
-                    web_server = match next_value(&mut args, &arg)?.as_str() {
-                        "nginx" => WebServer::Nginx,
-                        "apache" => WebServer::Apache,
-                        value => {
-                            return Err(format!(
-                                "--web-server must be either nginx or apache, got {value}"
-                            ));
-                        }
-                    };
+                    web_server = parse_web_server(&next_value(&mut args, &arg)?)?;
                 }
                 "--tls-mode" => {
-                    tls_mode = match next_value(&mut args, &arg)?.as_str() {
-                        "self-signed" => TlsMode::SelfSigned,
-                        "file" => TlsMode::File,
-                        "acme" => TlsMode::Acme,
-                        value => {
-                            return Err(format!(
-                                "--tls-mode must be self-signed, file, or acme, got {value}"
-                            ));
-                        }
-                    };
+                    tls_mode = parse_tls_mode(&next_value(&mut args, &arg)?)?;
                 }
                 "--tls-cert" => tls_cert = Some(PathBuf::from(next_value(&mut args, &arg)?)),
                 "--tls-key" => tls_key = Some(PathBuf::from(next_value(&mut args, &arg)?)),
-                "--acme-domain" => acme_domains.push(next_value(&mut args, &arg)?),
-                "--acme-ip" => acme_ips.push(next_value(&mut args, &arg)?),
+                "--acme-domain" => {
+                    if !acme_domains_cli {
+                        acme_domains.clear();
+                        acme_domains_cli = true;
+                    }
+                    acme_domains.push(next_value(&mut args, &arg)?);
+                }
+                "--acme-ip" => {
+                    if !acme_ips_cli {
+                        acme_ips.clear();
+                        acme_ips_cli = true;
+                    }
+                    acme_ips.push(next_value(&mut args, &arg)?);
+                }
                 "--acme-email" => acme_email = Some(next_value(&mut args, &arg)?),
                 "--acme-directory" => acme_directory = next_value(&mut args, &arg)?,
                 "--acme-cache" => acme_cache = PathBuf::from(next_value(&mut args, &arg)?),
@@ -157,7 +373,7 @@ impl Config {
                 "--chroot" => chroot = Some(PathBuf::from(next_value(&mut args, &arg)?)),
                 "--keep-root" => keep_root = true,
                 "--help" | "-h" => {
-                    return Err("usage: owl [--ssh-listen ADDRESS:PORT] [--mysql-listen ADDRESS:PORT] [--no-mysql] [--host-key PATH] [--log-file PATH] [--log-format legacy|vector] [--vector-addr HOST:PORT] [--hostname NAME] [--http-listen ADDRESS:PORT] [--https-listen ADDRESS:PORT] [--no-http] [--no-https] [--web-server nginx|apache] [--tls-mode self-signed|file|acme] [--tls-cert PATH] [--tls-key PATH] [--acme-domain DOMAIN] [--acme-ip IP] [--acme-email EMAIL] [--acme-directory production|staging|URL] [--acme-cache DIR] [--acme-profile PROFILE] [--user NAME|UID] [--group NAME|GID] [--chroot DIR] [--keep-root]".into());
+                    return Err("usage: owl [--config PATH] [--ssh-listen ADDRESS:PORT] [--mysql-listen ADDRESS:PORT] [--mysql|--no-mysql] [--host-key PATH] [--log-file PATH] [--log-format legacy|vector] [--vector-addr HOST:PORT] [--vector-http-url URL] [--vector-http-header 'Name: value'] [--vector-http-batch-size N] [--hostname NAME] [--http-listen ADDRESS:PORT] [--https-listen ADDRESS:PORT] [--http|--no-http] [--https|--no-https] [--web-server nginx|apache] [--tls-mode self-signed|file|acme] [--tls-cert PATH] [--tls-key PATH] [--acme-domain DOMAIN] [--acme-ip IP] [--acme-email EMAIL] [--acme-directory production|staging|URL] [--acme-cache DIR] [--acme-profile PROFILE] [--user NAME|UID] [--group NAME|GID] [--chroot DIR] [--keep-root]".into());
                 }
                 _ => return Err(format!("unknown argument: {arg}")),
             }
@@ -195,6 +411,19 @@ impl Config {
         if keep_root && (user.is_some() || group.is_some()) {
             return Err("--keep-root cannot be combined with --user or --group".into());
         }
+        if let Some(http) = &vector_http {
+            crate::events::validate_vector_http_url(&http.url)
+                .map_err(|error| format!("invalid Vector HTTP URL: {error}"))?;
+            if http.batch_size == 0 {
+                return Err("Vector HTTP batch_size must be greater than zero".into());
+            }
+            if http.flush_interval.is_zero() {
+                return Err("Vector HTTP flush_interval_ms must be greater than zero".into());
+            }
+            for (name, value) in &http.headers {
+                validate_http_header(name, value)?;
+            }
+        }
 
         Ok(Self {
             ssh_listen,
@@ -204,6 +433,7 @@ impl Config {
             log_file,
             log_format,
             vector_addr,
+            vector_http,
             hostname,
             http_listen,
             https_listen,
@@ -232,9 +462,84 @@ fn next_value(args: &mut impl Iterator<Item = String>, option: &str) -> Result<S
         .ok_or_else(|| format!("missing value after {option}"))
 }
 
+fn parse_socket(value: &str, name: &str) -> Result<SocketAddr, String> {
+    value
+        .parse()
+        .map_err(|_| format!("{name} must be a socket address such as 0.0.0.0:1234"))
+}
+
+fn parse_web_server(value: &str) -> Result<WebServer, String> {
+    match value {
+        "nginx" => Ok(WebServer::Nginx),
+        "apache" => Ok(WebServer::Apache),
+        _ => Err(format!(
+            "web server must be either nginx or apache, got {value}"
+        )),
+    }
+}
+
+fn parse_tls_mode(value: &str) -> Result<TlsMode, String> {
+    match value {
+        "self-signed" => Ok(TlsMode::SelfSigned),
+        "file" => Ok(TlsMode::File),
+        "acme" => Ok(TlsMode::Acme),
+        _ => Err(format!(
+            "TLS mode must be self-signed, file, or acme, got {value}"
+        )),
+    }
+}
+
+fn parse_log_format(value: &str) -> Result<LogFormat, String> {
+    match value {
+        "legacy" => Ok(LogFormat::Legacy),
+        "vector" => Ok(LogFormat::Vector),
+        _ => Err(format!(
+            "log format must be either legacy or vector, got {value}"
+        )),
+    }
+}
+
+fn default_vector_http() -> VectorHttp {
+    VectorHttp {
+        url: String::new(),
+        headers: Vec::new(),
+        batch_size: 100,
+        flush_interval: Duration::from_secs(1),
+    }
+}
+
+fn validate_http_header(name: &str, value: &str) -> Result<(), String> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+    {
+        return Err("Vector HTTP header names must be valid HTTP tokens".into());
+    }
+    if matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host" | "content-length" | "content-type" | "connection"
+    ) {
+        return Err(format!(
+            "Vector HTTP header {name} is managed by the HTTP output"
+        ));
+    }
+    if value
+        .bytes()
+        .any(|byte| (byte < b' ' && byte != b'\t') || byte == b'\x7f')
+    {
+        return Err(format!(
+            "Vector HTTP header {name} contains an invalid value"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Config, TlsMode, WebServer};
+    use std::path::PathBuf;
+    use std::time::Duration;
 
     #[test]
     fn ssh_listener_uses_the_ssh_specific_option() {
@@ -281,6 +586,117 @@ mod tests {
         .unwrap();
         assert_eq!(config.log_format, super::LogFormat::Vector);
         assert_eq!(config.vector_addr.as_deref(), Some("127.0.0.1:9000"));
+    }
+
+    #[test]
+    fn yaml_file_applies_nested_options_and_vector_http_settings() {
+        let config = parse_yaml(
+            "hostname: web01\nweb_server: apache\nssh:\n  listen: 127.0.0.1:2223\n  host_key: /tmp/host_key\nmysql:\n  enabled: false\n  listen: 127.0.0.1:3307\nhttp:\n  enabled: false\nlogging:\n  format: vector\n  vector_http:\n    url: http://127.0.0.1:9000/events\n    headers:\n      Authorization: Bearer token\n    batch_size: 12\n    flush_interval_ms: 250\nprivileges:\n  keep_root: true\n",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(config.hostname, "web01");
+        assert_eq!(config.web_server, WebServer::Apache);
+        assert_eq!(config.ssh_listen.to_string(), "127.0.0.1:2223");
+        assert_eq!(config.host_key, PathBuf::from("/tmp/host_key"));
+        assert!(config.no_mysql);
+        assert_eq!(config.mysql_listen.to_string(), "127.0.0.1:3307");
+        assert!(config.no_http);
+        assert_eq!(config.log_format, super::LogFormat::Vector);
+        assert!(config.keep_root);
+        let vector_http = config.vector_http.unwrap();
+        assert_eq!(vector_http.url, "http://127.0.0.1:9000/events");
+        assert_eq!(
+            vector_http.headers,
+            [("Authorization".into(), "Bearer token".into())]
+        );
+        assert_eq!(vector_http.batch_size, 12);
+        assert_eq!(vector_http.flush_interval, Duration::from_millis(250));
+    }
+
+    #[test]
+    fn example_yaml_is_valid() {
+        let config = parse_yaml(include_str!("../owl.example.yaml"), &[]).unwrap();
+        assert_eq!(config.hostname, "web01");
+        assert_eq!(
+            config.vector_http.unwrap().url,
+            "http://127.0.0.1:9001/events"
+        );
+    }
+
+    #[test]
+    fn cli_overrides_yaml_values_and_replaces_yaml_lists() {
+        let config = parse_yaml(
+            "hostname: from-file\ntls:\n  mode: acme\nacme:\n  domains: [file.example.test]\n  ips: [192.0.2.1]\n",
+            &["--hostname", "from-cli", "--acme-domain", "cli.example.test", "--acme-ip", "192.0.2.2"],
+        )
+        .unwrap();
+        assert_eq!(config.hostname, "from-cli");
+        assert_eq!(config.acme_domains, ["cli.example.test"]);
+        assert_eq!(config.acme_ips, ["192.0.2.2"]);
+        assert_eq!(config.acme_profile.as_deref(), Some("shortlived"));
+    }
+
+    #[test]
+    fn yaml_unknown_keys_are_rejected() {
+        assert!(
+            parse_yaml("hostnmae: typo\n", &[])
+                .unwrap_err()
+                .contains("cannot parse config file")
+        );
+    }
+
+    #[test]
+    fn vector_http_flags_validate_url_and_parse_headers() {
+        let config = Config::parse_args(
+            [
+                "owl",
+                "--vector-http-url",
+                "https://vector.example.test/ingest",
+                "--vector-http-header",
+                "Authorization: Bearer secret",
+                "--vector-http-header",
+                "X-Site: west",
+                "--vector-http-batch-size",
+                "25",
+            ]
+            .map(str::to_string),
+        )
+        .unwrap();
+        let sink = config.vector_http.unwrap();
+        assert_eq!(sink.url, "https://vector.example.test/ingest");
+        assert_eq!(sink.batch_size, 25);
+        assert_eq!(sink.headers.len(), 2);
+        assert!(
+            Config::parse_args(
+                ["owl", "--vector-http-url", "ftp://vector.example.test"].map(str::to_string)
+            )
+            .is_err()
+        );
+        assert!(
+            Config::parse_args(
+                ["owl", "--vector-http-url", "http://vector.example.test:bad"].map(str::to_string)
+            )
+            .is_err()
+        );
+    }
+
+    fn parse_yaml(contents: &str, overrides: &[&str]) -> Result<Config, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+
+        let path = std::env::temp_dir().join(format!(
+            "owl-config-{}-{}.yaml",
+            std::process::id(),
+            NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, contents).map_err(|error| error.to_string())?;
+        let mut args = vec!["owl".to_string(), "--config".to_string()];
+        args.push(path.to_string_lossy().into_owned());
+        args.extend(overrides.iter().map(|value| (*value).to_string()));
+        let result = Config::parse_args(args);
+        let _ = std::fs::remove_file(path);
+        result
     }
 
     #[test]

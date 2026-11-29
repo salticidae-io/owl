@@ -66,6 +66,7 @@ async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         config.log_format,
         config.hostname.clone(),
         config.vector_addr.clone(),
+        config.vector_http.clone(),
     )?;
     let host_key = load_or_create_host_key(&config.host_key)?;
     let ssh_config = russh::server::Config {

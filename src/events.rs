@@ -1,14 +1,16 @@
-use crate::config::LogFormat;
+use crate::config::{LogFormat, VectorHttp};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Serialize)]
 pub struct Event<'a> {
@@ -25,6 +27,7 @@ pub struct EventLogger {
     format: LogFormat,
     hostname: Arc<str>,
     vector_sender: Option<SyncSender<Vec<u8>>>,
+    vector_http_sender: Option<SyncSender<Vec<u8>>>,
 }
 
 enum Output {
@@ -38,6 +41,7 @@ impl EventLogger {
         format: LogFormat,
         hostname: String,
         vector_addr: Option<String>,
+        vector_http: Option<VectorHttp>,
     ) -> io::Result<Self> {
         let output = match path {
             Some(path) => Output::File(OpenOptions::new().create(true).append(true).open(path)?),
@@ -48,11 +52,17 @@ impl EventLogger {
             thread::spawn(move || run_vector_sink(address, receiver));
             sender
         });
+        let vector_http_sender = vector_http.map(|settings| {
+            let (sender, receiver) = mpsc::sync_channel(1024);
+            thread::spawn(move || run_vector_http_sink(settings, receiver));
+            sender
+        });
         Ok(Self {
             output: Arc::new(Mutex::new(output)),
             format,
             hostname: Arc::from(hostname),
             vector_sender,
+            vector_http_sender,
         })
     }
 
@@ -72,18 +82,20 @@ impl EventLogger {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
         let timestamp = now.as_secs();
-        let vector_line =
-            (self.format == LogFormat::Vector || self.vector_sender.is_some()).then(|| {
-                vector_event_line(
-                    now.as_millis(),
-                    kind,
-                    peer,
-                    username,
-                    detail,
-                    fields,
-                    &self.hostname,
-                )
-            });
+        let vector_line = (self.format == LogFormat::Vector
+            || self.vector_sender.is_some()
+            || self.vector_http_sender.is_some())
+        .then(|| {
+            vector_event_line(
+                now.as_millis(),
+                kind,
+                peer,
+                username,
+                detail,
+                fields,
+                &self.hostname,
+            )
+        });
         let line = match self.format {
             LogFormat::Legacy => {
                 let event = Event {
@@ -112,10 +124,22 @@ impl EventLogger {
             }
         }
 
-        if let (Some(sender), Some(mut vector_line)) = (&self.vector_sender, vector_line) {
+        if let Some(mut vector_line) = vector_line {
             vector_line.push(b'\n');
-            if let Err(TrySendError::Full(_)) = sender.try_send(vector_line) {
-                log::warn!("dropping Vector event because the output queue is full");
+            for sender in [&self.vector_sender, &self.vector_http_sender]
+                .into_iter()
+                .flatten()
+            {
+                if let Err(error) = sender.try_send(vector_line.clone()) {
+                    match error {
+                        TrySendError::Full(_) => {
+                            log::warn!("dropping Vector event because the output queue is full");
+                        }
+                        TrySendError::Disconnected(_) => {
+                            log::warn!("dropping Vector event because an output worker stopped");
+                        }
+                    }
+                }
             }
         }
     }
@@ -246,13 +270,300 @@ fn connect_vector(address: &str) -> io::Result<TcpStream> {
     }))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct VectorHttpEndpoint {
+    secure: bool,
+    host: String,
+    host_header: String,
+    port: u16,
+    path: String,
+}
+
+fn parse_vector_http_url(url: &str) -> io::Result<VectorHttpEndpoint> {
+    let (secure, rest, default_port) = if let Some(rest) = url.strip_prefix("http://") {
+        (false, rest, 80)
+    } else if let Some(rest) = url.strip_prefix("https://") {
+        (true, rest, 443)
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Vector HTTP URL must use http:// or https://",
+        ));
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Vector HTTP URL must have a host and cannot include credentials",
+        ));
+    }
+
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let close = bracketed.find(']').ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "malformed IPv6 host in Vector URL",
+            )
+        })?;
+        let host = &bracketed[..close];
+        let after = &bracketed[close + 1..];
+        let port = if after.is_empty() {
+            default_port
+        } else {
+            after
+                .strip_prefix(':')
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "malformed Vector URL port")
+                })?
+                .parse::<u16>()
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "invalid Vector URL port")
+                })?
+        };
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid IPv6 host in Vector URL",
+            ));
+        }
+        (host.to_string(), port)
+    } else {
+        let mut pieces = authority.split(':');
+        let host = pieces.next().unwrap_or_default();
+        let port = match (pieces.next(), pieces.next()) {
+            (None, None) => default_port,
+            (Some(port), None) => port.parse::<u16>().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid Vector URL port")
+            })?,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "IPv6 Vector URL hosts must be enclosed in brackets",
+                ));
+            }
+        };
+        if host.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Vector HTTP URL must have a host",
+            ));
+        }
+        (host.to_string(), port)
+    };
+    if port == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Vector URL port must be greater than zero",
+        ));
+    }
+
+    let remainder = &rest[authority_end..];
+    let path_and_query = remainder.split('#').next().unwrap_or_default();
+    let path = if path_and_query.is_empty() {
+        "/".to_string()
+    } else if path_and_query.starts_with('?') {
+        format!("/{path_and_query}")
+    } else {
+        path_and_query.to_string()
+    };
+
+    Ok(VectorHttpEndpoint {
+        secure,
+        host,
+        host_header: authority.to_string(),
+        port,
+        path,
+    })
+}
+
+pub(crate) fn validate_vector_http_url(url: &str) -> Result<(), String> {
+    parse_vector_http_url(url)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+fn run_vector_http_sink(settings: VectorHttp, receiver: Receiver<Vec<u8>>) {
+    let endpoint = match parse_vector_http_url(&settings.url) {
+        Ok(endpoint) => endpoint,
+        Err(error) => {
+            log::error!("invalid Vector HTTP URL {}: {error}", settings.url);
+            return;
+        }
+    };
+    let tls_config = if endpoint.secure {
+        match vector_http_tls_config() {
+            Ok(config) => Some(config),
+            Err(error) => {
+                log::error!("cannot initialize TLS for Vector HTTP output: {error}");
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let mut backoff = Duration::from_millis(100);
+
+    loop {
+        let first = match receiver.recv() {
+            Ok(line) => line,
+            Err(_) => return,
+        };
+        let mut batch = first;
+        let mut lines = 1;
+        let mut disconnected = false;
+        let deadline = Instant::now() + settings.flush_interval;
+        while lines < settings.batch_size {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match receiver.recv_timeout(remaining) {
+                Ok(line) => {
+                    batch.extend_from_slice(&line);
+                    lines += 1;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+
+        loop {
+            let result = send_vector_http_batch(&endpoint, tls_config.as_ref(), &settings, &batch);
+            match result {
+                Ok(()) => {
+                    backoff = Duration::from_millis(100);
+                    break;
+                }
+                Err(error) => {
+                    log::warn!(
+                        "cannot send Vector HTTP batch to {}: {error}; retrying in {backoff:?}",
+                        settings.url
+                    );
+                    thread::sleep(backoff);
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                }
+            }
+        }
+        if disconnected {
+            return;
+        }
+    }
+}
+
+fn vector_http_tls_config() -> io::Result<Arc<ClientConfig>> {
+    let native_roots = rustls_native_certs::load_native_certs();
+    let mut roots = RootCertStore::empty();
+    for certificate in native_roots.certs {
+        roots.add(certificate).map_err(invalid_data)?;
+    }
+    if roots.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no native root certificates were loaded",
+        ));
+    }
+    if !native_roots.errors.is_empty() {
+        log::warn!(
+            "some native certificate roots could not be loaded: {:?}",
+            native_roots.errors
+        );
+    }
+    ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(invalid_data)
+        .map(|builder| Arc::new(builder.with_root_certificates(roots).with_no_client_auth()))
+}
+
+fn send_vector_http_batch(
+    endpoint: &VectorHttpEndpoint,
+    tls_config: Option<&Arc<ClientConfig>>,
+    settings: &VectorHttp,
+    body: &[u8],
+) -> io::Result<()> {
+    let address = (endpoint.host.as_str(), endpoint.port)
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "Vector HTTP host resolved to no endpoints",
+            )
+        })?;
+    let mut tcp = TcpStream::connect_timeout(&address, Duration::from_secs(5))?;
+    tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
+    tcp.set_write_timeout(Some(Duration::from_secs(5)))?;
+    if let Some(tls_config) = tls_config {
+        let server_name = endpoint
+            .host
+            .parse::<IpAddr>()
+            .map(|address| ServerName::IpAddress(address.into()))
+            .or_else(|_| ServerName::try_from(endpoint.host.clone()).map_err(|_| ()))
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid TLS server name"))?;
+        let connection =
+            ClientConnection::new(Arc::clone(tls_config), server_name).map_err(invalid_data)?;
+        let mut stream = StreamOwned::new(connection, tcp);
+        write_vector_http_request(&mut stream, endpoint, settings, body)
+    } else {
+        write_vector_http_request(&mut tcp, endpoint, settings, body)
+    }
+}
+
+fn write_vector_http_request(
+    stream: &mut (impl Read + Write),
+    endpoint: &VectorHttpEndpoint,
+    settings: &VectorHttp,
+    body: &[u8],
+) -> io::Result<()> {
+    write!(
+        stream,
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n",
+        endpoint.path,
+        endpoint.host_header,
+        body.len()
+    )?;
+    for (name, value) in &settings.headers {
+        write!(stream, "{name}: {value}\r\n")?;
+    }
+    stream.write_all(b"\r\n")?;
+    stream.write_all(body)?;
+    stream.flush()?;
+
+    let mut status_line = String::new();
+    BufReader::new(stream).read_line(&mut status_line)?;
+    let status = status_line
+        .split_ascii_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid Vector HTTP status line",
+            )
+        })?;
+    if !(200..300).contains(&status) {
+        return Err(io::Error::other(format!(
+            "Vector HTTP endpoint returned status {status}"
+        )));
+    }
+    Ok(())
+}
+
+fn invalid_data(error: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Event, EventLogger, format_timestamp};
-    use crate::config::LogFormat;
+    use crate::config::{LogFormat, VectorHttp};
     use serde_json::{Map, Value};
-    use std::io::BufRead;
+    use std::io::{BufRead, Read, Write};
     use std::net::TcpListener;
+    use std::time::Duration;
 
     #[test]
     fn formats_epoch_as_rfc3339() {
@@ -339,6 +650,7 @@ mod tests {
             LogFormat::Vector,
             "test-host".to_string(),
             Some(address.to_string()),
+            None,
         )
         .unwrap();
         logger.record("ssh_connect", "127.0.0.1:12345", None, None);
@@ -348,5 +660,100 @@ mod tests {
         assert_eq!(event["event_type"], "ssh_connect");
         assert_eq!(event["service"], "ssh");
         assert_eq!(event["src_port"], 12345);
+    }
+
+    #[test]
+    fn parses_vector_http_urls_with_ports_paths_queries_and_ipv6() {
+        assert_eq!(
+            super::parse_vector_http_url("http://vector.example.test:9000/events?source=owl")
+                .unwrap(),
+            super::VectorHttpEndpoint {
+                secure: false,
+                host: "vector.example.test".into(),
+                host_header: "vector.example.test:9000".into(),
+                port: 9000,
+                path: "/events?source=owl".into(),
+            }
+        );
+        let endpoint = super::parse_vector_http_url("https://[::1]/ingest").unwrap();
+        assert_eq!(endpoint.host, "::1");
+        assert_eq!(endpoint.port, 443);
+        assert_eq!(endpoint.path, "/ingest");
+        assert_eq!(
+            super::parse_vector_http_url("http://host?source=owl")
+                .unwrap()
+                .path,
+            "/?source=owl"
+        );
+        for invalid in [
+            "ftp://vector.example.test",
+            "http://user@vector.example.test",
+            "http://vector.example.test:bad",
+            "https://[::1",
+        ] {
+            assert!(super::parse_vector_http_url(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn vector_http_sink_posts_batched_ndjson_to_local_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream);
+            let mut request = String::new();
+            let mut content_length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some(value) = line
+                    .strip_prefix("Content-Length:")
+                    .or_else(|| line.strip_prefix("content-length:"))
+                {
+                    content_length = value.trim().parse::<usize>().unwrap();
+                }
+                request.push_str(&line);
+            }
+            let mut body = vec![0; content_length];
+            reader.read_exact(&mut body).unwrap();
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            (request, String::from_utf8(body).unwrap())
+        });
+        let logger = EventLogger::new(
+            None,
+            LogFormat::Legacy,
+            "http-test".into(),
+            None,
+            Some(VectorHttp {
+                url: format!("http://{address}/ingest"),
+                headers: vec![("X-Token".into(), "test-token".into())],
+                batch_size: 2,
+                flush_interval: Duration::from_secs(2),
+            }),
+        )
+        .unwrap();
+        logger.record("ssh_connect", "127.0.0.1:2222", None, None);
+        logger.record("mysql_connect", "127.0.0.1:3306", Some("root"), None);
+        drop(logger);
+
+        let (request, body) = server.join().unwrap();
+        assert!(request.starts_with("POST /ingest HTTP/1.1\r\n"));
+        assert!(request.contains("Content-Type: application/x-ndjson\r\n"));
+        assert!(request.contains("X-Token: test-token\r\n"));
+        assert_eq!(body.lines().count(), 2);
+        let events: Vec<Value> = body
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events[0]["event_type"], "ssh_connect");
+        assert_eq!(events[1]["event_type"], "mysql_connect");
+        assert_eq!(events[1]["username"], "root");
     }
 }

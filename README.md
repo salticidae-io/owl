@@ -46,6 +46,18 @@ Cryptography uses `ring` (through `russh` and `rustls`); `aws-lc-rs` is not used
 RUST_LOG=info ./target/release/owl --hostname web01 --log-file events.jsonl
 ```
 
+Load the full configuration from YAML, then override individual values with
+command-line options:
+
+```sh
+./target/release/owl --config owl.example.yaml --hostname web02
+```
+
+The supported nested keys and their defaults are shown in
+[`owl.example.yaml`](owl.example.yaml). Unknown keys are rejected so spelling
+mistakes fail at startup; repeatable CLI ACME identifier options replace the
+corresponding YAML list.
+
 ### Options
 
 | Option | Default | Description |
@@ -54,10 +66,10 @@ RUST_LOG=info ./target/release/owl --hostname web01 --log-file events.jsonl
 | `--host-key PATH` | `owl_host_key` | SSH host key; an Ed25519 key is generated if the file is missing |
 | `--hostname NAME` | `ubuntu` | Hostname shown in the fake system |
 | `--mysql-listen ADDR:PORT` | `0.0.0.0:3306` | MariaDB listener |
-| `--no-mysql` | | Disable MariaDB |
+| `--mysql` / `--no-mysql` | | Enable or disable MariaDB |
 | `--http-listen ADDR:PORT` | `0.0.0.0:8080` | HTTP listener |
 | `--https-listen ADDR:PORT` | `0.0.0.0:8443` | HTTPS listener |
-| `--no-http` / `--no-https` | | Disable the HTTP or HTTPS listener |
+| `--http` / `--no-http`, `--https` / `--no-https` | | Enable or disable the HTTP and HTTPS listeners |
 | `--web-server nginx\|apache` | `nginx` | Web server persona |
 | `--tls-mode self-signed\|file\|acme` | `self-signed` | Where the HTTPS certificate comes from |
 | `--tls-cert PATH` / `--tls-key PATH` | | PEM certificate chain and key (required for `file`) |
@@ -74,6 +86,10 @@ RUST_LOG=info ./target/release/owl --hostname web01 --log-file events.jsonl
 | `--log-file PATH` | stderr | Event log destination |
 | `--log-format legacy\|vector` | `legacy` | Event JSON schema |
 | `--vector-addr HOST:PORT` | | Also stream Vector events over TCP |
+| `--config PATH` | | Load the YAML configuration file before applying CLI overrides |
+| `--vector-http-url URL` | | POST Vector NDJSON events to an `http://` or `https://` endpoint |
+| `--vector-http-header 'Name: value'` | | Add a request header; repeatable and replaces YAML headers when supplied |
+| `--vector-http-batch-size N` | `100` | Flush an HTTP batch after this many events |
 
 ### TLS certificates
 
@@ -101,8 +117,14 @@ commands, `ssh_disconnect`, `mysql_connect`, MariaDB auth attempts and queries,
 meant for [Vector](https://vector.dev) with RFC 3339 `timestamp`,
 `message`, `host`, `service`, `event_type`, `src_ip`, `src_port`, `username`,
 and structured authentication fields. See [`vector.toml`](vector.toml) for an
-example Vector configuration that reads events from either the TCP socket or the
-log file. Non-empty HTTP request bodies are logged in full; URL-encoded forms
+example Vector configuration that reads events from the TCP socket, HTTP input,
+or log file. The optional Vector HTTP sink sends batches as NDJSON with
+`Content-Type: application/x-ndjson`; batches flush when full or after one
+second by default. It retries failed requests with backoff and uses system root
+certificates for HTTPS. If the bounded output queue fills during an outage,
+events are dropped with a warning. HTTP sink events always use the Vector
+schema; the local file/stderr schema is still selected by `--log-format`.
+Non-empty HTTP request bodies are logged in full; URL-encoded forms
 also include decoded fields, and binary bodies are represented as base64. All
 request headers are logged in order with their original casing, including
 duplicate headers.

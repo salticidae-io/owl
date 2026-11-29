@@ -6,9 +6,20 @@ address = "0.0.0.0:9000"
 framing.method = "newline_delimited"
 decoding.codec = "json"
 
+# Alternative HTTP input: configure owl with
+# --vector-http-url http://127.0.0.1:9001/events
+[sources.owl_http]
+type = "http_server"
+address = "0.0.0.0:9001"
+method = "POST"
+path = "/events"
+strict_path = true
+decoding.codec = "json"
+framing.method = "newline_delimited"
+
 [sinks.owl_events]
 type = "console"
-inputs = ["owl_socket"]
+inputs = ["owl_socket", "owl_http"]
 target = "stdout"
 encoding.codec = "json"
 
