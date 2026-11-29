@@ -128,6 +128,8 @@ The GitHub Actions workflow builds `.deb` packages for Ubuntu 24.04 Noble and
 Ubuntu 26.04 Resolute on `amd64` and `arm64`. It runs only when a pull request
 into `main` is merged (pull requests closed without merging and direct pushes
 are skipped) and publishes the packages as downloadable workflow artifacts.
+Publishing a GitHub release also builds all four packages and attaches them to
+that release.
 
 Install a downloaded package and its dependencies with:
 

@@ -4,6 +4,8 @@ on:
   pull_request:
     types: [closed]
     branches: [main]
+  release:
+    types: [published]
 
 permissions:
   contents: read
@@ -11,7 +13,7 @@ permissions:
 jobs:
   build:
     name: ${{ matrix.codename }} / ${{ matrix.arch }}
-    if: github.event.pull_request.merged == true
+    if: github.event_name == 'release' || github.event.pull_request.merged == true
     runs-on: ${{ matrix.runner }}
     container:
       image: ubuntu:${{ matrix.codename }}
@@ -37,7 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.ref }}
 
       - name: Install build dependencies
         run: |
@@ -73,3 +75,23 @@ jobs:
           path: target/debian/*.deb
           if-no-files-found: error
           retention-days: 14
+
+  release:
+    name: Attach packages to release
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: owl-deb-*
+          path: dist
+          merge-multiple: true
+
+      - name: Upload packages to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" dist/*.deb --clobber --repo "$GITHUB_REPOSITORY"
