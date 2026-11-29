@@ -150,6 +150,25 @@ the system's `nobody` account by default. The package creates `/var/lib/owl` for
 root-owned keys and logs, and gives `nobody` access to `/var/lib/owl/acme` for
 certificate issuance and renewal. Purging the package removes `/var/lib/owl`.
 
+## Releasing
+
+Install [`cargo-release`](https://crates.io/crates/cargo-release), then run the
+release helper from a clean, up-to-date `main` branch:
+
+```sh
+cargo install cargo-release --locked
+scripts/release.sh patch
+```
+
+The helper checks formatting, Clippy, and tests, then asks cargo-release to show
+the proposed version bump, commit, tag, and push without making changes. Use
+`minor`, `major`, or an explicit `X.Y.Z` instead of `patch` when appropriate.
+After reviewing the dry run, append `--execute` to perform the release. The
+script creates a GitHub release with generated notes when the `gh` CLI is
+installed and authenticated; otherwise it prints the command to run manually.
+Publishing the GitHub release triggers the package workflow for all four Ubuntu
+targets. cargo-release does not publish this application to crates.io.
+
 ## Disclaimer
 
 `owl` is meant for research and threat intelligence. Run it on isolated hosts,
