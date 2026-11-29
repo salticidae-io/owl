@@ -106,7 +106,7 @@ async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     };
     let challenges = tls_setup.as_ref().map_or_else(
         || Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
-        |(_, challenges, _)| challenges.clone(),
+        |(_, challenges, _, _)| challenges.clone(),
     );
     let web_settings = web::WebSettings {
         persona: config.web_server,
@@ -125,7 +125,10 @@ async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     };
 
     let https_settings = web_settings;
-    let tls_config = tls_setup.map(|(tls_config, _, _)| tls_config);
+    let (tls_config, acme_task) = match tls_setup {
+        Some((tls_config, _, _, acme_task)) => (Some(tls_config), acme_task),
+        None => (None, None),
+    };
     let https_future = async move {
         if let (Some(listener), Some(tls_config)) = (https_listener, tls_config) {
             web::serve_https(listener, https_settings, tls_config).await?;
@@ -136,6 +139,9 @@ async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     };
 
     privs::drop_privileges(&config)?;
+    if let Some(acme_task) = acme_task {
+        acme_task.start();
+    }
     tokio::try_join!(ssh_future, mysql_future, http_future, https_future)?;
     Ok(())
 }
