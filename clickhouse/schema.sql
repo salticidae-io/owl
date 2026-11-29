@@ -17,6 +17,12 @@ CREATE TABLE IF NOT EXISTS owl.events
     fingerprint String,
     key_algorithm String,
 
+    command String,
+    command_mode LowCardinality(String),
+    cwd String,
+    exit_status UInt32,
+    channel String,
+
     `database` String,
     plugin String,
     client_attrs Map(String, String),

@@ -9,6 +9,13 @@ pub struct ShellOutput {
     pub status: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutedCommand {
+    pub line: String,
+    pub cwd: String,
+    pub status: u32,
+}
+
 #[derive(Debug, Clone)]
 enum Token {
     Word(String),
@@ -32,6 +39,7 @@ pub struct Shell {
     home: String,
     env: Vec<(String, String)>,
     history: Vec<String>,
+    executed: Vec<ExecutedCommand>,
     input: String,
     escape: bool,
     ended: bool,
@@ -76,6 +84,7 @@ impl Shell {
                 ("USER".into(), username),
             ],
             history: Vec::new(),
+            executed: Vec::new(),
             input: String::new(),
             escape: false,
             ended: false,
@@ -117,6 +126,7 @@ impl Shell {
                 status: 0,
             };
         }
+        let cwd = self.cwd.clone();
         self.history.push(line.to_string());
         let tokens = tokenize(line);
         let mut words = Vec::new();
@@ -178,11 +188,20 @@ impl Shell {
         if exit {
             self.ended = true;
         }
+        self.executed.push(ExecutedCommand {
+            line: line.to_string(),
+            cwd,
+            status,
+        });
         ShellOutput {
             text: output,
             exit,
             status,
         }
+    }
+
+    pub fn take_executed(&mut self) -> Vec<ExecutedCommand> {
+        std::mem::take(&mut self.executed)
     }
 
     pub fn handle_input(&mut self, data: &[u8]) -> (Vec<u8>, bool) {
@@ -530,5 +549,31 @@ mod tests {
         assert!(!ended);
         let (_, ended) = shell.handle_input(b"exit\n");
         assert!(ended);
+    }
+
+    #[test]
+    fn records_executed_lines_with_original_cwd_and_status() {
+        let mut shell = Shell::new_with_web_server("ubuntu", "ubuntu", WebServer::Nginx);
+
+        shell.run_line("cd /tmp");
+        shell.run_line("cat missing-file");
+        shell.run_line("   ");
+
+        assert_eq!(
+            shell.take_executed(),
+            vec![
+                super::ExecutedCommand {
+                    line: "cd /tmp".into(),
+                    cwd: "/home/ubuntu".into(),
+                    status: 0,
+                },
+                super::ExecutedCommand {
+                    line: "cat missing-file".into(),
+                    cwd: "/tmp".into(),
+                    status: 1,
+                },
+            ]
+        );
+        assert!(shell.take_executed().is_empty());
     }
 }

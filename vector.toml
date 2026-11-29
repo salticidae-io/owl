@@ -17,14 +17,44 @@ strict_path = true
 decoding.codec = "json"
 framing.method = "newline_delimited"
 
+# owl releases before ssh_command emitted SSH commands as `command` events with
+# the command text only in `message`. Normalise them so every downstream
+# filter can match on `event_type == "ssh_command"` alone.
+[transforms.owl_normalize]
+type = "remap"
+inputs = ["owl_socket", "owl_http"]
+source = '''
+if .event_type == "command" {
+  .event_type = "ssh_command"
+  if !exists(.command) {
+    .command = .message
+  }
+}
+'''
+
+# Only SSH commands (exec requests and interactive shell lines). Use it as the
+# input of a sink that should receive just attacker commands.
+[transforms.owl_ssh_commands]
+type = "filter"
+inputs = ["owl_normalize"]
+condition = '.event_type == "ssh_command"'
+
 [sinks.owl_events]
 type = "console"
-inputs = ["owl_socket", "owl_http"]
+inputs = ["owl_normalize"]
 target = "stdout"
 encoding.codec = "json"
 
+# SSH commands only, one JSON object per line, in a daily file.
+[sinks.owl_ssh_commands_file]
+type = "file"
+inputs = ["owl_ssh_commands"]
+path = "/var/log/vector/owl-ssh-commands-%Y-%m-%d.jsonl"
+encoding.codec = "json"
+framing.method = "newline_delimited"
+
 # Alternative to the socket source above: replace [sources.owl_socket] with
-# this file source and change the sink input to ["owl_file"].
+# this file source and change the owl_normalize input to ["owl_file"].
 # [sources.owl_file]
 # type = "file"
 # include = ["/var/log/owl/events.jsonl"]
@@ -37,7 +67,7 @@ encoding.codec = "json"
 # if you do not also want events written to stdout.
 # [transforms.owl_clickhouse_form]
 # type = "remap"
-# inputs = ["owl_socket", "owl_http"]
+# inputs = ["owl_normalize"]
 # source = '''
 # if exists(.form) {
 #   .form = encode_json(.form)
