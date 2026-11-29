@@ -35,6 +35,7 @@ struct Request {
     query: Option<String>,
     version: String,
     headers: HashMap<String, String>,
+    raw_headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
 
@@ -220,6 +221,7 @@ where
             (path.to_string(), Some(query.to_string()))
         });
     let mut headers = HashMap::new();
+    let mut original_headers = Vec::new();
     for line in lines {
         if line.is_empty() {
             continue;
@@ -235,6 +237,7 @@ where
         {
             return Err(ParseError::Malformed);
         }
+        original_headers.push((name.to_string(), value.to_string()));
         let key = name.to_ascii_lowercase();
         headers
             .entry(key)
@@ -268,6 +271,7 @@ where
         query,
         version: version.to_string(),
         headers,
+        raw_headers: original_headers,
         body,
     }))
 }
@@ -498,23 +502,50 @@ fn log_request(
     sni: Option<&str>,
     status: u16,
 ) {
+    let (detail, fields) = request_fields(request, tls, sni, status);
+    settings.events.record_with(
+        "http_request",
+        &peer.to_string(),
+        None,
+        Some(&detail),
+        fields,
+    );
+}
+
+fn request_fields(
+    request: &Request,
+    tls: bool,
+    sni: Option<&str>,
+    status: u16,
+) -> (String, Map<String, Value>) {
     let headers = request
         .headers
         .iter()
         .map(|(key, value)| (key.clone(), Value::String(value.clone())))
         .collect::<Map<_, _>>();
+    let header_list = Value::Array(
+        request
+            .raw_headers
+            .iter()
+            .map(|(name, value)| {
+                Value::Object(Map::from_iter([
+                    ("name".to_string(), Value::String(name.clone())),
+                    ("value".to_string(), Value::String(value.clone())),
+                ]))
+            })
+            .collect(),
+    );
     let mut fields = Map::from_iter([
         ("method".to_string(), Value::String(request.method.clone())),
         ("path".to_string(), Value::String(request.path.clone())),
         ("headers".to_string(), Value::Object(headers)),
+        ("header_list".to_string(), header_list.clone()),
+        (
+            "header_count".to_string(),
+            Value::from(request.raw_headers.len()),
+        ),
         ("tls".to_string(), Value::Bool(tls)),
         ("status".to_string(), Value::from(status)),
-        (
-            "body_preview".to_string(),
-            Value::String(
-                String::from_utf8_lossy(&request.body[..request.body.len().min(512)]).into_owned(),
-            ),
-        ),
     ]);
     if let Some(query) = &request.query {
         fields.insert("query".to_string(), Value::String(query.clone()));
@@ -525,26 +556,179 @@ fn log_request(
     if let Some(sni) = sni {
         fields.insert("sni".to_string(), Value::String(sni.to_string()));
     }
-    settings.events.record_with(
-        "http_request",
-        &peer.to_string(),
-        None,
-        Some(&format!(
-            "{} {} -> {}",
-            request.method, request.path, status
-        )),
-        fields,
-    );
+    let mut detail = format!("{} {} -> {}", request.method, request.path, status);
+    detail.push_str(" headers=");
+    detail.push_str(&header_list.to_string());
+    if !request.body.is_empty() {
+        fields.insert("body_length".to_string(), Value::from(request.body.len()));
+        let body_hash = ring::digest::digest(&ring::digest::SHA256, &request.body);
+        fields.insert(
+            "body_sha256".to_string(),
+            Value::String(
+                body_hash
+                    .as_ref()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect(),
+            ),
+        );
+        if let Some(content_type) = request.headers.get("content-type") {
+            fields.insert(
+                "content_type".to_string(),
+                Value::String(content_type.clone()),
+            );
+            if content_type.split(';').next().is_some_and(|media_type| {
+                media_type
+                    .trim()
+                    .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+            }) {
+                fields.insert(
+                    "form".to_string(),
+                    Value::Object(parse_form(&String::from_utf8_lossy(&request.body))),
+                );
+            }
+        }
+        match std::str::from_utf8(&request.body) {
+            Ok(body) => {
+                fields.insert("body".to_string(), Value::String(body.to_string()));
+            }
+            Err(_) => {
+                fields.insert(
+                    "body_base64".to_string(),
+                    Value::String(base64_encode(&request.body)),
+                );
+            }
+        }
+        detail.push_str(" body=");
+        detail.push_str(&body_detail(&request.body));
+    }
+    (detail, fields)
+}
+
+fn parse_form(form: &str) -> Map<String, Value> {
+    let mut fields = Map::new();
+    for pair in form.split('&').filter(|pair| !pair.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = url_decode(key);
+        let value = Value::String(url_decode(value));
+        if let Some(existing) = fields.get_mut(&key) {
+            if let Some(values) = existing.as_array_mut() {
+                values.push(value);
+            } else {
+                let previous = std::mem::replace(existing, Value::Null);
+                *existing = Value::Array(vec![previous, value]);
+            }
+        } else {
+            fields.insert(key, value);
+        }
+    }
+    fields
+}
+
+fn url_decode(input: &str) -> String {
+    let input = input.as_bytes();
+    let mut decoded = Vec::with_capacity(input.len());
+    let mut index = 0;
+    while index < input.len() {
+        match input[index] {
+            b'+' => {
+                decoded.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < input.len() => {
+                match (hex_value(input[index + 1]), hex_value(input[index + 2])) {
+                    (Some(high), Some(low)) => {
+                        decoded.push((high << 4) | low);
+                        index += 3;
+                    }
+                    _ => {
+                        decoded.push(b'%');
+                        index += 1;
+                    }
+                }
+            }
+            byte => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied();
+        let third = chunk.get(2).copied();
+        encoded.push(ALPHABET[(first >> 2) as usize] as char);
+        encoded
+            .push(ALPHABET[(((first & 0x03) << 4) | (second.unwrap_or(0) >> 4)) as usize] as char);
+        if let Some(second) = second {
+            encoded.push(
+                ALPHABET[(((second & 0x0f) << 2) | (third.unwrap_or(0) >> 6)) as usize] as char,
+            );
+        } else {
+            encoded.push('=');
+        }
+        if let Some(third) = third {
+            encoded.push(ALPHABET[(third & 0x3f) as usize] as char);
+        } else {
+            encoded.push('=');
+        }
+    }
+    encoded
+}
+
+fn body_detail(body: &[u8]) -> String {
+    const MAX_DETAIL_BYTES: usize = 2048;
+    let encoded;
+    let body = match std::str::from_utf8(body) {
+        Ok(body) => body,
+        Err(_) => {
+            encoded = base64_encode(body);
+            &encoded
+        }
+    };
+    let mut detail = String::new();
+    let mut characters = body.chars().peekable();
+    let mut truncated = false;
+    while let Some(character) = characters.next() {
+        let escaped = character.escape_debug().to_string();
+        let marker_len = if characters.peek().is_some() { 3 } else { 0 };
+        if detail.len() + escaped.len() + marker_len > MAX_DETAIL_BYTES {
+            truncated = true;
+            break;
+        }
+        detail.push_str(&escaped);
+    }
+    if truncated {
+        detail.push_str("...");
+    }
+    detail
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_BODY_SIZE, MAX_HEADER_SIZE, ParseError, Response, WebSettings, error_response,
-        read_request, route_request, server_name, write_response,
+        MAX_BODY_SIZE, MAX_HEADER_SIZE, ParseError, Request, Response, WebSettings, base64_encode,
+        body_detail, error_response, parse_form, read_request, request_fields, route_request,
+        server_name, url_decode, write_response,
     };
     use crate::config::{LogFormat, WebServer};
     use crate::events::EventLogger;
+    use serde_json::{Value, json};
     use std::collections::HashMap;
     use std::sync::{Arc, RwLock};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
@@ -578,7 +762,128 @@ mod tests {
         assert_eq!(request.method, "POST");
         assert_eq!(request.path, "/login");
         assert_eq!(request.query.as_deref(), Some("next=%2F"));
+        assert_eq!(
+            request.raw_headers,
+            vec![
+                ("Host".to_string(), "example.test".to_string()),
+                ("Content-Length".to_string(), "4".to_string())
+            ]
+        );
         assert_eq!(request.body, b"user");
+    }
+
+    #[test]
+    fn decodes_form_values_and_collects_repeated_keys() {
+        assert_eq!(url_decode("first+last%21"), "first last!");
+        assert_eq!(
+            Value::Object(parse_form(
+                "name=first+last&tag=one%2Btwo&tag=three%21&empty",
+            )),
+            json!({
+                "name": "first last",
+                "tag": ["one+two", "three!"],
+                "empty": ""
+            })
+        );
+    }
+
+    #[test]
+    fn base64_encoder_handles_padding_and_known_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn request_fields_log_full_urlencoded_post_and_safe_detail() {
+        let body = b"username=alice+smith&tag=one%2Btwo&tag=third".to_vec();
+        let request = Request {
+            method: "POST".into(),
+            path: "/login".into(),
+            query: None,
+            version: "HTTP/1.1".into(),
+            headers: HashMap::from([(
+                "content-type".into(),
+                "application/x-www-form-urlencoded; charset=UTF-8".into(),
+            )]),
+            raw_headers: vec![(
+                "Content-Type".into(),
+                "application/x-www-form-urlencoded; charset=UTF-8".into(),
+            )],
+            body: body.clone(),
+        };
+        let (detail, fields) = request_fields(&request, false, None, 200);
+        assert_eq!(
+            fields["body"],
+            Value::String(String::from_utf8(body.clone()).unwrap())
+        );
+        assert_eq!(
+            fields["form"],
+            json!({
+                "username": "alice smith",
+                "tag": ["one+two", "third"]
+            })
+        );
+        assert_eq!(
+            fields["content_type"],
+            Value::String(request.headers["content-type"].clone())
+        );
+        assert_eq!(fields["body_length"], Value::from(body.len()));
+        assert_eq!(
+            fields["body_sha256"],
+            Value::String(
+                "b8b9e748bf414e0b7968d6793c4c62cf9935b34b235f3f0dc059d1bb290aae2e".into()
+            )
+        );
+        assert!(detail.starts_with("POST /login -> 200 headers=["));
+        assert!(detail.ends_with(" body=username=alice+smith&tag=one%2Btwo&tag=third"));
+        assert!(!fields.contains_key("body_preview"));
+    }
+
+    #[test]
+    fn request_fields_log_duplicate_headers_with_original_case() {
+        let request = Request {
+            method: "GET".into(),
+            path: "/headers".into(),
+            query: None,
+            version: "HTTP/1.1".into(),
+            headers: HashMap::from([("x-test".into(), "first, second".into())]),
+            raw_headers: vec![
+                ("X-Test".into(), "first".into()),
+                ("x-TEST".into(), "second".into()),
+            ],
+            body: Vec::new(),
+        };
+        let (detail, fields) = request_fields(&request, false, None, 200);
+        let expected = json!([
+            { "name": "X-Test", "value": "first" },
+            { "name": "x-TEST", "value": "second" }
+        ]);
+        assert_eq!(fields["header_list"], expected);
+        assert_eq!(fields["header_count"], 2);
+        assert!(detail.contains(&format!("headers={expected}")));
+    }
+
+    #[test]
+    fn request_fields_base64_binary_body_and_bound_detail() {
+        let request = Request {
+            method: "POST".into(),
+            path: "/upload".into(),
+            query: None,
+            version: "HTTP/1.1".into(),
+            headers: HashMap::new(),
+            raw_headers: Vec::new(),
+            body: vec![0x00, 0xff, 0x01],
+        };
+        let (detail, fields) = request_fields(&request, false, None, 200);
+        assert_eq!(fields["body_base64"], "AP8B");
+        assert!(!fields.contains_key("body"));
+        assert_eq!(detail, "POST /upload -> 200 headers=[] body=AP8B");
+        assert_eq!(body_detail(b"line\nbreak"), "line\\nbreak");
+        assert_eq!(body_detail(&[b'a'; 3000]).len(), 2048);
+        assert!(body_detail(&[b'a'; 3000]).ends_with("..."));
     }
 
     #[tokio::test]
@@ -611,6 +916,7 @@ mod tests {
             query: None,
             version: "HTTP/1.1".into(),
             headers: HashMap::new(),
+            raw_headers: Vec::new(),
             body: Vec::new(),
         };
         assert!(server_name(WebServer::Nginx).starts_with("nginx/"));

@@ -101,7 +101,10 @@ schema meant for [Vector](https://vector.dev) with RFC 3339 `timestamp`,
 `message`, `host`, `service`, `event_type`, `src_ip`, `src_port`, `username`,
 and structured authentication fields. See [`vector.toml`](vector.toml) for an
 example Vector configuration that reads events from either the TCP socket or the
-log file.
+log file. Non-empty HTTP request bodies are logged in full; URL-encoded forms
+also include decoded fields, and binary bodies are represented as base64. All
+request headers are logged in order with their original casing, including
+duplicate headers.
 
 ## Docker
 
