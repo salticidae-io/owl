@@ -27,4 +27,4 @@ ENV RUST_LOG=info
 EXPOSE 2222 3306 8080 8443
 
 ENTRYPOINT ["/usr/local/bin/owl"]
-CMD ["--listen", "0.0.0.0:2222", "--mysql-listen", "0.0.0.0:3306", "--http-listen", "0.0.0.0:8080", "--https-listen", "0.0.0.0:8443", "--web-server", "nginx", "--tls-mode", "self-signed", "--acme-cache", "/data/acme", "--host-key", "/data/owl_host_key", "--log-file", "/data/events.jsonl"]
+CMD ["--ssh-listen", "0.0.0.0:2222", "--mysql-listen", "0.0.0.0:3306", "--http-listen", "0.0.0.0:8080", "--https-listen", "0.0.0.0:8443", "--web-server", "nginx", "--tls-mode", "self-signed", "--acme-cache", "/data/acme", "--host-key", "/data/owl_host_key", "--log-file", "/data/events.jsonl"]

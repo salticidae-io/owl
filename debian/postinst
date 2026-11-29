@@ -2,13 +2,8 @@
 set -e
 
 if [ "$1" = configure ]; then
-    if ! getent group owl >/dev/null; then
-        addgroup --system owl
-    fi
-    if ! getent passwd owl >/dev/null; then
-        adduser --system --ingroup owl --home /var/lib/owl --no-create-home --shell /usr/sbin/nologin owl
-    fi
-    install -d -o owl -g owl -m 0750 /var/lib/owl
+    install -d -o root -g root -m 0755 /var/lib/owl
+    install -d -o nobody -g nogroup -m 0700 /var/lib/owl/acme
 fi
 
 exit 0

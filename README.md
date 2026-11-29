@@ -50,7 +50,7 @@ RUST_LOG=info ./target/release/owl --hostname web01 --log-file events.jsonl
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--listen ADDR:PORT` | `0.0.0.0:2222` | SSH listener |
+| `--ssh-listen ADDR:PORT` | `0.0.0.0:2222` | SSH listener |
 | `--host-key PATH` | `owl_host_key` | SSH host key; an Ed25519 key is generated if the file is missing |
 | `--hostname NAME` | `ubuntu` | Hostname shown in the fake system |
 | `--mysql-listen ADDR:PORT` | `0.0.0.0:3306` | MariaDB listener |
@@ -84,7 +84,9 @@ RUST_LOG=info ./target/release/owl --hostname web01 --log-file events.jsonl
   is served until issuance finishes. Certificates are cached and renewed
   automatically when less than a third of their lifetime remains. The HTTP
   listener must be reachable on public port 80 (for example, by forwarding
-  80 to 8080).
+  80 to 8080). If the cache directory is missing, owl creates it with mode
+  `0700` for the selected runtime account. An existing cache must be owned by
+  that account and have mode `0700`; otherwise startup stops with a repair hint.
 
 ```sh
 owl --tls-mode acme --acme-domain honeypot.example.com --acme-email ops@example.com \
@@ -123,9 +125,9 @@ the host key, file-based TLS certificate, and log are opened before entering it.
 ## Ubuntu packages
 
 The GitHub Actions workflow builds `.deb` packages for Ubuntu 24.04 Noble and
-Ubuntu 26.04 Resolute on `amd64` and `arm64`. Workflow runs publish downloadable
-artifacts, and version tags beginning with `v` attach all four packages to the
-GitHub release.
+Ubuntu 26.04 Resolute on `amd64` and `arm64`. It runs only when a pull request
+into `main` is merged (pull requests closed without merging and direct pushes
+are skipped) and publishes the packages as downloadable workflow artifacts.
 
 Install a downloaded package and its dependencies with:
 
@@ -142,8 +144,9 @@ sudo systemctl enable --now owl
 ```
 
 The service starts as root to bind listeners and open its files, then drops to
-the package's `owl` account. Persistent keys, ACME data, and event logs are kept
-in `/var/lib/owl`; purging the package removes that state directory.
+the system's `nobody` account by default. The package creates `/var/lib/owl` for
+root-owned keys and logs, and gives `nobody` access to `/var/lib/owl/acme` for
+certificate issuance and renewal. Purging the package removes `/var/lib/owl`.
 
 ## Disclaimer
 

@@ -1,11 +1,9 @@
 name: Ubuntu packages
 
 on:
-  push:
-    branches: [master]
-    tags: ["v*"]
   pull_request:
-  workflow_dispatch:
+    types: [closed]
+    branches: [main]
 
 permissions:
   contents: read
@@ -13,6 +11,7 @@ permissions:
 jobs:
   build:
     name: ${{ matrix.codename }} / ${{ matrix.arch }}
+    if: github.event.pull_request.merged == true
     runs-on: ${{ matrix.runner }}
     container:
       image: ubuntu:${{ matrix.codename }}
@@ -37,6 +36,8 @@ jobs:
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
 
       - name: Install build dependencies
         run: |
@@ -72,22 +73,3 @@ jobs:
           path: target/debian/*.deb
           if-no-files-found: error
           retention-days: 14
-
-  release:
-    name: Attach packages to release
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: build
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: owl-deb-*
-          path: dist
-          merge-multiple: true
-
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*.deb
-          generate_release_notes: true

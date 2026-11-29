@@ -39,7 +39,12 @@ async fn main() {
 }
 
 async fn run(config: Config) -> Result<(), Box<dyn Error>> {
-    let ssh_listener = TcpListener::bind(config.listen).await?;
+    tls::log_acme_preflight(&config);
+    if config.tls_mode == TlsMode::Acme {
+        let (uid, gid) = privs::target_ids(&config)?;
+        tls::prepare_acme_cache(&config, uid, gid)?;
+    }
+    let ssh_listener = TcpListener::bind(config.ssh_listen).await?;
     let mysql_listener = if config.no_mysql {
         None
     } else {
@@ -73,7 +78,7 @@ async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         ..Default::default()
     };
     let ssh_config = Arc::new(ssh_config);
-    let ssh_listen = config.listen;
+    let ssh_listen = config.ssh_listen;
     let mut ssh_server =
         ssh::SshServer::new(events.clone(), config.hostname.clone(), config.web_server);
     let ssh_future = async move {
