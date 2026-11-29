@@ -64,8 +64,8 @@ impl Response {
     }
 }
 
-pub async fn serve_http(address: SocketAddr, settings: WebSettings) -> io::Result<()> {
-    let listener = TcpListener::bind(address).await?;
+pub async fn serve_http(listener: TcpListener, settings: WebSettings) -> io::Result<()> {
+    let address = listener.local_addr()?;
     log::info!(
         "{} HTTP honeypot listening on {address}",
         server_name(settings.persona)
@@ -82,11 +82,11 @@ pub async fn serve_http(address: SocketAddr, settings: WebSettings) -> io::Resul
 }
 
 pub async fn serve_https(
-    address: SocketAddr,
+    listener: TcpListener,
     settings: WebSettings,
     tls_config: Arc<rustls::ServerConfig>,
 ) -> io::Result<()> {
-    let listener = TcpListener::bind(address).await?;
+    let address = listener.local_addr()?;
     let acceptor = TlsAcceptor::from(tls_config);
     log::info!(
         "{} HTTPS honeypot listening on {address}",

@@ -16,6 +16,8 @@ FROM debian:bookworm-slim
 RUN useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin owl \
     && mkdir -p /data \
     && chown owl:owl /data
+# The image runs as owl; root-based deployments drop to nobody by default.
+# Use --user and --group to select a different target account when running as root.
 COPY --from=builder /build/target/release/owl /usr/local/bin/owl
 
 USER owl

@@ -4,6 +4,7 @@ mod config;
 mod events;
 mod fs;
 mod mysql;
+mod privs;
 mod procs;
 mod shell;
 mod ssh;
@@ -38,6 +39,23 @@ async fn main() {
 }
 
 async fn run(config: Config) -> Result<(), Box<dyn Error>> {
+    let ssh_listener = TcpListener::bind(config.listen).await?;
+    let mysql_listener = if config.no_mysql {
+        None
+    } else {
+        Some(TcpListener::bind(config.mysql_listen).await?)
+    };
+    let http_listener = if config.no_http {
+        None
+    } else {
+        Some(TcpListener::bind(config.http_listen).await?)
+    };
+    let https_listener = if config.no_https {
+        None
+    } else {
+        Some(TcpListener::bind(config.https_listen).await?)
+    };
+
     let events = EventLogger::new(
         config.log_file.as_deref(),
         config.log_format,
@@ -59,21 +77,18 @@ async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     let mut ssh_server =
         ssh::SshServer::new(events.clone(), config.hostname.clone(), config.web_server);
     let ssh_future = async move {
-        let listener = TcpListener::bind(ssh_listen).await?;
         log::info!("SSH honeypot listening on {ssh_listen}");
-        ssh_server.run_on_socket(ssh_config, &listener).await?;
+        ssh_server.run_on_socket(ssh_config, &ssh_listener).await?;
         Ok::<(), Box<dyn Error>>(())
     };
 
-    let mysql_listen = config.mysql_listen;
     let mysql_events = events.clone();
     let mysql_hostname = config.hostname.clone();
-    let no_mysql = config.no_mysql;
     let mysql_future = async move {
-        if no_mysql {
-            std::future::pending::<()>().await;
+        if let Some(listener) = mysql_listener {
+            mysql::serve(listener, mysql_events, mysql_hostname).await?;
         } else {
-            mysql::serve(mysql_listen, mysql_events, mysql_hostname).await?;
+            std::future::pending::<()>().await;
         }
         Ok::<(), Box<dyn Error>>(())
     };
@@ -93,31 +108,28 @@ async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         hostname: config.hostname.clone(),
         challenges,
     };
-    let http_listen = config.http_listen;
-    let no_http = config.no_http;
     let http_settings = web_settings.clone();
     let http_future = async move {
-        if no_http {
-            std::future::pending::<()>().await;
+        if let Some(listener) = http_listener {
+            web::serve_http(listener, http_settings).await?;
         } else {
-            web::serve_http(http_listen, http_settings).await?;
+            std::future::pending::<()>().await;
         }
         Ok::<(), Box<dyn Error>>(())
     };
 
-    let https_listen = config.https_listen;
-    let no_https = config.no_https;
     let https_settings = web_settings;
     let tls_config = tls_setup.map(|(tls_config, _, _)| tls_config);
     let https_future = async move {
-        if no_https {
+        if let (Some(listener), Some(tls_config)) = (https_listener, tls_config) {
+            web::serve_https(listener, https_settings, tls_config).await?;
+        } else {
             std::future::pending::<()>().await;
-        } else if let Some(tls_config) = tls_config {
-            web::serve_https(https_listen, https_settings, tls_config).await?;
         }
         Ok::<(), Box<dyn Error>>(())
     };
 
+    privs::drop_privileges(&config)?;
     tokio::try_join!(ssh_future, mysql_future, http_future, https_future)?;
     Ok(())
 }

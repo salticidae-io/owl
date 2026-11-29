@@ -67,6 +67,10 @@ RUST_LOG=info ./target/release/owl --hostname web01 --log-file events.jsonl
 | `--acme-directory production\|staging\|URL` | `production` | Let's Encrypt environment or a custom `https://` directory |
 | `--acme-cache DIR` | `acme-cache` | Account credentials and issued certificates |
 | `--acme-profile PROFILE` | `shortlived` if IPs are requested | ACME certificate profile |
+| `--user NAME\|UID` | `nobody` when started as root | Account to switch to after binding; non-root runs retain their current account |
+| `--group NAME\|GID` | Selected user's primary group | Primary group to switch to; supplementary groups are cleared where supported |
+| `--chroot DIR` | | Change root directory after binding and before dropping user/group privileges |
+| `--keep-root` | | Do not automatically switch a root launch to `nobody` |
 | `--log-file PATH` | stderr | Event log destination |
 | `--log-format legacy\|vector` | `legacy` | Event JSON schema |
 | `--vector-addr HOST:PORT` | | Also stream Vector events over TCP |
@@ -107,6 +111,14 @@ docker run -p 22:2222 -p 3306:3306 -p 80:8080 -p 443:8443 -v owl-data:/data owl
 The container runs as an unprivileged user and stores the host key, ACME cache
 and `events.jsonl` in the `/data` volume. Arguments after the image name replace
 the default command, so pass every option you need.
+
+When run as root, `owl` binds enabled listeners, opens its log and key files,
+then switches to `nobody` by default. Use `--user` and optionally `--group` to
+select another account, or `--keep-root` only when retaining root is intentional.
+The ACME cache must be writable by the selected account for issuance and renewal.
+With `--chroot`, all files needed after startup (including the ACME cache and, for
+ACME issuance, DNS/TLS trust configuration) must be available inside the chroot;
+the host key, file-based TLS certificate, and log are opened before entering it.
 
 ## Disclaimer
 

@@ -42,8 +42,8 @@ const CAPABILITIES: u32 = CLIENT_LONG_PASSWORD
 
 type Attempts = Arc<Mutex<HashMap<IpAddr, usize>>>;
 
-pub async fn serve(address: SocketAddr, events: EventLogger, hostname: String) -> io::Result<()> {
-    let listener = TcpListener::bind(address).await?;
+pub async fn serve(listener: TcpListener, events: EventLogger, hostname: String) -> io::Result<()> {
+    let address = listener.local_addr()?;
     log::info!("MariaDB honeypot listening on {address}");
     let server_port = address.port();
     let attempts = Arc::new(Mutex::new(HashMap::new()));

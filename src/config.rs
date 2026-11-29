@@ -44,6 +44,10 @@ pub struct Config {
     pub acme_directory: String,
     pub acme_cache: PathBuf,
     pub acme_profile: Option<String>,
+    pub user: Option<String>,
+    pub group: Option<String>,
+    pub chroot: Option<PathBuf>,
+    pub keep_root: bool,
 }
 
 impl Config {
@@ -70,6 +74,10 @@ impl Config {
         let mut acme_directory = String::from("production");
         let mut acme_cache = PathBuf::from("acme-cache");
         let mut acme_profile = None;
+        let mut user = None;
+        let mut group = None;
+        let mut chroot = None;
+        let mut keep_root = false;
         let mut args = args.into_iter();
         let _program = args.next();
 
@@ -144,8 +152,12 @@ impl Config {
                 "--acme-directory" => acme_directory = next_value(&mut args, &arg)?,
                 "--acme-cache" => acme_cache = PathBuf::from(next_value(&mut args, &arg)?),
                 "--acme-profile" => acme_profile = Some(next_value(&mut args, &arg)?),
+                "--user" => user = Some(next_value(&mut args, &arg)?),
+                "--group" => group = Some(next_value(&mut args, &arg)?),
+                "--chroot" => chroot = Some(PathBuf::from(next_value(&mut args, &arg)?)),
+                "--keep-root" => keep_root = true,
                 "--help" | "-h" => {
-                    return Err("usage: owl [--listen ADDRESS:PORT] [--mysql-listen ADDRESS:PORT] [--no-mysql] [--host-key PATH] [--log-file PATH] [--log-format legacy|vector] [--vector-addr HOST:PORT] [--hostname NAME] [--http-listen ADDRESS:PORT] [--https-listen ADDRESS:PORT] [--no-http] [--no-https] [--web-server nginx|apache] [--tls-mode self-signed|file|acme] [--tls-cert PATH] [--tls-key PATH] [--acme-domain DOMAIN] [--acme-ip IP] [--acme-email EMAIL] [--acme-directory production|staging|URL] [--acme-cache DIR] [--acme-profile PROFILE]".into());
+                    return Err("usage: owl [--listen ADDRESS:PORT] [--mysql-listen ADDRESS:PORT] [--no-mysql] [--host-key PATH] [--log-file PATH] [--log-format legacy|vector] [--vector-addr HOST:PORT] [--hostname NAME] [--http-listen ADDRESS:PORT] [--https-listen ADDRESS:PORT] [--no-http] [--no-https] [--web-server nginx|apache] [--tls-mode self-signed|file|acme] [--tls-cert PATH] [--tls-key PATH] [--acme-domain DOMAIN] [--acme-ip IP] [--acme-email EMAIL] [--acme-directory production|staging|URL] [--acme-cache DIR] [--acme-profile PROFILE] [--user NAME|UID] [--group NAME|GID] [--chroot DIR] [--keep-root]".into());
                 }
                 _ => return Err(format!("unknown argument: {arg}")),
             }
@@ -180,6 +192,9 @@ impl Config {
         {
             return Err("--acme-directory must be production, staging, or an https:// URL".into());
         }
+        if keep_root && (user.is_some() || group.is_some()) {
+            return Err("--keep-root cannot be combined with --user or --group".into());
+        }
 
         Ok(Self {
             listen,
@@ -204,6 +219,10 @@ impl Config {
             acme_directory,
             acme_cache,
             acme_profile,
+            user,
+            group,
+            chroot,
+            keep_root,
         })
     }
 }
@@ -297,6 +316,35 @@ mod tests {
                 .map(str::to_string)
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn privilege_options_are_parsed() {
+        let config = Config::parse_args(
+            [
+                "owl", "--user", "nobody", "--group", "nogroup", "--chroot", "/srv/owl",
+            ]
+            .map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(config.user.as_deref(), Some("nobody"));
+        assert_eq!(config.group.as_deref(), Some("nogroup"));
+        assert_eq!(
+            config.chroot.as_deref(),
+            Some(std::path::Path::new("/srv/owl"))
+        );
+        assert!(!config.keep_root);
+
+        let config = Config::parse_args(["owl", "--keep-root"].map(str::to_string)).unwrap();
+        assert!(config.keep_root);
+    }
+
+    #[test]
+    fn keep_root_rejects_identity_overrides() {
+        assert!(
+            Config::parse_args(["owl", "--keep-root", "--user", "nobody"].map(str::to_string))
+                .is_err()
         );
     }
 }
