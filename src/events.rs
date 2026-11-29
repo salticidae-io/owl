@@ -310,7 +310,7 @@ mod tests {
     fn legacy_event_shape_is_unchanged() {
         let event = Event {
             timestamp: 1,
-            kind: "connect",
+            kind: "ssh_connect",
             peer: "127.0.0.1:22",
             username: None,
             detail: None,
@@ -318,7 +318,7 @@ mod tests {
         let value = serde_json::to_value(event).unwrap();
         assert_eq!(value.as_object().unwrap().len(), 5);
         assert_eq!(value["timestamp"], 1);
-        assert_eq!(value["kind"], "connect");
+        assert_eq!(value["kind"], "ssh_connect");
         assert_eq!(value["peer"], "127.0.0.1:22");
     }
 
@@ -341,11 +341,12 @@ mod tests {
             Some(address.to_string()),
         )
         .unwrap();
-        logger.record("connect", "127.0.0.1:12345", None, None);
+        logger.record("ssh_connect", "127.0.0.1:12345", None, None);
         drop(logger);
         let line = receiver.join().unwrap();
         let event: Value = serde_json::from_str(line.trim()).unwrap();
-        assert_eq!(event["event_type"], "connect");
+        assert_eq!(event["event_type"], "ssh_connect");
+        assert_eq!(event["service"], "ssh");
         assert_eq!(event["src_port"], 12345);
     }
 }

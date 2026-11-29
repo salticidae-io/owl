@@ -95,9 +95,10 @@ owl --tls-mode acme --acme-domain honeypot.example.com --acme-email ops@example.
 
 ## Event logging
 
-Each event is a single JSON line (`connect`, auth attempts, shell commands,
-`mysql_query`, `http_request`, disconnects, ...). `--log-format vector` emits a
-schema meant for [Vector](https://vector.dev) with RFC 3339 `timestamp`,
+Each event is a single JSON line (`ssh_connect`, SSH auth attempts and shell
+commands, `ssh_disconnect`, `mysql_connect`, MariaDB auth attempts and queries,
+`mysql_disconnect`, `http_request`, ...). `--log-format vector` emits a schema
+meant for [Vector](https://vector.dev) with RFC 3339 `timestamp`,
 `message`, `host`, `service`, `event_type`, `src_ip`, `src_port`, `username`,
 and structured authentication fields. See [`vector.toml`](vector.toml) for an
 example Vector configuration that reads events from either the TCP socket or the

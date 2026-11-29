@@ -40,7 +40,7 @@ pub struct SshSession {
 
 impl SshSession {
     fn new(events: EventLogger, peer: String, hostname: String, web_server: WebServer) -> Self {
-        events.record("connect", &peer, None, None);
+        events.record("ssh_connect", &peer, None, None);
         Self {
             events,
             peer,
@@ -65,7 +65,7 @@ impl SshSession {
     fn log_disconnect(&mut self) {
         if !self.disconnected {
             self.events
-                .record("disconnect", &self.peer, self.username.as_deref(), None);
+                .record("ssh_disconnect", &self.peer, self.username.as_deref(), None);
             self.disconnected = true;
         }
     }
