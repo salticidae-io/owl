@@ -1751,6 +1751,7 @@ mod tests {
                     crate::config::LogFormat::Legacy,
                     "dbhost".into(),
                     None,
+                    None,
                 )
                 .unwrap(),
                 "dbhost".into(),

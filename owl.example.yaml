@@ -1,0 +1,49 @@
+hostname: web01
+web_server: nginx
+
+ssh:
+  listen: 0.0.0.0:2222
+  host_key: /data/owl_host_key
+
+mysql:
+  enabled: true
+  listen: 0.0.0.0:3306
+
+http:
+  enabled: true
+  listen: 0.0.0.0:8080
+
+https:
+  enabled: true
+  listen: 0.0.0.0:8443
+
+tls:
+  mode: self-signed
+  # cert: /data/fullchain.pem
+  # key: /data/privkey.pem
+
+acme:
+  domains: []
+  ips: []
+  # email: ops@example.com
+  directory: production
+  cache: /data/acme
+  # profile: shortlived
+
+logging:
+  file: /data/events.jsonl
+  format: vector
+  # vector_addr: 127.0.0.1:9000
+  vector_http:
+    url: http://127.0.0.1:9001/events
+    headers:
+      X-Environment: production
+    batch_size: 100
+    flush_interval_ms: 1000
+
+privileges:
+  # On root launches the normal default is nobody.
+  # user: nobody
+  # group: nogroup
+  # chroot: /srv/owl
+  keep_root: false

@@ -736,7 +736,8 @@ mod tests {
     fn settings(persona: WebServer) -> WebSettings {
         WebSettings {
             persona,
-            events: EventLogger::new(None, LogFormat::Legacy, "webhost".into(), None).unwrap(),
+            events: EventLogger::new(None, LogFormat::Legacy, "webhost".into(), None, None)
+                .unwrap(),
             hostname: "webhost".into(),
             challenges: Arc::new(RwLock::new(HashMap::new())),
         }
