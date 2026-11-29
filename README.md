@@ -156,22 +156,28 @@ certificate issuance and renewal. Purging the package removes `/var/lib/owl`.
 
 ## Releasing
 
-Install [`cargo-release`](https://crates.io/crates/cargo-release), then run the
-release helper from a clean, up-to-date `main` branch:
+Install [`cargo-release`](https://crates.io/crates/cargo-release) and the
+[GitHub CLI](https://cli.github.com/), authenticate with `gh auth login`, then
+start a release from a clean, up-to-date `main` branch:
 
 ```sh
 cargo install cargo-release --locked
 scripts/release.sh patch
 ```
 
-The helper checks formatting, Clippy, and tests, then asks cargo-release to show
-the proposed version bump, commit, tag, and push without making changes. Use
-`minor`, `major`, or an explicit `X.Y.Z` instead of `patch` when appropriate.
-After reviewing the dry run, append `--execute` to perform the release. The
-script creates a GitHub release with generated notes when the `gh` CLI is
-installed and authenticated; otherwise it prints the command to run manually.
-Publishing the GitHub release triggers the package workflow for all four Ubuntu
-targets. cargo-release does not publish this application to crates.io.
+The helper defaults to a dry run: it checks formatting, Clippy, and tests, then
+shows the proposed version bump. Use `minor`, `major`, or an explicit `X.Y.Z`
+instead of `patch` when appropriate. Append `--execute` to create a
+`release/vX.Y.Z` branch, bump and commit the version, push the branch, and open a
+pull request to `main`. The script waits for required CI checks, squash-merges
+the PR, tags its merge commit, pushes the tag, and publishes the GitHub release
+with generated notes. Publishing triggers the package workflow for all four
+Ubuntu targets. cargo-release does not publish this application to crates.io.
+
+If the script is interrupted after the PR has been merged, or you merge the PR
+manually, resume tagging and publication with `scripts/release.sh --finish X.Y.Z`.
+The helper requires a clean working tree and verifies that the release PR is
+merged and that `main` still points at its merge commit before creating the tag.
 
 ## Disclaimer
 
