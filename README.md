@@ -125,9 +125,9 @@ the host key, file-based TLS certificate, and log are opened before entering it.
 ## Ubuntu packages
 
 The GitHub Actions workflow builds `.deb` packages for Ubuntu 24.04 Noble and
-Ubuntu 26.04 Resolute on `amd64` and `arm64`. Workflow runs publish downloadable
-artifacts, and version tags beginning with `v` attach all four packages to the
-GitHub release.
+Ubuntu 26.04 Resolute on `amd64` and `arm64`. It runs only when a pull request
+into `main` is merged (pull requests closed without merging and direct pushes
+are skipped) and publishes the packages as downloadable workflow artifacts.
 
 Install a downloaded package and its dependencies with:
 
