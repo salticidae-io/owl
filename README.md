@@ -50,7 +50,7 @@ RUST_LOG=info ./target/release/owl --hostname web01 --log-file events.jsonl
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--listen ADDR:PORT` | `0.0.0.0:2222` | SSH listener |
+| `--ssh-listen ADDR:PORT` | `0.0.0.0:2222` | SSH listener |
 | `--host-key PATH` | `owl_host_key` | SSH host key; an Ed25519 key is generated if the file is missing |
 | `--hostname NAME` | `ubuntu` | Hostname shown in the fake system |
 | `--mysql-listen ADDR:PORT` | `0.0.0.0:3306` | MariaDB listener |
@@ -142,8 +142,9 @@ sudo systemctl enable --now owl
 ```
 
 The service starts as root to bind listeners and open its files, then drops to
-the package's `owl` account. Persistent keys, ACME data, and event logs are kept
-in `/var/lib/owl`; purging the package removes that state directory.
+the system's `nobody` account by default. The package creates `/var/lib/owl` for
+root-owned keys and logs, and gives `nobody` access to `/var/lib/owl/acme` for
+certificate issuance and renewal. Purging the package removes `/var/lib/owl`.
 
 ## Disclaimer
 

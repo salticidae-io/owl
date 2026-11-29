@@ -22,7 +22,7 @@ pub enum LogFormat {
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    pub listen: SocketAddr,
+    pub ssh_listen: SocketAddr,
     pub mysql_listen: SocketAddr,
     pub no_mysql: bool,
     pub host_key: PathBuf,
@@ -52,7 +52,7 @@ pub struct Config {
 
 impl Config {
     pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
-        let mut listen = "0.0.0.0:2222".parse().expect("static socket address");
+        let mut ssh_listen = "0.0.0.0:2222".parse().expect("static socket address");
         let mut mysql_listen = "0.0.0.0:3306".parse().expect("static socket address");
         let mut no_mysql = false;
         let mut host_key = PathBuf::from("owl_host_key");
@@ -83,9 +83,9 @@ impl Config {
 
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--listen" => {
-                    listen = next_value(&mut args, &arg)?.parse().map_err(|_| {
-                        "--listen must be a socket address such as 0.0.0.0:2222".to_string()
+                "--ssh-listen" => {
+                    ssh_listen = next_value(&mut args, &arg)?.parse().map_err(|_| {
+                        "--ssh-listen must be a socket address such as 0.0.0.0:2222".to_string()
                     })?;
                 }
                 "--mysql-listen" => {
@@ -157,7 +157,7 @@ impl Config {
                 "--chroot" => chroot = Some(PathBuf::from(next_value(&mut args, &arg)?)),
                 "--keep-root" => keep_root = true,
                 "--help" | "-h" => {
-                    return Err("usage: owl [--listen ADDRESS:PORT] [--mysql-listen ADDRESS:PORT] [--no-mysql] [--host-key PATH] [--log-file PATH] [--log-format legacy|vector] [--vector-addr HOST:PORT] [--hostname NAME] [--http-listen ADDRESS:PORT] [--https-listen ADDRESS:PORT] [--no-http] [--no-https] [--web-server nginx|apache] [--tls-mode self-signed|file|acme] [--tls-cert PATH] [--tls-key PATH] [--acme-domain DOMAIN] [--acme-ip IP] [--acme-email EMAIL] [--acme-directory production|staging|URL] [--acme-cache DIR] [--acme-profile PROFILE] [--user NAME|UID] [--group NAME|GID] [--chroot DIR] [--keep-root]".into());
+                    return Err("usage: owl [--ssh-listen ADDRESS:PORT] [--mysql-listen ADDRESS:PORT] [--no-mysql] [--host-key PATH] [--log-file PATH] [--log-format legacy|vector] [--vector-addr HOST:PORT] [--hostname NAME] [--http-listen ADDRESS:PORT] [--https-listen ADDRESS:PORT] [--no-http] [--no-https] [--web-server nginx|apache] [--tls-mode self-signed|file|acme] [--tls-cert PATH] [--tls-key PATH] [--acme-domain DOMAIN] [--acme-ip IP] [--acme-email EMAIL] [--acme-directory production|staging|URL] [--acme-cache DIR] [--acme-profile PROFILE] [--user NAME|UID] [--group NAME|GID] [--chroot DIR] [--keep-root]".into());
                 }
                 _ => return Err(format!("unknown argument: {arg}")),
             }
@@ -197,7 +197,7 @@ impl Config {
         }
 
         Ok(Self {
-            listen,
+            ssh_listen,
             mysql_listen,
             no_mysql,
             host_key,
@@ -235,6 +235,19 @@ fn next_value(args: &mut impl Iterator<Item = String>, option: &str) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::{Config, TlsMode, WebServer};
+
+    #[test]
+    fn ssh_listener_uses_the_ssh_specific_option() {
+        let config =
+            Config::parse_args(["owl", "--ssh-listen", "127.0.0.1:2223"].map(str::to_string))
+                .unwrap();
+        assert_eq!(config.ssh_listen.to_string(), "127.0.0.1:2223");
+        assert!(
+            Config::parse_args(["owl", "--listen", "127.0.0.1:2223"].map(str::to_string))
+                .unwrap_err()
+                .contains("unknown argument: --listen")
+        );
+    }
 
     #[test]
     fn mysql_listener_defaults_to_port_3306() {
