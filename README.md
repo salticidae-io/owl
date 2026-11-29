@@ -84,7 +84,9 @@ RUST_LOG=info ./target/release/owl --hostname web01 --log-file events.jsonl
   is served until issuance finishes. Certificates are cached and renewed
   automatically when less than a third of their lifetime remains. The HTTP
   listener must be reachable on public port 80 (for example, by forwarding
-  80 to 8080).
+  80 to 8080). If the cache directory is missing, owl creates it with mode
+  `0700` for the selected runtime account. An existing cache must be owned by
+  that account and have mode `0700`; otherwise startup stops with a repair hint.
 
 ```sh
 owl --tls-mode acme --acme-domain honeypot.example.com --acme-email ops@example.com \

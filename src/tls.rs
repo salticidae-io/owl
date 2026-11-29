@@ -4,6 +4,7 @@ use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, NewAccount,
     NewOrder, RetryPolicy,
 };
+use nix::unistd::{Gid, Uid, chown, geteuid};
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::ring;
 use rustls::pki_types::pem::PemObject;
@@ -166,49 +167,139 @@ pub fn acme_preflight(config: &Config) -> Vec<(log::Level, String)> {
         ));
     }
 
-    match fs::metadata(&config.acme_cache) {
-        Ok(metadata) if !metadata.is_dir() => messages.push((
-            log::Level::Warn,
-            format!(
-                "ACME cache path {} exists but is not a directory",
-                config.acme_cache.display()
-            ),
-        )),
-        Ok(metadata) => {
-            #[cfg(unix)]
-            let read_only = {
-                use std::os::unix::fs::PermissionsExt;
-                metadata.permissions().mode() & 0o222 == 0
-            };
-            #[cfg(not(unix))]
-            let read_only = metadata.permissions().readonly();
-            if read_only {
-                messages.push((
-                    log::Level::Warn,
-                    format!(
-                        "ACME cache directory {} has no write permission bits; account and certificates cannot be stored",
-                        config.acme_cache.display()
-                    ),
-                ));
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => messages.push((
-            log::Level::Warn,
-            format!(
-                "ACME cache directory {} does not exist yet; owl must be able to create it and write to it after dropping privileges",
-                config.acme_cache.display()
-            ),
-        )),
-        Err(error) => messages.push((
-            log::Level::Warn,
-            format!(
-                "unable to inspect ACME cache directory {}: {error}",
-                config.acme_cache.display()
-            ),
-        )),
+    messages
+}
+
+pub fn prepare_acme_cache(config: &Config, uid: Uid, gid: Gid) -> io::Result<()> {
+    if config.tls_mode != TlsMode::Acme {
+        return Ok(());
     }
 
-    messages
+    let path = &config.acme_cache;
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => validate_acme_cache(path, &metadata, uid, gid)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(path).map_err(|error| {
+                io::Error::other(format!(
+                    "unable to create ACME cache directory {}: {error}",
+                    path.display()
+                ))
+            })?;
+            let metadata = fs::symlink_metadata(path).map_err(|error| {
+                io::Error::other(format!(
+                    "unable to inspect new ACME cache directory {}: {error}",
+                    path.display()
+                ))
+            })?;
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return Err(io::Error::other(format!(
+                    "ACME cache path {} was replaced while being created; use a real directory",
+                    path.display()
+                )));
+            }
+            if geteuid().is_root() {
+                chown(path, Some(uid), Some(gid)).map_err(|error| {
+                    io::Error::other(format!(
+                        "unable to set ACME cache directory {} ownership to {}:{}: {error}",
+                        path.display(),
+                        uid.as_raw(),
+                        gid.as_raw()
+                    ))
+                })?;
+            }
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|error| {
+                io::Error::other(format!(
+                    "unable to set ACME cache directory {} permissions to 0700: {error}",
+                    path.display()
+                ))
+            })?;
+            let metadata = fs::symlink_metadata(path).map_err(|error| {
+                io::Error::other(format!(
+                    "unable to inspect prepared ACME cache directory {}: {error}",
+                    path.display()
+                ))
+            })?;
+            validate_acme_cache(path, &metadata, uid, gid)?;
+            log::info!(
+                "created ACME cache directory {} for uid {} gid {} with mode 0700",
+                path.display(),
+                uid.as_raw(),
+                gid.as_raw()
+            );
+        }
+        Err(error) => {
+            return Err(io::Error::other(format!(
+                "unable to inspect ACME cache directory {}: {error}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_acme_cache(path: &Path, metadata: &fs::Metadata, uid: Uid, gid: Gid) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    if metadata.file_type().is_symlink() {
+        return Err(io::Error::other(format!(
+            "ACME cache path {} must be a real directory, not a symbolic link",
+            path.display()
+        )));
+    }
+    if !metadata.is_dir() {
+        return Err(io::Error::other(format!(
+            "ACME cache path {} exists but is not a directory",
+            path.display()
+        )));
+    }
+
+    check_cache_metadata(
+        path,
+        metadata.permissions().mode(),
+        (metadata.uid(), metadata.gid()),
+        uid,
+        gid,
+    )
+}
+
+#[cfg(unix)]
+fn check_cache_metadata(
+    path: &Path,
+    mode: u32,
+    owner: (u32, u32),
+    target_uid: Uid,
+    target_gid: Gid,
+) -> io::Result<()> {
+    let reason = if owner != (target_uid.as_raw(), target_gid.as_raw()) {
+        Some(format!(
+            "it is owned by {}:{}, but the service will run as {}:{}",
+            owner.0,
+            owner.1,
+            target_uid.as_raw(),
+            target_gid.as_raw()
+        ))
+    } else if mode & 0o7777 != 0o700 {
+        Some(format!(
+            "its permissions are {:04o}, expected 0700",
+            mode & 0o7777
+        ))
+    } else {
+        None
+    };
+
+    if let Some(reason) = reason {
+        return Err(io::Error::other(format!(
+            "ACME cache directory {} is not secure: {reason}; fix it with: chown {}:{} {} && chmod 0700 {}",
+            path.display(),
+            target_uid.as_raw(),
+            target_gid.as_raw(),
+            path.display(),
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 pub fn log_acme_preflight(config: &Config) {
@@ -681,7 +772,10 @@ fn directory_url(directory: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{acme_preflight, certificate_needs_renewal, configure, load_pem_key, renewal_due};
+    use super::{
+        acme_preflight, certificate_needs_renewal, check_cache_metadata, configure, load_pem_key,
+        prepare_acme_cache, renewal_due,
+    };
     use crate::config::{Config, TlsMode};
     use rustls::crypto::ring;
     use rustls::pki_types::ServerName;
@@ -777,6 +871,98 @@ mod tests {
         );
         assert!(messages.iter().all(|(level, _)| *level != log::Level::Warn));
         fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn creates_missing_acme_cache_with_private_permissions() {
+        use nix::unistd::{getgid, getuid};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let cache = temporary_directory();
+        let config = Config::parse_args(
+            [
+                "owl",
+                "--tls-mode",
+                "acme",
+                "--acme-domain",
+                "example.org",
+                "--acme-cache",
+                cache.to_str().unwrap(),
+            ]
+            .map(str::to_string),
+        )
+        .unwrap();
+
+        prepare_acme_cache(&config, getuid(), getgid()).unwrap();
+
+        let metadata = fs::symlink_metadata(&cache).unwrap();
+        assert!(metadata.is_dir());
+        assert_eq!(metadata.permissions().mode() & 0o7777, 0o700);
+        assert_eq!(metadata.uid(), getuid().as_raw());
+        assert_eq!(metadata.gid(), getgid().as_raw());
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_group_readable_acme_cache() {
+        use nix::unistd::{getgid, getuid};
+
+        let error = check_cache_metadata(
+            std::path::Path::new("/acme-cache"),
+            0o740,
+            (getuid().as_raw(), getgid().as_raw()),
+            getuid(),
+            getgid(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("expected 0700"));
+        assert!(error.to_string().contains("chmod 0700"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_acme_cache_owned_by_another_user() {
+        use nix::unistd::{getgid, getuid};
+
+        let other_uid = getuid().as_raw().wrapping_add(1);
+        let error = check_cache_metadata(
+            std::path::Path::new("/acme-cache"),
+            0o700,
+            (other_uid, getgid().as_raw()),
+            getuid(),
+            getgid(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("owned by"));
+        assert!(error.to_string().contains("chown"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_file_as_acme_cache_path() {
+        use nix::unistd::{getgid, getuid};
+
+        let cache = temporary_directory();
+        fs::write(&cache, "not a directory").unwrap();
+        let config = Config::parse_args(
+            [
+                "owl",
+                "--tls-mode",
+                "acme",
+                "--acme-domain",
+                "example.org",
+                "--acme-cache",
+                cache.to_str().unwrap(),
+            ]
+            .map(str::to_string),
+        )
+        .unwrap();
+
+        let error = prepare_acme_cache(&config, getuid(), getgid()).unwrap_err();
+        assert!(error.to_string().contains("not a directory"));
+        fs::remove_file(cache).unwrap();
     }
 
     #[tokio::test]

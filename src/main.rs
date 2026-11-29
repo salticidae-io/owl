@@ -40,6 +40,10 @@ async fn main() {
 
 async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     tls::log_acme_preflight(&config);
+    if config.tls_mode == TlsMode::Acme {
+        let (uid, gid) = privs::target_ids(&config)?;
+        tls::prepare_acme_cache(&config, uid, gid)?;
+    }
     let ssh_listener = TcpListener::bind(config.ssh_listen).await?;
     let mysql_listener = if config.no_mysql {
         None

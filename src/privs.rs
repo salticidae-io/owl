@@ -10,38 +10,7 @@ use std::path::Path;
 pub fn drop_privileges(config: &Config) -> io::Result<()> {
     let effective_uid = geteuid();
     let is_root = effective_uid.is_root();
-
-    let target_user = if let Some(user) = config.user.as_deref() {
-        Some(resolve_user(user)?)
-    } else if is_root && !config.keep_root {
-        Some(resolve_user("nobody")?)
-    } else {
-        None
-    };
-    let target_uid = target_user.as_ref().map_or_else(getuid, |user| user.uid);
-    let target_gid = match config.group.as_deref() {
-        Some(group) => resolve_group(group)?.gid,
-        None => target_user.as_ref().map_or_else(getgid, |user| user.gid),
-    };
-
-    if target_uid.is_root() && !config.keep_root {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "refusing to retain uid 0; use a non-root --user or --keep-root",
-        ));
-    }
-    if !is_root && (target_uid != getuid() || target_uid != geteuid()) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "--user must match the current uid when owl is not running as root",
-        ));
-    }
-    if !is_root && (target_gid != getgid() || target_gid != getegid()) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "--group must match the current gid when owl is not running as root",
-        ));
-    }
+    let (target_uid, target_gid) = target_ids(config)?;
 
     if let Some(root) = config.chroot.as_deref() {
         if !is_root {
@@ -89,6 +58,44 @@ pub fn drop_privileges(config: &Config) -> io::Result<()> {
         log::info!("running with uid {} gid {}", getuid(), getgid());
     }
     Ok(())
+}
+
+pub fn target_ids(config: &Config) -> io::Result<(Uid, Gid)> {
+    let effective_uid = geteuid();
+    let is_root = effective_uid.is_root();
+    let target_user = if let Some(user) = config.user.as_deref() {
+        Some(resolve_user(user)?)
+    } else if is_root && !config.keep_root {
+        Some(resolve_user("nobody")?)
+    } else {
+        None
+    };
+    let target_uid = target_user.as_ref().map_or_else(getuid, |user| user.uid);
+    let target_gid = match config.group.as_deref() {
+        Some(group) => resolve_group(group)?.gid,
+        None => target_user.as_ref().map_or_else(getgid, |user| user.gid),
+    };
+
+    if target_uid.is_root() && !config.keep_root {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to retain uid 0; use a non-root --user or --keep-root",
+        ));
+    }
+    if !is_root && (target_uid != getuid() || target_uid != geteuid()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "--user must match the current uid when owl is not running as root",
+        ));
+    }
+    if !is_root && (target_gid != getgid() || target_gid != getegid()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "--group must match the current gid when owl is not running as root",
+        ));
+    }
+
+    Ok((target_uid, target_gid))
 }
 
 fn resolve_user(value: &str) -> io::Result<User> {
