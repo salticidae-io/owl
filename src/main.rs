@@ -73,6 +73,8 @@ async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     let imap_listener = bind_optional(config.no_imap, config.imap_listen).await?;
     let imaps_listener = bind_optional(config.no_imaps, config.imaps_listen).await?;
     let smtp_listener = bind_optional(config.no_smtp, config.smtp_listen).await?;
+    let smtps_listener = bind_optional(config.no_smtps, config.smtps_listen).await?;
+    let submission_listener = bind_optional(config.no_submission, config.submission_listen).await?;
 
     let events = EventLogger::new(
         config.log_file.as_deref(),
@@ -152,7 +154,8 @@ async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         Ok::<(), Box<dyn Error>>(())
     };
 
-    // IMAP and IMAPS share one password-attempt table; SMTP keeps its own.
+    // IMAP and IMAPS share one password-attempt table; the three SMTP flavours
+    // (one emulated Postfix) share another.
     let imap_settings = mail::MailSettings::new(events.clone(), config.hostname.clone());
     let imaps_settings = imap_settings.clone();
     let smtp_settings = mail::MailSettings::new(events.clone(), config.hostname.clone());
@@ -174,14 +177,24 @@ async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         }
         Ok::<(), Box<dyn Error>>(())
     };
-    let smtp_future = async move {
-        if let Some(listener) = smtp_listener {
-            smtp::serve(listener, smtp_settings, tls_config).await?;
-        } else {
-            std::future::pending::<()>().await;
+    let smtp_futures = [
+        (smtp_listener, smtp::Mode::Smtp),
+        (submission_listener, smtp::Mode::Submission),
+        (smtps_listener, smtp::Mode::Smtps),
+    ]
+    .map(|(listener, mode)| {
+        let settings = smtp_settings.clone();
+        let tls_config = tls_config.clone();
+        async move {
+            if let Some(listener) = listener {
+                smtp::serve(listener, settings, tls_config, mode).await?;
+            } else {
+                std::future::pending::<()>().await;
+            }
+            Ok::<(), Box<dyn Error>>(())
         }
-        Ok::<(), Box<dyn Error>>(())
-    };
+    });
+    let [smtp_future, submission_future, smtps_future] = smtp_futures;
 
     privs::drop_privileges(&config)?;
     if let Some(acme_task) = acme_task {
@@ -194,7 +207,9 @@ async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         https_future,
         imap_future,
         imaps_future,
-        smtp_future
+        smtp_future,
+        submission_future,
+        smtps_future
     )?;
     Ok(())
 }

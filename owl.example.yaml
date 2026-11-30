@@ -29,6 +29,14 @@ smtp:
   enabled: true
   listen: 0.0.0.0:2525
 
+submission:
+  enabled: true
+  listen: 0.0.0.0:5587
+
+smtps:
+  enabled: true
+  listen: 0.0.0.0:4465
+
 tls:
   mode: self-signed
   # cert: /data/fullchain.pem
