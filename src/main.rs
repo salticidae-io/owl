@@ -3,10 +3,13 @@
 mod config;
 mod events;
 mod fs;
+mod imap;
+mod mail;
 mod mysql;
 mod privs;
 mod procs;
 mod shell;
+mod smtp;
 mod ssh;
 mod tls;
 mod web;
@@ -60,6 +63,16 @@ async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     } else {
         Some(TcpListener::bind(config.https_listen).await?)
     };
+    let bind_optional = async |disabled: bool, address| {
+        if disabled {
+            Ok::<_, std::io::Error>(None)
+        } else {
+            Ok(Some(TcpListener::bind(address).await?))
+        }
+    };
+    let imap_listener = bind_optional(config.no_imap, config.imap_listen).await?;
+    let imaps_listener = bind_optional(config.no_imaps, config.imaps_listen).await?;
+    let smtp_listener = bind_optional(config.no_smtp, config.smtp_listen).await?;
 
     let events = EventLogger::new(
         config.log_file.as_deref(),
@@ -99,7 +112,7 @@ async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         Ok::<(), Box<dyn Error>>(())
     };
 
-    let tls_setup = if !config.no_https || config.tls_mode == TlsMode::Acme {
+    let tls_setup = if config.needs_tls() {
         Some(tls::configure(&config).await?)
     } else {
         None
@@ -129,9 +142,41 @@ async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         Some((tls_config, _, _, acme_task)) => (Some(tls_config), acme_task),
         None => (None, None),
     };
+    let https_tls_config = tls_config.clone();
     let https_future = async move {
-        if let (Some(listener), Some(tls_config)) = (https_listener, tls_config) {
+        if let (Some(listener), Some(tls_config)) = (https_listener, https_tls_config) {
             web::serve_https(listener, https_settings, tls_config).await?;
+        } else {
+            std::future::pending::<()>().await;
+        }
+        Ok::<(), Box<dyn Error>>(())
+    };
+
+    // IMAP and IMAPS share one password-attempt table; SMTP keeps its own.
+    let imap_settings = mail::MailSettings::new(events.clone(), config.hostname.clone());
+    let imaps_settings = imap_settings.clone();
+    let smtp_settings = mail::MailSettings::new(events.clone(), config.hostname.clone());
+    let imap_tls_config = tls_config.clone();
+    let imap_future = async move {
+        if let Some(listener) = imap_listener {
+            imap::serve_imap(listener, imap_settings, imap_tls_config).await?;
+        } else {
+            std::future::pending::<()>().await;
+        }
+        Ok::<(), Box<dyn Error>>(())
+    };
+    let imaps_tls_config = tls_config.clone();
+    let imaps_future = async move {
+        if let (Some(listener), Some(tls_config)) = (imaps_listener, imaps_tls_config) {
+            imap::serve_imaps(listener, imaps_settings, tls_config).await?;
+        } else {
+            std::future::pending::<()>().await;
+        }
+        Ok::<(), Box<dyn Error>>(())
+    };
+    let smtp_future = async move {
+        if let Some(listener) = smtp_listener {
+            smtp::serve(listener, smtp_settings, tls_config).await?;
         } else {
             std::future::pending::<()>().await;
         }
@@ -142,7 +187,15 @@ async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     if let Some(acme_task) = acme_task {
         acme_task.start();
     }
-    tokio::try_join!(ssh_future, mysql_future, http_future, https_future)?;
+    tokio::try_join!(
+        ssh_future,
+        mysql_future,
+        http_future,
+        https_future,
+        imap_future,
+        imaps_future,
+        smtp_future
+    )?;
     Ok(())
 }
 

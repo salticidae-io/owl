@@ -4,7 +4,7 @@ version = "1.0.10"
 edition = "2024"
 license = "Apache-2.0"
 readme = "README.md"
-description = "Multi-service Linux honeypot with simulated SSH, MariaDB, HTTP and HTTPS"
+description = "Multi-service Linux honeypot with simulated SSH, MariaDB, HTTP, HTTPS, IMAP, IMAPS and SMTP"
 
 [dependencies]
 env_logger = "0.11"

@@ -172,23 +172,26 @@ fn vector_event_line(
         Value::String(detail.unwrap_or(kind).to_string()),
     );
     fields.insert("host".to_string(), Value::String(hostname.to_string()));
-    fields.insert(
-        "service".to_string(),
-        Value::String(
-            if kind.starts_with("mysql_") {
-                "mysql"
-            } else if kind.starts_with("http_") {
-                if fields.get("tls").and_then(Value::as_bool) == Some(true) {
-                    "https"
-                } else {
-                    "http"
-                }
+    // Mail services name themselves because STARTTLS makes `tls` ambiguous
+    // (IMAP with STARTTLS is still "imap", not "imaps").
+    if !fields.get("service").is_some_and(Value::is_string) {
+        let service = if kind.starts_with("mysql_") {
+            "mysql"
+        } else if kind.starts_with("http_") {
+            if fields.get("tls").and_then(Value::as_bool) == Some(true) {
+                "https"
             } else {
-                "ssh"
+                "http"
             }
-            .to_string(),
-        ),
-    );
+        } else if kind.starts_with("imap_") {
+            "imap"
+        } else if kind.starts_with("smtp_") {
+            "smtp"
+        } else {
+            "ssh"
+        };
+        fields.insert("service".to_string(), Value::String(service.to_string()));
+    }
     fields.insert("event_type".to_string(), Value::String(kind.to_string()));
     if let Some(username) = username {
         fields.insert("username".to_string(), Value::String(username.to_string()));
@@ -208,7 +211,7 @@ fn format_timestamp(timestamp_millis: u128) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
-fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
+pub(crate) fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
     let z = days_since_epoch + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let day_of_era = z - era * 146_097;
@@ -611,6 +614,31 @@ mod tests {
                 None,
                 fields,
                 "webhost",
+            ))
+            .unwrap();
+            assert_eq!(event["service"], expected);
+        }
+    }
+
+    #[test]
+    fn mail_services_are_labelled_by_prefix_or_explicit_field() {
+        for (kind, fields, expected) in [
+            ("smtp_connect", Map::new(), "smtp"),
+            ("imap_auth", Map::new(), "imap"),
+            (
+                "imap_auth",
+                Map::from_iter([("service".to_string(), Value::from("imaps"))]),
+                "imaps",
+            ),
+        ] {
+            let event: Value = serde_json::from_slice(&super::vector_event_line(
+                0,
+                kind,
+                "127.0.0.1:25",
+                None,
+                None,
+                fields,
+                "mx",
             ))
             .unwrap();
             assert_eq!(event["service"], expected);
