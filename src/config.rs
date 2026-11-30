@@ -45,6 +45,12 @@ pub struct Config {
     pub https_listen: SocketAddr,
     pub no_http: bool,
     pub no_https: bool,
+    pub imap_listen: SocketAddr,
+    pub imaps_listen: SocketAddr,
+    pub smtp_listen: SocketAddr,
+    pub no_imap: bool,
+    pub no_imaps: bool,
+    pub no_smtp: bool,
     pub web_server: WebServer,
     pub tls_mode: TlsMode,
     pub tls_cert: Option<PathBuf>,
@@ -70,6 +76,9 @@ struct FileConfig {
     mysql: Option<ServiceFileConfig>,
     http: Option<ServiceFileConfig>,
     https: Option<ServiceFileConfig>,
+    imap: Option<ServiceFileConfig>,
+    imaps: Option<ServiceFileConfig>,
+    smtp: Option<ServiceFileConfig>,
     tls: Option<TlsFileConfig>,
     acme: Option<AcmeFileConfig>,
     logging: Option<LoggingFileConfig>,
@@ -167,6 +176,12 @@ impl Config {
         let mut https_listen = "0.0.0.0:8443".parse().expect("static socket address");
         let mut no_http = false;
         let mut no_https = false;
+        let mut imap_listen = "0.0.0.0:1143".parse().expect("static socket address");
+        let mut imaps_listen = "0.0.0.0:1993".parse().expect("static socket address");
+        let mut smtp_listen = "0.0.0.0:2525".parse().expect("static socket address");
+        let mut no_imap = false;
+        let mut no_imaps = false;
+        let mut no_smtp = false;
         let mut web_server = WebServer::Nginx;
         let mut tls_mode = TlsMode::SelfSigned;
         let mut tls_cert = None;
@@ -227,6 +242,20 @@ impl Config {
                 }
                 if let Some(value) = https.listen {
                     https_listen = parse_socket(&value, "https.listen")?;
+                }
+            }
+            for (section, name, enabled, listen) in [
+                (file.imap, "imap", &mut no_imap, &mut imap_listen),
+                (file.imaps, "imaps", &mut no_imaps, &mut imaps_listen),
+                (file.smtp, "smtp", &mut no_smtp, &mut smtp_listen),
+            ] {
+                if let Some(section) = section {
+                    if let Some(value) = section.enabled {
+                        *enabled = !value;
+                    }
+                    if let Some(value) = section.listen {
+                        *listen = parse_socket(&value, &format!("{name}.listen"))?;
+                    }
                 }
             }
             if let Some(tls) = file.tls {
@@ -342,6 +371,17 @@ impl Config {
                 "--http" => no_http = false,
                 "--no-https" => no_https = true,
                 "--https" => no_https = false,
+                "--imap-listen" => imap_listen = parse_socket(&next_value(&mut args, &arg)?, &arg)?,
+                "--imaps-listen" => {
+                    imaps_listen = parse_socket(&next_value(&mut args, &arg)?, &arg)?;
+                }
+                "--smtp-listen" => smtp_listen = parse_socket(&next_value(&mut args, &arg)?, &arg)?,
+                "--no-imap" => no_imap = true,
+                "--imap" => no_imap = false,
+                "--no-imaps" => no_imaps = true,
+                "--imaps" => no_imaps = false,
+                "--no-smtp" => no_smtp = true,
+                "--smtp" => no_smtp = false,
                 "--web-server" => {
                     web_server = parse_web_server(&next_value(&mut args, &arg)?)?;
                 }
@@ -373,7 +413,7 @@ impl Config {
                 "--chroot" => chroot = Some(PathBuf::from(next_value(&mut args, &arg)?)),
                 "--keep-root" => keep_root = true,
                 "--help" | "-h" => {
-                    return Err("usage: owl [--config PATH] [--ssh-listen ADDRESS:PORT] [--mysql-listen ADDRESS:PORT] [--mysql|--no-mysql] [--host-key PATH] [--log-file PATH] [--log-format legacy|vector] [--vector-addr HOST:PORT] [--vector-http-url URL] [--vector-http-header 'Name: value'] [--vector-http-batch-size N] [--hostname NAME] [--http-listen ADDRESS:PORT] [--https-listen ADDRESS:PORT] [--http|--no-http] [--https|--no-https] [--web-server nginx|apache] [--tls-mode self-signed|file|acme] [--tls-cert PATH] [--tls-key PATH] [--acme-domain DOMAIN] [--acme-ip IP] [--acme-email EMAIL] [--acme-directory production|staging|URL] [--acme-cache DIR] [--acme-profile PROFILE] [--user NAME|UID] [--group NAME|GID] [--chroot DIR] [--keep-root]".into());
+                    return Err("usage: owl [--config PATH] [--ssh-listen ADDRESS:PORT] [--mysql-listen ADDRESS:PORT] [--mysql|--no-mysql] [--host-key PATH] [--log-file PATH] [--log-format legacy|vector] [--vector-addr HOST:PORT] [--vector-http-url URL] [--vector-http-header 'Name: value'] [--vector-http-batch-size N] [--hostname NAME] [--http-listen ADDRESS:PORT] [--https-listen ADDRESS:PORT] [--http|--no-http] [--https|--no-https] [--imap-listen ADDRESS:PORT] [--imaps-listen ADDRESS:PORT] [--smtp-listen ADDRESS:PORT] [--imap|--no-imap] [--imaps|--no-imaps] [--smtp|--no-smtp] [--web-server nginx|apache] [--tls-mode self-signed|file|acme] [--tls-cert PATH] [--tls-key PATH] [--acme-domain DOMAIN] [--acme-ip IP] [--acme-email EMAIL] [--acme-directory production|staging|URL] [--acme-cache DIR] [--acme-profile PROFILE] [--user NAME|UID] [--group NAME|GID] [--chroot DIR] [--keep-root]".into());
                 }
                 _ => return Err(format!("unknown argument: {arg}")),
             }
@@ -439,6 +479,12 @@ impl Config {
             https_listen,
             no_http,
             no_https,
+            imap_listen,
+            imaps_listen,
+            smtp_listen,
+            no_imap,
+            no_imaps,
+            no_smtp,
             web_server,
             tls_mode,
             tls_cert,
@@ -454,6 +500,18 @@ impl Config {
             chroot,
             keep_root,
         })
+    }
+}
+
+impl Config {
+    /// Whether any enabled listener serves TLS (HTTPS, IMAPS, or STARTTLS on
+    /// IMAP/SMTP) or ACME needs the certificate machinery.
+    pub fn needs_tls(&self) -> bool {
+        !self.no_https
+            || !self.no_imaps
+            || !self.no_imap
+            || !self.no_smtp
+            || self.tls_mode == TlsMode::Acme
     }
 }
 
@@ -697,6 +755,48 @@ mod tests {
         let result = Config::parse_args(args);
         let _ = std::fs::remove_file(path);
         result
+    }
+
+    #[test]
+    fn mail_listeners_default_on_and_can_be_configured() {
+        let config = Config::parse_args(["owl".to_string()]).unwrap();
+        assert_eq!(config.imap_listen.port(), 1143);
+        assert_eq!(config.imaps_listen.port(), 1993);
+        assert_eq!(config.smtp_listen.port(), 2525);
+        assert!(!config.no_imap && !config.no_imaps && !config.no_smtp);
+        assert!(config.needs_tls());
+
+        let config = Config::parse_args(
+            [
+                "owl",
+                "--imap-listen",
+                "127.0.0.1:143",
+                "--smtp-listen",
+                "127.0.0.1:25",
+                "--no-imaps",
+            ]
+            .map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(config.imap_listen.to_string(), "127.0.0.1:143");
+        assert_eq!(config.smtp_listen.to_string(), "127.0.0.1:25");
+        assert!(config.no_imaps);
+        assert!(Config::parse_args(["owl", "--smtp-listen", "nope"].map(str::to_string)).is_err());
+
+        let config = parse_yaml(
+            "imap:\n  enabled: false\nimaps:\n  listen: 127.0.0.1:993\nsmtp:\n  enabled: false\nhttps:\n  enabled: false\n",
+            &[],
+        )
+        .unwrap();
+        assert!(config.no_imap && config.no_smtp && !config.no_imaps);
+        assert_eq!(config.imaps_listen.to_string(), "127.0.0.1:993");
+        assert!(config.needs_tls());
+
+        let config = Config::parse_args(
+            ["owl", "--no-https", "--no-imap", "--no-imaps", "--no-smtp"].map(str::to_string),
+        )
+        .unwrap();
+        assert!(!config.needs_tls());
     }
 
     #[test]

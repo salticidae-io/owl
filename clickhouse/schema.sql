@@ -44,11 +44,39 @@ CREATE TABLE IF NOT EXISTS owl.events
     content_type String,
     body String,
     body_base64 String,
-    form String
+    form String,
+
+    auth_mechanism LowCardinality(String),
+    authzid String,
+    helo String,
+    mail_from String,
+    rcpt_to Array(String),
+    subject String,
+    message_id String,
+    queue_id String,
+    mailbox String,
+    flags Array(String),
+    complete Nullable(Bool),
+    truncated Nullable(Bool)
 )
 ENGINE = MergeTree
 PARTITION BY toYYYYMM(timestamp)
 ORDER BY (service, event_type, timestamp);
+
+-- Upgrade path for tables created before the mail services were added.
+ALTER TABLE owl.events
+    ADD COLUMN IF NOT EXISTS auth_mechanism LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS authzid String,
+    ADD COLUMN IF NOT EXISTS helo String,
+    ADD COLUMN IF NOT EXISTS mail_from String,
+    ADD COLUMN IF NOT EXISTS rcpt_to Array(String),
+    ADD COLUMN IF NOT EXISTS subject String,
+    ADD COLUMN IF NOT EXISTS message_id String,
+    ADD COLUMN IF NOT EXISTS queue_id String,
+    ADD COLUMN IF NOT EXISTS mailbox String,
+    ADD COLUMN IF NOT EXISTS flags Array(String),
+    ADD COLUMN IF NOT EXISTS complete Nullable(Bool),
+    ADD COLUMN IF NOT EXISTS truncated Nullable(Bool);
 
 -- Optional retention policy; uncomment and choose an appropriate duration.
 -- ALTER TABLE owl.events MODIFY TTL timestamp + INTERVAL 90 DAY;

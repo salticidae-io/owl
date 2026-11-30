@@ -12,6 +12,11 @@ as structured JSON events.
 | MariaDB | `3306`       | MariaDB 10.11 wire protocol (`mysql_native_password`, auth switch), with a fake catalog (`wordpress`, `shop`, `mysql`, `information_schema`, ...) |
 | HTTP    | `8080`       | nginx or Apache persona, bait routes (`/wp-login.php`, `/phpmyadmin/`, `/.git/config`, ...) and ACME HTTP-01 challenges |
 | HTTPS   | `8443`       | Same persona over TLS, using a self-signed, file-based, or Let's Encrypt certificate |
+| IMAP    | `1143`       | Dovecot IMAP4rev1 with `STARTTLS`, `LOGIN` and `AUTHENTICATE PLAIN`/`LOGIN`, then a fake mailbox |
+| IMAPS   | `1993`       | The same IMAP server over implicit TLS |
+| SMTP    | `2525`       | Postfix ESMTP with `STARTTLS` and `AUTH PLAIN`/`LOGIN`; accepts mail for any recipient like an open relay, but never delivers it |
+
+IMAP, IMAPS, and SMTP STARTTLS use the same certificate as HTTPS.
 
 ### Fake Linux environment
 
@@ -23,13 +28,25 @@ server configs, ...) and a process table. Supported commands include `ls`, `cd`,
 `wget`/`curl` (fake), `sudo`, `clear` and `exit`, as well as `;`, `&&`, `|`
 and `>` redirection. Changes only exist for that session.
 
+### Fake mailbox
+
+After an IMAP login the client sees `INBOX`, `Drafts`, `Sent`, `Junk` and
+`Trash`, with a few bait messages addressed to the login name. It supports
+`LIST`/`LSUB`, `STATUS`, `SELECT`/`EXAMINE`, `FETCH` (flags, envelope,
+body structure, full bodies, header fields and partial ranges), `SEARCH`,
+`STORE`, `COPY`, `MOVE`, `EXPUNGE`, `APPEND`, `CREATE`/`DELETE`/`RENAME`,
+`IDLE` and the `UID` variants. As with the shell, changes only exist for that
+session.
+
 ### Authentication policy
 
 Public keys are always accepted and their fingerprints logged. Passwords from a
 built-in weak-password list are accepted immediately. Any other password is
 accepted after three failed attempts from the same IP address. MariaDB uses the
 same policy and logs a password whenever it can recover it from the native
-password scramble.
+password scramble. IMAP and SMTP also use it; their attempt counters are per
+source address and kept for the life of the process (IMAP and IMAPS share one).
+Plaintext authentication is offered with or without TLS.
 
 ## Building
 
@@ -70,6 +87,10 @@ corresponding YAML list.
 | `--http-listen ADDR:PORT` | `0.0.0.0:8080` | HTTP listener |
 | `--https-listen ADDR:PORT` | `0.0.0.0:8443` | HTTPS listener |
 | `--http` / `--no-http`, `--https` / `--no-https` | | Enable or disable the HTTP and HTTPS listeners |
+| `--imap-listen ADDR:PORT` | `0.0.0.0:1143` | IMAP listener (offers `STARTTLS`) |
+| `--imaps-listen ADDR:PORT` | `0.0.0.0:1993` | IMAPS listener |
+| `--smtp-listen ADDR:PORT` | `0.0.0.0:2525` | SMTP listener (offers `STARTTLS`) |
+| `--imap` / `--no-imap`, `--imaps` / `--no-imaps`, `--smtp` / `--no-smtp` | | Enable or disable the mail listeners |
 | `--web-server nginx\|apache` | `nginx` | Web server persona |
 | `--tls-mode self-signed\|file\|acme` | `self-signed` | Where the HTTPS certificate comes from |
 | `--tls-cert PATH` / `--tls-key PATH` | | PEM certificate chain and key (required for `file`) |
@@ -114,7 +135,8 @@ owl --tls-mode acme --acme-domain honeypot.example.com --acme-email ops@example.
 Each event is a single JSON line (`ssh_connect`, SSH auth attempts and
 `ssh_command` events for SSH exec requests and interactive shell lines,
 `ssh_disconnect`, `mysql_connect`, MariaDB auth attempts and queries,
-`mysql_disconnect`, `http_request`, ...). `--log-format vector` emits a schema
+`mysql_disconnect`, `http_request`, `imap_auth`, `imap_command`, `imap_append`,
+`smtp_auth`, `smtp_command`, `smtp_message`, ...). `--log-format vector` emits a schema
 meant for [Vector](https://vector.dev) with RFC 3339 `timestamp`,
 `message`, `host`, `service`, `event_type`, `src_ip`, `src_port`, `username`,
 and structured authentication fields. See [`vector.toml`](vector.toml) for an
@@ -129,6 +151,16 @@ Non-empty HTTP request bodies are logged in full; URL-encoded forms
 also include decoded fields, and binary bodies are represented as base64. All
 request headers are logged in order with their original casing, including
 duplicate headers.
+Mail services log `*_connect`, `*_starttls` and `*_disconnect` events, one
+`imap_command` or `smtp_command` event per command line, and `imap_auth` or
+`smtp_auth` events with `password`, `accepted` and `auth_mechanism`. Credentials
+are logged only in auth events, never in command events. `smtp_message` events
+contain `helo`, `mail_from`, `rcpt_to`, `subject`, `message_id`, `queue_id` and
+the complete message body (up to 1 MiB; `truncated` marks larger messages, and
+`complete` is false when the client disconnects mid-`DATA`). `imap_append`
+events record the target `mailbox` and the appended message in the same body
+fields. In the Vector schema `service` is `imap`, `imaps` or `smtp`, and `tls`
+shows whether the session was encrypted at that point, including after `STARTTLS`.
 Requests for currently active ACME HTTP-01 challenge tokens (`GET` and `HEAD`)
 are not recorded as `http_request` events; requests with unknown tokens remain
 logged.
@@ -155,7 +187,8 @@ header list, with IPv6 source addresses available in the materialized
 
 ```sh
 docker build -t owl .
-docker run -p 22:2222 -p 3306:3306 -p 80:8080 -p 443:8443 -v owl-data:/data owl
+docker run -p 22:2222 -p 3306:3306 -p 80:8080 -p 443:8443 \
+    -p 25:2525 -p 143:1143 -p 993:1993 -v owl-data:/data owl
 ```
 
 The container runs as an unprivileged user and stores the host key, ACME cache

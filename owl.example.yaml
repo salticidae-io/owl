@@ -17,6 +17,18 @@ https:
   enabled: true
   listen: 0.0.0.0:8443
 
+imap:
+  enabled: true
+  listen: 0.0.0.0:1143
+
+imaps:
+  enabled: true
+  listen: 0.0.0.0:1993
+
+smtp:
+  enabled: true
+  listen: 0.0.0.0:2525
+
 tls:
   mode: self-signed
   # cert: /data/fullchain.pem
