@@ -15,8 +15,13 @@ as structured JSON events.
 | IMAP    | `1143`       | Dovecot IMAP4rev1 with `STARTTLS`, `LOGIN` and `AUTHENTICATE PLAIN`/`LOGIN`, then a fake mailbox |
 | IMAPS   | `1993`       | The same IMAP server over implicit TLS |
 | SMTP    | `2525`       | Postfix ESMTP with `STARTTLS` and `AUTH PLAIN`/`LOGIN`; accepts mail for any recipient like an open relay, but never delivers it |
+| Submission | `5587`    | The same Postfix as a port 587 submission service: `STARTTLS`, and relaying only after `AUTH` (`554 5.7.1 Relay access denied` before) |
+| SMTPS   | `4465`       | The same Postfix over implicit TLS, as on port 465, also relaying only after `AUTH` |
 
-IMAP, IMAPS, and SMTP STARTTLS use the same certificate as HTTPS.
+IMAP, IMAPS, SMTPS, and the `STARTTLS` services use the same certificate as
+HTTPS. The mail listeners default to unprivileged ports so the Docker image can
+bind them; forward the standard ports (25, 143, 465, 587, 993) to them, or set
+the `--*-listen` options when owl starts as root.
 
 ### Fake Linux environment
 
@@ -45,7 +50,8 @@ built-in weak-password list are accepted immediately. Any other password is
 accepted after three failed attempts from the same IP address. MariaDB uses the
 same policy and logs a password whenever it can recover it from the native
 password scramble. IMAP and SMTP also use it; their attempt counters are per
-source address and kept for the life of the process (IMAP and IMAPS share one).
+source address and kept for the life of the process (IMAP and IMAPS share one,
+and SMTP, submission and SMTPS share another).
 Plaintext authentication is offered with or without TLS.
 
 ## Building
@@ -90,7 +96,9 @@ corresponding YAML list.
 | `--imap-listen ADDR:PORT` | `0.0.0.0:1143` | IMAP listener (offers `STARTTLS`) |
 | `--imaps-listen ADDR:PORT` | `0.0.0.0:1993` | IMAPS listener |
 | `--smtp-listen ADDR:PORT` | `0.0.0.0:2525` | SMTP listener (offers `STARTTLS`) |
-| `--imap` / `--no-imap`, `--imaps` / `--no-imaps`, `--smtp` / `--no-smtp` | | Enable or disable the mail listeners |
+| `--submission-listen ADDR:PORT` | `0.0.0.0:5587` | Mail submission listener (offers `STARTTLS`, relays only after `AUTH`) |
+| `--smtps-listen ADDR:PORT` | `0.0.0.0:4465` | SMTPS listener (implicit TLS, relays only after `AUTH`) |
+| `--imap` / `--no-imap`, `--imaps` / `--no-imaps`, `--smtp` / `--no-smtp`, `--submission` / `--no-submission`, `--smtps` / `--no-smtps` | | Enable or disable the mail listeners |
 | `--web-server nginx\|apache` | `nginx` | Web server persona |
 | `--tls-mode self-signed\|file\|acme` | `self-signed` | Where the HTTPS certificate comes from |
 | `--tls-cert PATH` / `--tls-key PATH` | | PEM certificate chain and key (required for `file`) |
@@ -159,7 +167,8 @@ contain `helo`, `mail_from`, `rcpt_to`, `subject`, `message_id`, `queue_id` and
 the complete message body (up to 1 MiB; `truncated` marks larger messages, and
 `complete` is false when the client disconnects mid-`DATA`). `imap_append`
 events record the target `mailbox` and the appended message in the same body
-fields. In the Vector schema `service` is `imap`, `imaps` or `smtp`, and `tls`
+fields. In the Vector schema `service` is `imap`, `imaps`, `smtp`, `submission`
+or `smtps` (all SMTP flavours use `smtp_*` event types), and `tls`
 shows whether the session was encrypted at that point, including after `STARTTLS`.
 Requests for currently active ACME HTTP-01 challenge tokens (`GET` and `HEAD`)
 are not recorded as `http_request` events; requests with unknown tokens remain
@@ -188,7 +197,7 @@ header list, with IPv6 source addresses available in the materialized
 ```sh
 docker build -t owl .
 docker run -p 22:2222 -p 3306:3306 -p 80:8080 -p 443:8443 \
-    -p 25:2525 -p 143:1143 -p 993:1993 -v owl-data:/data owl
+    -p 25:2525 -p 143:1143 -p 993:1993 -p 465:4465 -p 587:5587 -v owl-data:/data owl
 ```
 
 The container runs as an unprivileged user and stores the host key, ACME cache

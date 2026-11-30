@@ -24,21 +24,58 @@ const MAX_RECIPIENTS: usize = 100;
 const MAX_MESSAGES: usize = 10;
 const MAX_ERRORS: usize = 20;
 
+/// Which Postfix `master.cf` service a listener emulates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Port 25: STARTTLS offered, mail accepted for anyone (open relay).
+    Smtp,
+    /// Port 587: STARTTLS offered, relaying only after AUTH.
+    Submission,
+    /// Port 465: implicit TLS, relaying only after AUTH.
+    Smtps,
+}
+
+impl Mode {
+    fn service(self) -> &'static str {
+        match self {
+            Self::Smtp => "smtp",
+            Self::Submission => "submission",
+            Self::Smtps => "smtps",
+        }
+    }
+
+    fn requires_auth(self) -> bool {
+        self != Self::Smtp
+    }
+}
+
+/// Serves one SMTP flavour. `Mode::Smtps` requires a TLS configuration; the
+/// other modes offer STARTTLS when one is given.
 pub async fn serve(
     listener: TcpListener,
     settings: MailSettings,
     tls_config: Option<Arc<rustls::ServerConfig>>,
+    mode: Mode,
 ) -> io::Result<()> {
     let address = listener.local_addr()?;
-    log::info!("SMTP honeypot listening on {address}");
     let acceptor = tls_config.map(TlsAcceptor::from);
+    if mode == Mode::Smtps && acceptor.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SMTPS requires a TLS configuration",
+        ));
+    }
+    log::info!(
+        "{} honeypot listening on {address}",
+        mode.service().to_ascii_uppercase()
+    );
     loop {
         let (stream, peer) = listener.accept().await?;
         let settings = settings.clone();
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
-            if let Err(error) = handle_connection(stream, peer, settings, acceptor).await {
-                log::debug!("SMTP connection from {peer} ended: {error}");
+            if let Err(error) = handle_connection(stream, peer, settings, acceptor, mode).await {
+                log::debug!("{} connection from {peer} ended: {error}", mode.service());
             }
         });
     }
@@ -47,6 +84,7 @@ pub async fn serve(
 struct Session {
     settings: MailSettings,
     peer: SocketAddr,
+    mode: Mode,
     tls: bool,
     sni: Option<String>,
     helo: Option<String>,
@@ -59,7 +97,7 @@ struct Session {
 
 impl Session {
     fn fields(&self) -> Map<String, Value> {
-        let mut fields = base_fields("smtp", self.tls);
+        let mut fields = base_fields(self.mode.service(), self.tls);
         if let Some(helo) = &self.helo {
             fields.insert("helo".into(), Value::String(helo.clone()));
         }
@@ -98,6 +136,7 @@ async fn handle_connection<S>(
     peer: SocketAddr,
     settings: MailSettings,
     acceptor: Option<TlsAcceptor>,
+    mode: Mode,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -105,6 +144,7 @@ where
     let mut session = Session {
         settings,
         peer,
+        mode,
         tls: false,
         sni: None,
         helo: None,
@@ -116,6 +156,16 @@ where
     };
     session.record("smtp_connect", None, Map::new());
     let result = async {
+        if mode == Mode::Smtps {
+            let Some(acceptor) = acceptor else {
+                return Ok(());
+            };
+            let stream = acceptor.accept(stream).await?;
+            session.tls = true;
+            session.sni = stream.get_ref().1.server_name().map(str::to_string);
+            run(stream, &mut session, false, true).await?;
+            return Ok(());
+        }
         let upgraded = run(stream, &mut session, acceptor.is_some(), true).await?;
         if let (Some(stream), Some(acceptor)) = (upgraded, acceptor) {
             let stream = acceptor.accept(stream).await?;
@@ -357,6 +407,9 @@ fn rcpt_to(session: &mut Session, arg: &str) -> String {
     }
     match parse_path(arg, "TO:") {
         Some((address, _)) if !address.is_empty() => {
+            if session.mode.requires_auth() && session.auth_user.is_none() {
+                return format!("554 5.7.1 <{address}>: Relay access denied");
+            }
             if session.rcpt_to.len() >= MAX_RECIPIENTS {
                 return "452 4.5.3 Error: too many recipients".into();
             }
@@ -566,7 +619,7 @@ where
             .settings
             .password_accepted(session.peer.ip(), &password);
     let mut fields = auth_fields(
-        "smtp",
+        session.mode.service(),
         session.tls,
         &mechanism,
         &password,
@@ -659,12 +712,20 @@ mod tests {
     }
 
     async fn start(settings: MailSettings) -> (Client, tokio::task::JoinHandle<io::Result<()>>) {
+        start_mode(settings, Mode::Smtp).await
+    }
+
+    async fn start_mode(
+        settings: MailSettings,
+        mode: Mode,
+    ) -> (Client, tokio::task::JoinHandle<io::Result<()>>) {
         let (client, server) = tokio::io::duplex(64 * 1024);
         let task = tokio::spawn(handle_connection(
             server,
             "198.51.100.7:40000".parse().unwrap(),
             settings,
             None,
+            mode,
         ));
         let mut client = Client {
             reader: BufReader::new(client),
@@ -858,6 +919,7 @@ mod tests {
             "198.51.100.8:40001".parse().unwrap(),
             settings(&path),
             Some(TlsAcceptor::from(server_config)),
+            Mode::Smtp,
         ));
         let mut client = Client {
             reader: BufReader::new(client),
@@ -876,22 +938,7 @@ mod tests {
             "220 2.0.0 Ready to start TLS\r\n"
         );
 
-        let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
-        .with_no_client_auth();
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
-        let stream = connector
-            .connect(
-                rustls::pki_types::ServerName::try_from("localhost").unwrap(),
-                client.reader.into_inner(),
-            )
-            .await
-            .unwrap();
+        let stream = tls_client(client.reader.into_inner()).await;
         let mut reader = BufReader::new(stream);
         let mut send = async |line: &str| {
             reader
@@ -929,6 +976,111 @@ mod tests {
             .unwrap();
         assert_eq!(starttls["tls"], true);
         assert_eq!(starttls["sni"], "localhost");
+    }
+
+    #[tokio::test]
+    async fn submission_relays_only_after_authentication() {
+        let path = temp_log();
+        let (mut client, task) = start_mode(settings(&path), Mode::Submission).await;
+        client.send("EHLO c").await;
+        assert_eq!(
+            client.send("MAIL FROM:<a@b.test>").await,
+            "250 2.1.0 Ok\r\n"
+        );
+        assert_eq!(
+            client.send("RCPT TO:<victim@elsewhere.test>").await,
+            "554 5.7.1 <victim@elsewhere.test>: Relay access denied\r\n"
+        );
+        assert!(client.send("DATA").await.starts_with("554 5.5.1"));
+        client.send("RSET").await;
+        let plain = base64_encode(b"\0user\0password");
+        assert!(
+            client
+                .send(&format!("AUTH PLAIN {plain}"))
+                .await
+                .starts_with("235 ")
+        );
+        client.send("MAIL FROM:<a@b.test>").await;
+        assert_eq!(
+            client.send("RCPT TO:<victim@elsewhere.test>").await,
+            "250 2.1.5 Ok\r\n"
+        );
+        client.send("QUIT").await;
+        task.await.unwrap().unwrap();
+        let events = events(&path);
+        assert!(events.iter().all(|event| event["service"] == "submission"));
+        let auth = events
+            .iter()
+            .find(|event| event["event_type"] == "smtp_auth")
+            .unwrap();
+        assert_eq!(auth["username"], "user");
+        assert_eq!(auth["accepted"], true);
+    }
+
+    #[tokio::test]
+    async fn smtps_speaks_smtp_inside_implicit_tls() {
+        let config = crate::config::Config::parse_args(
+            ["owl", "--hostname", "localhost"].map(str::to_string),
+        )
+        .unwrap();
+        let (server_config, _, _, _) = crate::tls::configure(&config).await.unwrap();
+        let path = temp_log();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(handle_connection(
+            server,
+            "198.51.100.9:40002".parse().unwrap(),
+            settings(&path),
+            Some(TlsAcceptor::from(server_config)),
+            Mode::Smtps,
+        ));
+        let stream = tls_client(client).await;
+        let mut reader = BufReader::new(stream);
+        let mut greeting = String::new();
+        reader.read_line(&mut greeting).await.unwrap();
+        assert_eq!(greeting, "220 mx.example.test ESMTP Postfix (Ubuntu)\r\n");
+        reader.get_mut().write_all(b"EHLO c\r\n").await.unwrap();
+        let mut ehlo = String::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            ehlo.push_str(&line);
+            if line.as_bytes().get(3) != Some(&b'-') {
+                break;
+            }
+        }
+        assert!(ehlo.contains("250-AUTH PLAIN LOGIN\r\n"));
+        assert!(!ehlo.contains("STARTTLS"));
+        reader.get_mut().write_all(b"QUIT\r\n").await.unwrap();
+        let mut bye = String::new();
+        reader.read_line(&mut bye).await.unwrap();
+        assert_eq!(bye, "221 2.0.0 Bye\r\n");
+        task.await.unwrap().unwrap();
+        let events = events(&path);
+        assert!(events.iter().all(|event| event["service"] == "smtps"));
+        let ehlo = events
+            .iter()
+            .find(|event| event["command"] == "EHLO c")
+            .unwrap();
+        assert_eq!(ehlo["tls"], true);
+        assert_eq!(ehlo["sni"], "localhost");
+    }
+
+    async fn tls_client(stream: DuplexStream) -> tokio_rustls::client::TlsStream<DuplexStream> {
+        let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+        .with_no_client_auth();
+        tokio_rustls::TlsConnector::from(Arc::new(client_config))
+            .connect(
+                rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                stream,
+            )
+            .await
+            .unwrap()
     }
 
     #[derive(Debug)]
