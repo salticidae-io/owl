@@ -24,6 +24,10 @@ const MAX_LITERAL: usize = 1024 * 1024;
 const MAX_COMMAND_SIZE: usize = MAX_LITERAL + 64 * 1024;
 const MAX_SESSION_STORAGE: usize = 4 * 1024 * 1024;
 const MAX_MAILBOXES: usize = 64;
+// Names and LIST patterns can arrive as literals of up to MAX_LITERAL bytes.
+// Bounding them keeps LIST matching (O(pattern × name) per mailbox) cheap.
+const MAX_MAILBOX_NAME: usize = 255;
+const MAX_LIST_PATTERN: usize = 1024;
 const MAX_ERRORS: usize = 20;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const SYSTEM_FLAGS: &str = r"\Answered \Flagged \Deleted \Seen \Draft";
@@ -933,19 +937,43 @@ fn default_mailboxes(user: &str, domain: &str, now: i64) -> Vec<Mailbox> {
 }
 
 /// IMAP LIST wildcard matching: `*` matches anything, `%` anything but the delimiter.
+///
+/// Runs in O(pattern × name) time. Backtracking is exponential in the number of
+/// wildcards: fuzzing found that `LIST "" "*%%%…"` pinned a tokio worker
+/// indefinitely, so this tracks the set of name prefixes the pattern so far can
+/// match instead.
 fn wildcard_match(pattern: &[u8], name: &[u8]) -> bool {
-    match pattern.split_first() {
-        None => name.is_empty(),
-        Some((b'*', rest)) => (0..=name.len()).any(|skip| wildcard_match(rest, &name[skip..])),
-        Some((b'%', rest)) => {
-            let limit = name
-                .iter()
-                .position(|byte| *byte == b'.')
-                .unwrap_or(name.len());
-            (0..=limit).any(|skip| wildcard_match(rest, &name[skip..]))
+    // matched[j]: the pattern consumed so far matches name[..j] exactly.
+    let mut matched = vec![false; name.len() + 1];
+    matched[0] = true;
+    let mut next = vec![false; name.len() + 1];
+    for &symbol in pattern {
+        match symbol {
+            b'*' | b'%' => {
+                // Extend any matched prefix by any run of bytes; `%` runs stop
+                // at the hierarchy delimiter.
+                let mut open = false;
+                for j in 0..=name.len() {
+                    open |= matched[j];
+                    next[j] = open;
+                    if symbol == b'%' && name.get(j) == Some(&b'.') {
+                        open = false;
+                    }
+                }
+            }
+            byte => {
+                next[0] = false;
+                for j in 0..name.len() {
+                    next[j + 1] = matched[j] && name[j] == byte;
+                }
+            }
         }
-        Some((byte, rest)) => name.first() == Some(byte) && wildcard_match(rest, &name[1..]),
+        std::mem::swap(&mut matched, &mut next);
+        if !matched.contains(&true) {
+            return false;
+        }
     }
+    matched[name.len()]
 }
 
 fn list(session: &Session, out: &mut Vec<u8>, name: &str, args: &[Arg]) -> String {
@@ -954,6 +982,9 @@ fn list(session: &Session, out: &mut Vec<u8>, name: &str, args: &[Arg]) -> Strin
         return format!("BAD Error in IMAP command {name}: Missing arguments.");
     };
     let pattern = reference.text() + &pattern.text();
+    if pattern.len() > MAX_LIST_PATTERN {
+        return format!("BAD Error in IMAP command {name}: Mailbox pattern too long.");
+    }
     if pattern.is_empty() {
         out.extend_from_slice(b"* LIST (\\Noselect) \".\" \"\"\r\n");
     } else {
@@ -1071,6 +1102,9 @@ fn create(session: &mut Session, args: &[Arg]) -> String {
     if session.find(&name).is_some() {
         return "NO Mailbox already exists".into();
     }
+    if name.len() > MAX_MAILBOX_NAME {
+        return "NO [CANNOT] Mailbox name too long".into();
+    }
     if !valid_new_name(&name) {
         return "NO Invalid mailbox name".into();
     }
@@ -1108,6 +1142,9 @@ fn rename(session: &mut Session, args: &[Arg]) -> String {
     };
     if session.find(&to).is_some() {
         return "NO Target mailbox already exists".into();
+    }
+    if to.len() > MAX_MAILBOX_NAME {
+        return "NO [CANNOT] Mailbox name too long".into();
     }
     if !valid_new_name(&to) || from.eq_ignore_ascii_case("INBOX") {
         return "NO Invalid mailbox name".into();
@@ -2024,6 +2061,98 @@ mod tests {
         assert!(wildcard_match(b"S%", b"Sent"));
         assert!(!wildcard_match(b"%", b"Archive.2024"));
         assert!(wildcard_match(b"Archive.*", b"Archive.2024"));
+    }
+
+    /// The old backtracking matcher, kept as an oracle: correct, but
+    /// exponential in the number of wildcards.
+    fn backtracking_match(pattern: &[u8], name: &[u8]) -> bool {
+        match pattern.split_first() {
+            None => name.is_empty(),
+            Some((b'*', rest)) => {
+                (0..=name.len()).any(|skip| backtracking_match(rest, &name[skip..]))
+            }
+            Some((b'%', rest)) => {
+                let limit = name.iter().position(|b| *b == b'.').unwrap_or(name.len());
+                (0..=limit).any(|skip| backtracking_match(rest, &name[skip..]))
+            }
+            Some((byte, rest)) => {
+                name.first() == Some(byte) && backtracking_match(rest, &name[1..])
+            }
+        }
+    }
+
+    #[test]
+    fn wildcard_matcher_agrees_with_backtracking_on_every_small_case() {
+        // Every pattern over {a, ., *, %} up to length 5 against every name
+        // over {a, b, .} up to length 4.
+        fn all(alphabet: &[u8], max: usize) -> Vec<Vec<u8>> {
+            let mut out = vec![Vec::new()];
+            let mut frontier = vec![Vec::new()];
+            for _ in 0..max {
+                frontier = frontier
+                    .iter()
+                    .flat_map(|prefix: &Vec<u8>| {
+                        alphabet
+                            .iter()
+                            .map(move |b| [prefix.as_slice(), &[*b]].concat())
+                    })
+                    .collect();
+                out.extend(frontier.iter().cloned());
+            }
+            out
+        }
+        let names = all(b"ab.", 4);
+        for pattern in all(b"a.*%", 5) {
+            for name in &names {
+                assert_eq!(
+                    wildcard_match(&pattern, name),
+                    backtracking_match(&pattern, name),
+                    "pattern {:?} name {:?}",
+                    String::from_utf8_lossy(&pattern),
+                    String::from_utf8_lossy(name)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pathological_list_patterns_are_fast() {
+        // Found by fuzzing: this pinned a worker with the backtracking matcher.
+        let pattern = format!("*{}x", "%".repeat(MAX_LIST_PATTERN - 2));
+        let name = "a".repeat(MAX_MAILBOX_NAME);
+        let started = std::time::Instant::now();
+        assert!(!wildcard_match(pattern.as_bytes(), name.as_bytes()));
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn oversized_mailbox_names_and_patterns_are_refused() {
+        let path = temp_log();
+        let (mut client, task) = start(&path).await;
+        client.send("a1", "LOGIN root toor").await;
+        let long = "x".repeat(MAX_MAILBOX_NAME + 1);
+        assert!(
+            client
+                .send("a2", &format!("CREATE {long}"))
+                .await
+                .starts_with("a2 NO [CANNOT]")
+        );
+        assert!(
+            client
+                .send("a3", &format!("RENAME Junk {long}"))
+                .await
+                .starts_with("a3 NO [CANNOT]")
+        );
+        let pattern = "%".repeat(MAX_LIST_PATTERN + 1);
+        assert!(
+            client
+                .send("a4", &format!("LIST \"\" {pattern}"))
+                .await
+                .starts_with("a4 BAD ")
+        );
+        client.send("z", "LOGOUT").await;
+        task.await.unwrap().unwrap();
+        let _ = events(&path);
     }
 
     #[test]
