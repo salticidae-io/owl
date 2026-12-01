@@ -1,0 +1,14 @@
+a1 LOGIN {4}
+root {4+}
+toor
+a2 APPEND INBOX (\Seen $Junk) "30-Nov-2026 12:00:00 +0000" {25+}
+Subject: x
+
+body line
+
+a3 CREATE Archive.2026
+a4 SELECT Archive.2026
+a5 EXAMINE INBOX
+a6 UNSELECT
+a7 RENAME Archive.2026 Old
+a8 DELETE Old

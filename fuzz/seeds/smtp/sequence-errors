@@ -1,0 +1,19 @@
+MAIL FROM:<a@b>
+HELO
+HELO x
+RCPT TO:<x@y>
+DATA
+VRFY root
+VRFY
+EXPN staff
+NOOP
+STARTTLS
+AUTH CRAM-MD5
+AUTH PLAIN
+*
+AUTH PLAIN !!!
+MAIL FROM:bare@addr.test
+MAIL FROM:<a@b>
+RCPT TO:<>
+
+QUIT

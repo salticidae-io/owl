@@ -40,7 +40,7 @@ const CAPABILITIES: u32 = CLIENT_LONG_PASSWORD
     | CLIENT_PLUGIN_AUTH
     | CLIENT_CONNECT_ATTRS;
 
-type Attempts = Arc<Mutex<HashMap<IpAddr, usize>>>;
+pub(crate) type Attempts = Arc<Mutex<HashMap<IpAddr, usize>>>;
 
 pub async fn serve(listener: TcpListener, events: EventLogger, hostname: String) -> io::Result<()> {
     let address = listener.local_addr()?;
@@ -62,7 +62,7 @@ pub async fn serve(listener: TcpListener, events: EventLogger, hostname: String)
     }
 }
 
-async fn handle_client<S>(
+pub(crate) async fn handle_client<S>(
     mut stream: S,
     peer: SocketAddr,
     events: EventLogger,

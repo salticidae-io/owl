@@ -1,0 +1,11 @@
+EHLO c
+AUTH PLAIN AHVzZXIAd3Jvbmc=
+AUTH LOGIN
+YWRtaW4=
+cGFzc3dvcmQ=
+MAIL FROM:<>
+RCPT TO:<x@y.test>
+DATA
+hi
+.
+QUIT

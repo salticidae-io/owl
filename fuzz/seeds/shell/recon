@@ -1,0 +1,1 @@
+uname -a; id; whoamicat /etc/passwd | grep rootcd /var/www && ls -laps auxfree -m && df -hcat /proc/cpuinfohistory

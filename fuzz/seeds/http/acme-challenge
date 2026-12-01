@@ -1,0 +1,6 @@
+GET /.well-known/acme-challenge/fuzz-token HTTP/1.1
+Host: a
+
+GET /.well-known/acme-challenge/unknown HTTP/1.1
+Host: a
+

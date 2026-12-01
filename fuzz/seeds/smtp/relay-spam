@@ -1,0 +1,14 @@
+EHLO spam.example
+MAIL FROM:<boss@spam.example> SIZE=120 BODY=8BITMIME
+RCPT TO:<a@victim.test>
+RCPT TO:<b@victim.test> NOTIFY=NEVER
+DATA
+From: boss@spam.example
+Subject: =?utf-8?B?V2luIGJpZw==?=
+Message-ID: <1@x>
+
+..dot-stuffed
+body
+.
+RSET
+QUIT

