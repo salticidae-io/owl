@@ -240,6 +240,39 @@ the system's `nobody` account by default. The package creates `/var/lib/owl` for
 root-owned keys and logs, and gives `nobody` access to `/var/lib/owl/acme` for
 certificate issuance and renewal. Purging the package removes `/var/lib/owl`.
 
+## Fuzzing
+
+Every service is fuzzed with [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz)
+(libFuzzer). Each target in `fuzz/fuzz_targets/` plays arbitrary client bytes
+into the real connection handler over an in-memory pipe, so the full protocol
+state machine is covered, not just the parsers:
+
+| Target  | Surface |
+|---------|---------|
+| `http`  | HTTP/1.x request parsing and routing, both personas |
+| `mysql` | MariaDB handshake, auth switch, commands and the fake SQL engine |
+| `imap`  | IMAP commands, literals, SASL and the fake mailbox |
+| `smtp`  | ESMTP on the open relay and the submission service, including AUTH and DATA |
+| `shell` | The fake shell's keystroke handling and command parser |
+
+```sh
+rustup toolchain install nightly
+cargo install cargo-fuzz --locked
+cd fuzz
+cargo +nightly fuzz run imap corpus/imap seeds/imap -- -dict=dict/imap.dict -max_total_time=600
+```
+
+A panic, an AddressSanitizer report, a hang (`-timeout`) or runaway memory
+(`-rss_limit_mb`) is a bug: owl's input is hostile by definition. The crashing
+input lands in `fuzz/artifacts/<target>/`. Reproduce it with
+`cargo +nightly fuzz run <target> <file>`, fix the bug, then copy the file into
+`fuzz/regressions/<target>/` so it is replayed by every `cargo test`.
+
+The stable test suite also runs every target over `fuzz/seeds/` plus a few
+hundred deterministic mutations, so a harness that stops compiling or a shallow
+crash fails CI on every push. The nightly `Fuzz` workflow fuzzes each target
+for 10 minutes on a cached, growing corpus and uploads any crashing input.
+
 ## Releasing
 
 Install [`cargo-release`](https://crates.io/crates/cargo-release) and the

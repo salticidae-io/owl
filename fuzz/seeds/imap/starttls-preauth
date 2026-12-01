@@ -1,0 +1,7 @@
+a1 STARTTLS
+a2 SELECT INBOX
+* BAD
+
+a3
+a4 UID
+a5 LOGIN "quoted \"user\"" "p\\w"

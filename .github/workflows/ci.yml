@@ -27,6 +27,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: Clippy (fuzzing feature)
+        run: cargo clippy --locked --features fuzzing -- -D warnings
+
   test:
     name: test / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}

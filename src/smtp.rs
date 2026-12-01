@@ -131,7 +131,7 @@ enum Flow {
     StartTls,
 }
 
-async fn handle_connection<S>(
+pub(crate) async fn handle_connection<S>(
     stream: S,
     peer: SocketAddr,
     settings: MailSettings,

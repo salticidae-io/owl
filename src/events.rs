@@ -33,6 +33,8 @@ pub struct EventLogger {
 enum Output {
     File(File),
     Stderr,
+    #[cfg(any(test, feature = "fuzzing"))]
+    Discard,
 }
 
 impl EventLogger {
@@ -64,6 +66,20 @@ impl EventLogger {
             vector_sender,
             vector_http_sender,
         })
+    }
+
+    /// A logger that formats every event (so serialization is exercised) and
+    /// then drops it. For fuzzing, where millions of sessions must not each
+    /// write to stderr or a file.
+    #[cfg(any(test, feature = "fuzzing"))]
+    pub fn discard(format: LogFormat) -> Self {
+        Self {
+            output: Arc::new(Mutex::new(Output::Discard)),
+            format,
+            hostname: Arc::from("fuzz"),
+            vector_sender: None,
+            vector_http_sender: None,
+        }
     }
 
     pub fn record(&self, kind: &str, peer: &str, username: Option<&str>, detail: Option<&str>) {
@@ -121,6 +137,8 @@ impl EventLogger {
                 Output::Stderr => {
                     let _ = io::stderr().write_all(&line);
                 }
+                #[cfg(any(test, feature = "fuzzing"))]
+                Output::Discard => {}
             }
         }
 

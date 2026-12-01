@@ -25,6 +25,11 @@ instant-acme = { version = "0.8", default-features = false, features = ["ring", 
 x509-parser = "0.18"
 nix = { version = "0.30", features = ["user", "fs", "process"] }
 
+[features]
+# Exposes owl::fuzzing, the entry points the cargo-fuzz targets in fuzz/ call.
+# Never enabled in release builds.
+fuzzing = []
+
 [package.metadata.deb]
 maintainer = "salticidae-io"
 extended-description = "A research honeypot that emulates common Linux services and provides structured event logging with a fake interactive system."

@@ -1,0 +1,7 @@
+POST /wp-login.php?redirect_to=%2Fwp-admin%2F HTTP/1.1
+Host: fuzz.example.test
+Content-Type: application/x-www-form-urlencoded
+Content-Length: 47
+Connection: close
+
+log=admin&pwd=hunter2&wp-submit=Log+In&x=%E2%9C

@@ -1,0 +1,68 @@
+name: Fuzz
+
+# Every service owl exposes is fed hostile input by design, so each one gets a
+# libFuzzer target (fuzz/fuzz_targets). The stable test suite already replays
+# the seeds and past findings on every push; this job does the real fuzzing.
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds to fuzz each target
+        default: '600'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: fuzz / ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [http, mysql, imap, smtp, shell]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install nightly Rust and cargo-fuzz
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo install cargo-fuzz --locked
+
+      # The corpus each run grows is the most valuable output; carry it
+      # forward so every night starts where the last one stopped.
+      - name: Restore corpus
+        uses: actions/cache@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+
+      - name: Fuzz
+        working-directory: fuzz
+        run: |
+          target=${{ matrix.target }}
+          mkdir -p "corpus/$target"
+          inputs=("corpus/$target" "seeds/$target")
+          [[ -d "regressions/$target" ]] && inputs+=("regressions/$target")
+          cargo +nightly fuzz run "$target" "${inputs[@]}" -- \
+            -dict="dict/$target.dict" \
+            -max_total_time="${{ inputs.seconds || '600' }}" \
+            -timeout=10 \
+            -rss_limit_mb=2048 \
+            -print_final_stats=1
+
+      # Download the input, reproduce with `cargo +nightly fuzz run <target>
+      # <file>`, fix the bug, then add the file to fuzz/regressions/<target>/.
+      - name: Upload crashing input
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore

@@ -1,0 +1,10 @@
+HEAD /phpmyadmin/ HTTP/1.1
+Host: a
+
+GET /.git/config HTTP/1.1
+Host: a
+X-Dup: 1
+x-dup: 2
+
+GET /.env HTTP/1.0
+
