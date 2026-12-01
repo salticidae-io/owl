@@ -19,7 +19,7 @@ read_package_version() {
     awk '
         /^\[package\]$/ { in_package = 1; next }
         /^\[/ { in_package = 0 }
-        in_package && /^version = "[^\"]+"$/ {
+        in_package && /^version = "[^"]+"$/ {
             sub(/^version = "/, "")
             sub(/"$/, "")
             print
@@ -198,17 +198,27 @@ pr_url=$(gh pr create --base main --head "$release_branch" \
     die "could not create the release PR; after creating or merging it manually, resume with: ${0##*/} --finish $release_version"
 printf 'Created release PR: %s\nWaiting for CI checks to appear...\n' "$pr_url"
 
+# `gh pr view --json statusCheckRollup` works on every gh release; `gh pr checks
+# --json` only exists in newer ones and fails outright on older installs.
 checks_seen=false
+last_error=""
 for ((attempt = 1; attempt <= 120; attempt++)); do
-    if check_count=$(gh pr checks "$pr_url" --json name --jq 'length' 2>/dev/null); then
+    if check_count=$(gh pr view "$pr_url" --json statusCheckRollup \
+        --jq '.statusCheckRollup | length' 2>&1); then
+        last_error=""
         if [[ $check_count =~ ^[0-9]+$ ]] && (( check_count > 0 )); then
             checks_seen=true
             break
         fi
+    else
+        last_error=$check_count
     fi
     sleep 5
 done
-[[ $checks_seen == true ]] || die "timed out waiting for CI checks on $pr_url; after checks pass and the PR is merged, resume with: ${0##*/} --finish $release_version"
+if [[ $checks_seen != true ]]; then
+    [[ -z $last_error ]] || printf 'release: last gh error: %s\n' "$last_error" >&2
+    die "timed out waiting for CI checks on $pr_url; after checks pass and the PR is merged, resume with: ${0##*/} --finish $release_version"
+fi
 
 gh pr checks "$pr_url" --watch --required || \
     die "required CI checks failed or were cancelled; after resolving checks and merging the PR, resume with: ${0##*/} --finish $release_version"
