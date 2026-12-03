@@ -3,9 +3,17 @@ name: Docker image
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build and push (e.g. v1.1.2)
+        required: true
 
 permissions:
   contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.event.release.tag_name }}
 
 jobs:
   docker:
@@ -19,10 +27,11 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - uses: docker/build-push-action@v6
         with:
+          context: ${{ github.server_url }}/${{ github.repository }}.git#refs/tags/${{ env.TAG }}
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            salticidaeio/owl-honeypot:${{ github.event.release.tag_name }}
+            salticidaeio/owl-honeypot:${{ env.TAG }}
             salticidaeio/owl-honeypot:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
