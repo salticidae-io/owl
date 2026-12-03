@@ -22,7 +22,7 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ${{ vars.DOCKERHUB_USERNAME }}/owl:${{ github.event.release.tag_name }}
-            ${{ vars.DOCKERHUB_USERNAME }}/owl:latest
+            salticidaeio/owl-honeypot:${{ github.event.release.tag_name }}
+            salticidaeio/owl-honeypot:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
