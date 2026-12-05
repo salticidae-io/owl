@@ -26,6 +26,13 @@ ProtectClock=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Seccomp allow-list. @system-service covers networking, file I/O, chown,
+# setuid/setgid/setgroups and prctl(PR_SET_NO_NEW_PRIVS); chroot is added for
+# --chroot. Anything else fails with EPERM instead of killing the process, so
+# owl reports which call was refused.
+SystemCallArchitectures=native
+SystemCallFilter=@system-service chroot
+SystemCallErrorNumber=EPERM
 CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_NET_BIND_SERVICE CAP_SETGID CAP_SETUID CAP_SYS_CHROOT
 
 [Install]
