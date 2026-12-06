@@ -37,6 +37,23 @@ smtps:
   enabled: true
   listen: 0.0.0.0:4465
 
+netbios:
+  enabled: true
+  listen: 0.0.0.0:1139
+
+netbios_ns:
+  enabled: true
+  listen: 0.0.0.0:1137
+
+rdp:
+  enabled: true
+  listen: 0.0.0.0:3389
+
+persona:
+  # Omit seed to derive a stable identity from the SSH host key.
+  # seed: site-alpha
+  randomize: true
+
 tls:
   mode: self-signed
   # cert: /data/fullchain.pem

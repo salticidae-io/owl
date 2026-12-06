@@ -3,7 +3,7 @@
 # Publishes the honeypot on the standard service ports. Override any host port
 # with an environment variable or a .env file, e.g. OWL_SSH_PORT=2222 if the
 # host's own sshd already listens on 22. The container itself runs as the
-# unprivileged owl user on high ports, so it needs no capabilities.
+# unprivileged owl user, so it needs no capabilities.
 services:
   owl:
     build: .
@@ -36,6 +36,9 @@ services:
       - "${OWL_SMTP_PORT:-25}:2525"
       - "${OWL_SMTPS_PORT:-465}:4465"
       - "${OWL_SUBMISSION_PORT:-587}:5587"
+      - "${OWL_NETBIOS_PORT:-139}:1139"
+      - "${OWL_NETBIOS_NS_PORT:-137}:1137/udp"
+      - "${OWL_RDP_PORT:-3389}:3389"
     volumes:
       - owl-data:/data
     read_only: true

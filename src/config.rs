@@ -55,6 +55,14 @@ pub struct Config {
     pub no_smtp: bool,
     pub no_smtps: bool,
     pub no_submission: bool,
+    pub netbios_listen: SocketAddr,
+    pub netbios_ns_listen: SocketAddr,
+    pub rdp_listen: SocketAddr,
+    pub no_netbios: bool,
+    pub no_netbios_ns: bool,
+    pub no_rdp: bool,
+    pub persona_seed: Option<String>,
+    pub persona_randomize: bool,
     pub web_server: WebServer,
     pub tls_mode: TlsMode,
     pub tls_cert: Option<PathBuf>,
@@ -85,6 +93,10 @@ struct FileConfig {
     smtp: Option<ServiceFileConfig>,
     smtps: Option<ServiceFileConfig>,
     submission: Option<ServiceFileConfig>,
+    netbios: Option<ServiceFileConfig>,
+    netbios_ns: Option<ServiceFileConfig>,
+    rdp: Option<ServiceFileConfig>,
+    persona: Option<PersonaFileConfig>,
     tls: Option<TlsFileConfig>,
     acme: Option<AcmeFileConfig>,
     logging: Option<LoggingFileConfig>,
@@ -152,6 +164,13 @@ struct PrivilegesFileConfig {
     keep_root: Option<bool>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersonaFileConfig {
+    seed: Option<String>,
+    randomize: Option<bool>,
+}
+
 impl Config {
     pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut raw_args = args.into_iter();
@@ -192,6 +211,14 @@ impl Config {
         let mut no_smtp = false;
         let mut no_smtps = false;
         let mut no_submission = false;
+        let mut netbios_listen = "0.0.0.0:1139".parse().expect("static socket address");
+        let mut netbios_ns_listen = "0.0.0.0:1137".parse().expect("static socket address");
+        let mut rdp_listen = "0.0.0.0:3389".parse().expect("static socket address");
+        let mut no_netbios = false;
+        let mut no_netbios_ns = false;
+        let mut no_rdp = false;
+        let mut persona_seed = None;
+        let mut persona_randomize = true;
         let mut web_server = WebServer::Nginx;
         let mut tls_mode = TlsMode::SelfSigned;
         let mut tls_cert = None;
@@ -273,6 +300,36 @@ impl Config {
                     if let Some(value) = section.listen {
                         *listen = parse_socket(&value, &format!("{name}.listen"))?;
                     }
+                }
+            }
+            for (section, name, enabled, listen) in [
+                (
+                    file.netbios,
+                    "netbios",
+                    &mut no_netbios,
+                    &mut netbios_listen,
+                ),
+                (
+                    file.netbios_ns,
+                    "netbios_ns",
+                    &mut no_netbios_ns,
+                    &mut netbios_ns_listen,
+                ),
+                (file.rdp, "rdp", &mut no_rdp, &mut rdp_listen),
+            ] {
+                if let Some(section) = section {
+                    if let Some(value) = section.enabled {
+                        *enabled = !value;
+                    }
+                    if let Some(value) = section.listen {
+                        *listen = parse_socket(&value, &format!("{name}.listen"))?;
+                    }
+                }
+            }
+            if let Some(persona) = file.persona {
+                persona_seed = persona.seed.or(persona_seed);
+                if let Some(value) = persona.randomize {
+                    persona_randomize = value;
                 }
             }
             if let Some(tls) = file.tls {
@@ -409,6 +466,21 @@ impl Config {
                 "--smtps" => no_smtps = false,
                 "--no-submission" => no_submission = true,
                 "--submission" => no_submission = false,
+                "--netbios-listen" => {
+                    netbios_listen = parse_socket(&next_value(&mut args, &arg)?, &arg)?;
+                }
+                "--netbios-ns-listen" => {
+                    netbios_ns_listen = parse_socket(&next_value(&mut args, &arg)?, &arg)?;
+                }
+                "--rdp-listen" => rdp_listen = parse_socket(&next_value(&mut args, &arg)?, &arg)?,
+                "--netbios" => no_netbios = false,
+                "--no-netbios" => no_netbios = true,
+                "--netbios-ns" => no_netbios_ns = false,
+                "--no-netbios-ns" => no_netbios_ns = true,
+                "--rdp" => no_rdp = false,
+                "--no-rdp" => no_rdp = true,
+                "--persona-seed" => persona_seed = Some(next_value(&mut args, &arg)?),
+                "--no-persona-random" => persona_randomize = false,
                 "--web-server" => {
                     web_server = parse_web_server(&next_value(&mut args, &arg)?)?;
                 }
@@ -440,7 +512,7 @@ impl Config {
                 "--chroot" => chroot = Some(PathBuf::from(next_value(&mut args, &arg)?)),
                 "--keep-root" => keep_root = true,
                 "--help" | "-h" => {
-                    return Err("usage: owl [--config PATH] [--ssh-listen ADDRESS:PORT] [--mysql-listen ADDRESS:PORT] [--mysql|--no-mysql] [--host-key PATH] [--log-file PATH] [--log-format legacy|vector] [--vector-addr HOST:PORT] [--vector-http-url URL] [--vector-http-header 'Name: value'] [--vector-http-batch-size N] [--hostname NAME] [--http-listen ADDRESS:PORT] [--https-listen ADDRESS:PORT] [--http|--no-http] [--https|--no-https] [--imap-listen ADDRESS:PORT] [--imaps-listen ADDRESS:PORT] [--smtp-listen ADDRESS:PORT] [--smtps-listen ADDRESS:PORT] [--submission-listen ADDRESS:PORT] [--imap|--no-imap] [--imaps|--no-imaps] [--smtp|--no-smtp] [--smtps|--no-smtps] [--submission|--no-submission] [--web-server nginx|apache] [--tls-mode self-signed|file|acme] [--tls-cert PATH] [--tls-key PATH] [--acme-domain DOMAIN] [--acme-ip IP] [--acme-email EMAIL] [--acme-directory production|staging|URL] [--acme-cache DIR] [--acme-profile PROFILE] [--user NAME|UID] [--group NAME|GID] [--chroot DIR] [--keep-root]".into());
+                    return Err("usage: owl [--config PATH] [--ssh-listen ADDRESS:PORT] [--mysql-listen ADDRESS:PORT] [--mysql|--no-mysql] [--host-key PATH] [--log-file PATH] [--log-format legacy|vector] [--vector-addr HOST:PORT] [--vector-http-url URL] [--vector-http-header 'Name: value'] [--vector-http-batch-size N] [--hostname NAME] [--http-listen ADDRESS:PORT] [--https-listen ADDRESS:PORT] [--http|--no-http] [--https|--no-https] [--imap-listen ADDRESS:PORT] [--imaps-listen ADDRESS:PORT] [--smtp-listen ADDRESS:PORT] [--smtps-listen ADDRESS:PORT] [--submission-listen ADDRESS:PORT] [--imap|--no-imap] [--imaps|--no-imaps] [--smtp|--no-smtp] [--smtps|--no-smtps] [--submission|--no-submission] [--netbios-listen ADDRESS:PORT] [--netbios|--no-netbios] [--netbios-ns-listen ADDRESS:PORT] [--netbios-ns|--no-netbios-ns] [--rdp-listen ADDRESS:PORT] [--rdp|--no-rdp] [--persona-seed STRING] [--no-persona-random] [--web-server nginx|apache] [--tls-mode self-signed|file|acme] [--tls-cert PATH] [--tls-key PATH] [--acme-domain DOMAIN] [--acme-ip IP] [--acme-email EMAIL] [--acme-directory production|staging|URL] [--acme-cache DIR] [--acme-profile PROFILE] [--user NAME|UID] [--group NAME|GID] [--chroot DIR] [--keep-root]".into());
                 }
                 _ => return Err(format!("unknown argument: {arg}")),
             }
@@ -516,6 +588,14 @@ impl Config {
             no_smtp,
             no_smtps,
             no_submission,
+            netbios_listen,
+            netbios_ns_listen,
+            rdp_listen,
+            no_netbios,
+            no_netbios_ns,
+            no_rdp,
+            persona_seed,
+            persona_randomize,
             web_server,
             tls_mode,
             tls_cert,
@@ -535,8 +615,8 @@ impl Config {
 }
 
 impl Config {
-    /// Whether any enabled listener serves TLS (HTTPS, IMAPS, SMTPS, or STARTTLS
-    /// on IMAP/SMTP/submission) or ACME needs the certificate machinery.
+    /// Whether any enabled listener serves TLS (HTTPS, IMAPS, SMTPS, RDP, or
+    /// STARTTLS on IMAP/SMTP/submission) or ACME needs the certificate machinery.
     pub fn needs_tls(&self) -> bool {
         !self.no_https
             || !self.no_imaps
@@ -544,6 +624,7 @@ impl Config {
             || !self.no_smtp
             || !self.no_smtps
             || !self.no_submission
+            || !self.no_rdp
             || self.tls_mode == TlsMode::Acme
     }
 }
@@ -815,6 +896,7 @@ mod tests {
                 "--submission-listen",
                 "127.0.0.1:587",
                 "--no-submission",
+                "--no-rdp",
             ]
             .map(str::to_string),
         )
@@ -847,10 +929,47 @@ mod tests {
                 "--no-smtp",
                 "--no-smtps",
                 "--no-submission",
+                "--no-rdp",
             ]
             .map(str::to_string),
         )
         .unwrap();
+        assert!(!config.needs_tls());
+    }
+
+    #[test]
+    fn netbios_rdp_and_persona_options_are_parsed() {
+        let config = Config::parse_args(
+            [
+                "owl",
+                "--netbios-listen",
+                "127.0.0.1:139",
+                "--netbios-ns-listen",
+                "127.0.0.1:137",
+                "--rdp-listen",
+                "127.0.0.1:3389",
+                "--no-netbios-ns",
+                "--persona-seed",
+                "site-alpha",
+            ]
+            .map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(config.netbios_listen.to_string(), "127.0.0.1:139");
+        assert_eq!(config.netbios_ns_listen.to_string(), "127.0.0.1:137");
+        assert_eq!(config.rdp_listen.to_string(), "127.0.0.1:3389");
+        assert!(!config.no_netbios && config.no_netbios_ns && !config.no_rdp);
+        assert_eq!(config.persona_seed.as_deref(), Some("site-alpha"));
+        assert!(config.persona_randomize && config.needs_tls());
+
+        let config = parse_yaml(
+            "persona:\n  seed: office\n  randomize: false\nhttps:\n  enabled: false\nimap:\n  enabled: false\nimaps:\n  enabled: false\nsmtp:\n  enabled: false\nsmtps:\n  enabled: false\nsubmission:\n  enabled: false\nnetbios:\n  enabled: false\n  listen: 127.0.0.1:139\nnetbios_ns:\n  listen: 127.0.0.1:137\nrdp:\n  enabled: false\n",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(config.persona_seed.as_deref(), Some("office"));
+        assert!(!config.persona_randomize);
+        assert!(config.no_netbios && !config.no_netbios_ns && config.no_rdp);
         assert!(!config.needs_tls());
     }
 

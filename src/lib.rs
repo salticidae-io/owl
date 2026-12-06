@@ -8,8 +8,11 @@ mod fs;
 mod imap;
 mod mail;
 mod mysql;
+mod netbios;
+mod persona;
 mod privs;
 mod procs;
+mod rdp;
 mod shell;
 mod smtp;
 mod ssh;
@@ -23,7 +26,8 @@ pub use config::Config;
 
 use config::TlsMode;
 use events::EventLogger;
-use russh::keys::{Algorithm, PrivateKey, decode_secret_key};
+use persona::Persona;
+use russh::keys::{Algorithm, PrivateKey, PublicKeyBase64, decode_secret_key};
 use russh::server::Server as _;
 use std::borrow::Cow;
 use std::error::Error;
@@ -31,6 +35,7 @@ use std::fs as std_fs;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::net::UdpSocket;
 
 /// Binds every enabled listener, drops privileges and serves until a listener fails.
 pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
@@ -67,7 +72,42 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     let smtp_listener = bind_optional(config.no_smtp, config.smtp_listen).await?;
     let smtps_listener = bind_optional(config.no_smtps, config.smtps_listen).await?;
     let submission_listener = bind_optional(config.no_submission, config.submission_listen).await?;
+    let netbios_listener = bind_optional(config.no_netbios, config.netbios_listen).await?;
+    let netbios_ns_socket = if config.no_netbios_ns {
+        None
+    } else {
+        Some(UdpSocket::bind(config.netbios_ns_listen).await?)
+    };
+    let rdp_listener = bind_optional(config.no_rdp, config.rdp_listen).await?;
 
+    let host_key = load_or_create_host_key(&config.host_key)?;
+    let persona = if config.persona_randomize {
+        if let Some(seed) = &config.persona_seed {
+            Persona::from_seed(seed.as_bytes())
+        } else {
+            Persona::from_seed(&host_key.public_key_bytes())
+        }
+    } else {
+        Persona::default()
+    };
+    if !persona::install(persona) {
+        return Err(
+            std::io::Error::other("persona was already initialized before owl startup").into(),
+        );
+    }
+    let persona = persona::get();
+    log::info!(
+        "service persona: {} {}, kernel={}, SSH={}, MariaDB={}, NetBIOS={}, workgroup={}, RDP={} {}",
+        persona.os_name,
+        persona.os_version_id,
+        persona.kernel,
+        persona.ssh_banner,
+        persona.mariadb_version,
+        persona.netbios_name,
+        persona.workgroup,
+        persona.rdp_product,
+        persona.rdp_version
+    );
     let events = EventLogger::new(
         config.log_file.as_deref(),
         config.log_format,
@@ -75,11 +115,8 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         config.vector_addr.clone(),
         config.vector_http.clone(),
     )?;
-    let host_key = load_or_create_host_key(&config.host_key)?;
     let ssh_config = russh::server::Config {
-        server_id: russh::SshId::Standard(Cow::Borrowed(
-            "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5",
-        )),
+        server_id: russh::SshId::Standard(Cow::Owned(persona.ssh_banner.clone())),
         auth_rejection_time: Duration::from_millis(100),
         auth_rejection_time_initial: Some(Duration::from_millis(0)),
         keys: vec![host_key],
@@ -100,6 +137,25 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     let mysql_future = async move {
         if let Some(listener) = mysql_listener {
             mysql::serve(listener, mysql_events, mysql_hostname).await?;
+        } else {
+            std::future::pending::<()>().await;
+        }
+        Ok::<(), Box<dyn Error>>(())
+    };
+
+    let netbios_events = events.clone();
+    let netbios_future = async move {
+        if let Some(listener) = netbios_listener {
+            netbios::serve_session(listener, netbios_events).await?;
+        } else {
+            std::future::pending::<()>().await;
+        }
+        Ok::<(), Box<dyn Error>>(())
+    };
+    let netbios_ns_events = events.clone();
+    let netbios_ns_future = async move {
+        if let Some(socket) = netbios_ns_socket {
+            netbios::serve_ns(socket, netbios_ns_events).await?;
         } else {
             std::future::pending::<()>().await;
         }
@@ -140,6 +196,17 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     let https_future = async move {
         if let (Some(listener), Some(tls_config)) = (https_listener, https_tls_config) {
             web::serve_https(listener, https_settings, tls_config).await?;
+        } else {
+            std::future::pending::<()>().await;
+        }
+        Ok::<(), Box<dyn Error>>(())
+    };
+
+    let rdp_events = events.clone();
+    let rdp_tls_config = tls_config.clone();
+    let rdp_future = async move {
+        if let (Some(listener), Some(tls_config)) = (rdp_listener, rdp_tls_config) {
+            rdp::serve(listener, rdp_events, tls_config).await?;
         } else {
             std::future::pending::<()>().await;
         }
@@ -201,7 +268,10 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         imaps_future,
         smtp_future,
         submission_future,
-        smtps_future
+        smtps_future,
+        netbios_future,
+        netbios_ns_future,
+        rdp_future
     )?;
     Ok(())
 }

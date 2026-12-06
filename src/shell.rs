@@ -1,5 +1,6 @@
 use crate::config::WebServer;
 use crate::fs::{Entry, FakeFs};
+use crate::persona;
 use crate::procs;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +59,8 @@ impl Shell {
         } else {
             format!("/home/{username}")
         };
-        let mut fs = FakeFs::for_web_server(web_server);
+        let current_persona = persona::get();
+        let mut fs = FakeFs::for_web_server_with_persona(web_server, current_persona);
         let _ = fs.write("/etc/hostname", format!("{hostname}\n"));
         if username != "root" && username != "ubuntu" {
             let _ = fs.mkdir(&home);
@@ -112,7 +114,9 @@ impl Shell {
 
     pub fn greeting(&self) -> String {
         format!(
-            "Welcome to Ubuntu 24.04.1 LTS (GNU/Linux 6.8.0-41-generic x86_64)\r\n\r\n{}",
+            "Welcome to {} (GNU/Linux {} x86_64)\r\n\r\n{}",
+            persona::get().os_pretty_name,
+            persona::get().kernel,
             self.prompt()
         )
     }
@@ -272,10 +276,11 @@ impl Shell {
             }
             "hostname" => output.push_str(&format!("{}\n", self.hostname)),
             "uname" => {
+                let current_persona = persona::get();
                 let result = if args.iter().any(|arg| arg == "-a") {
-                    format!("Linux {} 6.8.0-41-generic #41-Ubuntu SMP PREEMPT_DYNAMIC x86_64 x86_64 x86_64 GNU/Linux\n", self.hostname)
+                    format!("Linux {} {} #1-{} SMP PREEMPT_DYNAMIC x86_64 x86_64 x86_64 GNU/Linux\n", self.hostname, current_persona.kernel, current_persona.os_name)
                 } else if args.iter().any(|arg| arg == "-r") {
-                    "6.8.0-41-generic\n".to_string()
+                    format!("{}\n", current_persona.kernel)
                 } else {
                     "Linux\n".to_string()
                 };

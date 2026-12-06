@@ -1,4 +1,5 @@
 use crate::config::WebServer;
+use crate::persona::{self, Persona};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +22,10 @@ impl Default for FakeFs {
 
 impl FakeFs {
     pub fn for_web_server(web_server: WebServer) -> Self {
+        Self::for_web_server_with_persona(web_server, persona::get())
+    }
+
+    pub fn for_web_server_with_persona(web_server: WebServer, persona: &Persona) -> Self {
         let mut fs = Self {
             entries: BTreeMap::new(),
         };
@@ -34,10 +39,12 @@ impl FakeFs {
             "/etc/apache2/sites-available",
             "/etc/apache2/sites-enabled",
             "/etc/mysql",
+            "/etc/samba",
             "/etc/nginx",
             "/etc/nginx/sites-available",
             "/etc/nginx/sites-enabled",
             "/etc/ssh",
+            "/etc/xrdp",
             "/home",
             "/home/ubuntu",
             "/lib",
@@ -53,6 +60,8 @@ impl FakeFs {
             "/proc/817",
             "/proc/824",
             "/proc/901",
+            "/proc/910",
+            "/proc/916",
             "/proc/905",
             "/root",
             "/run",
@@ -107,6 +116,11 @@ impl FakeFs {
             ("/proc/824/cmdline", "/usr/sbin/cron -f\0"),
             ("/proc/901/cmdline", "/usr/sbin/mariadbd\0"),
             (
+                "/proc/910/cmdline",
+                "/usr/sbin/smbd --foreground --no-process-group\0",
+            ),
+            ("/proc/916/cmdline", "/usr/sbin/xrdp\0"),
+            (
                 "/var/log/auth.log",
                 "Jun 14 08:31:02 ubuntu sshd[812]: Server listening on 0.0.0.0 port 22.\n",
             ),
@@ -119,6 +133,38 @@ impl FakeFs {
             fs.entries
                 .insert(path.to_string(), Entry::File(contents.to_string()));
         }
+        fs.entries.insert(
+            "/etc/os-release".into(),
+            Entry::File(format!(
+                "PRETTY_NAME=\"{}\"\nNAME=\"{}\"\nVERSION_ID=\"{}\"\nID={}\n",
+                persona.os_pretty_name, persona.os_name, persona.os_version_id, persona.os_id
+            )),
+        );
+        fs.entries.insert(
+            "/etc/issue".into(),
+            Entry::File(format!("{} \\n \\l\n", persona.os_pretty_name)),
+        );
+        fs.entries.insert(
+            "/proc/version".into(),
+            Entry::File(format!(
+                "Linux version {} (buildd@host) #1 SMP PREEMPT_DYNAMIC\n",
+                persona.kernel
+            )),
+        );
+        fs.entries.insert(
+            "/etc/samba/smb.conf".into(),
+            Entry::File(format!(
+                "[global]\n   workgroup = {}\n   server string = {} file server\n   server role = standalone server\n",
+                persona.workgroup, persona.netbios_name
+            )),
+        );
+        fs.entries.insert(
+            "/etc/xrdp/xrdp.ini".into(),
+            Entry::File(format!(
+                "; {} {}\n[Globals]\nport=3389\nsecurity_layer=negotiate\n",
+                persona.rdp_product, persona.rdp_version
+            )),
+        );
         match web_server {
             WebServer::Nginx => {
                 fs.entries.insert(

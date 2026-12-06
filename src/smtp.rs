@@ -6,6 +6,7 @@ use crate::mail::{
     self, LineError, MailSettings, auth_fields, base_fields, base64_decode, header_value,
     insert_body_fields, read_line, sasl_plain,
 };
+use crate::persona;
 use rand::RngExt;
 use serde_json::{Map, Value};
 use std::io;
@@ -141,6 +142,7 @@ pub(crate) async fn handle_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    persona::jitter().await;
     let mut session = Session {
         settings,
         peer,
@@ -198,7 +200,14 @@ where
     let mut reader = BufReader::new(stream);
     let host = session.settings.hostname.clone();
     if greet {
-        reply(&mut reader, &format!("220 {host} ESMTP Postfix (Ubuntu)")).await?;
+        reply(
+            &mut reader,
+            &format!(
+                "220 {host} ESMTP Postfix ({})",
+                persona::get().mail_distro_tag
+            ),
+        )
+        .await?;
     }
     loop {
         let Some(line) = next_line(&mut reader, &host).await? else {

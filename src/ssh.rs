@@ -1,5 +1,6 @@
 use crate::config::WebServer;
 use crate::events::EventLogger;
+use crate::persona;
 use crate::shell::Shell;
 use russh::keys::HashAlg;
 use russh::server::{Auth, ChannelOpenHandle, Handler, Msg, Server, Session, VerifiedPublicKey};
@@ -125,6 +126,7 @@ impl Handler for SshSession {
     type Error = russh::Error;
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        persona::jitter().await;
         self.password_attempts += 1;
         let accepted = password_accepted(password, self.password_attempts);
         let detail = format!("password={password} accepted={accepted}");
@@ -152,6 +154,7 @@ impl Handler for SshSession {
         user: &str,
         key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
+        persona::jitter().await;
         let fingerprint = key.public_key.fingerprint(HashAlg::Sha256).to_string();
         let fields = Map::from_iter([
             (

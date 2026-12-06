@@ -9,6 +9,7 @@ use crate::mail::{
     LineError, MailSettings, auth_fields, base_fields, base64_decode, header_value, imap_date,
     insert_body_fields, read_line, rfc5322_date, sasl_plain, unix_now,
 };
+use crate::persona;
 use serde_json::{Map, Value};
 use std::io;
 use std::net::SocketAddr;
@@ -243,6 +244,7 @@ pub(crate) async fn handle_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    persona::jitter().await;
     let mut session = Session {
         settings,
         peer,
@@ -503,8 +505,9 @@ where
     let mut reader = BufReader::new(stream);
     if greet {
         let greeting = format!(
-            "* OK [CAPABILITY {}] Dovecot (Ubuntu) ready.\r\n",
-            session.capabilities(starttls)
+            "* OK [CAPABILITY {}] Dovecot ({}) ready.\r\n",
+            session.capabilities(starttls),
+            persona::get().mail_distro_tag
         );
         write(&mut reader, greeting.as_bytes()).await?;
     }
