@@ -60,6 +60,20 @@ pub fn processes_for(web_server: WebServer) -> Vec<Process> {
             mem: "2.1",
             command: "/usr/sbin/mariadbd",
         },
+        Process {
+            pid: 910,
+            user: "root",
+            cpu: "0.0",
+            mem: "0.5",
+            command: "/usr/sbin/smbd --foreground --no-process-group",
+        },
+        Process {
+            pid: 916,
+            user: "xrdp",
+            cpu: "0.0",
+            mem: "0.3",
+            command: "/usr/sbin/xrdp",
+        },
     ];
     processes.push(Process {
         pid: 905,
@@ -135,6 +149,16 @@ mod tests {
             processes_for(WebServer::Nginx)
                 .iter()
                 .any(|process| process.command == "/usr/sbin/mariadbd")
+        );
+        assert!(
+            processes_for(WebServer::Nginx)
+                .iter()
+                .any(|process| process.command.starts_with("/usr/sbin/smbd"))
+        );
+        assert!(
+            processes_for(WebServer::Nginx)
+                .iter()
+                .any(|process| process.command == "/usr/sbin/xrdp")
         );
         assert!(
             processes_for(WebServer::Nginx)

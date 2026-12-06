@@ -1,5 +1,6 @@
 use crate::events::EventLogger;
 use crate::fs::FakeFs;
+use crate::persona;
 use crate::ssh::weak_passwords;
 use rand::RngExt;
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
@@ -14,7 +15,6 @@ use tokio::net::TcpListener;
 use tokio::time::timeout;
 
 const MAX_PACKET_SIZE: usize = 16 * 1024 * 1024;
-const SERVER_VERSION: &str = "5.5.5-10.11.8-MariaDB-0ubuntu0.24.04.1";
 const CLIENT_LONG_PASSWORD: u32 = 0x0000_0001;
 const CLIENT_FOUND_ROWS: u32 = 0x0000_0002;
 const CLIENT_LONG_FLAG: u32 = 0x0000_0004;
@@ -73,6 +73,7 @@ pub(crate) async fn handle_client<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    persona::jitter().await;
     let peer_text = peer.ip().to_string();
     let mut scramble = [0u8; 20];
     rand::rng().fill(&mut scramble);
@@ -296,7 +297,7 @@ where
             0x09 => {
                 let text = format!(
                     "{} {} {} {}",
-                    SERVER_VERSION,
+                    server_version(),
                     hostname,
                     server_port,
                     "Uptime: 86400  Threads: 1  Questions: 42"
@@ -326,7 +327,7 @@ fn peer_fields(peer: SocketAddr) -> Map<String, Value> {
 
 fn handshake_packet(scramble: &[u8; 20]) -> Vec<u8> {
     let mut packet = vec![10];
-    packet.extend_from_slice(SERVER_VERSION.as_bytes());
+    packet.extend_from_slice(server_version().as_bytes());
     packet.push(0);
     packet.extend_from_slice(&1u32.to_le_bytes());
     packet.extend_from_slice(&scramble[..8]);
@@ -341,6 +342,10 @@ fn handshake_packet(scramble: &[u8; 20]) -> Vec<u8> {
     packet.push(0);
     packet.extend_from_slice(b"mysql_native_password\0");
     packet
+}
+
+fn server_version() -> &'static str {
+    &persona::get().mariadb_version
 }
 
 #[derive(Debug)]
@@ -724,7 +729,7 @@ impl QueryEngine {
             "version".into(),
             Table {
                 columns: vec!["sys_version".into(), "mysql_version".into()],
-                rows: vec![vec!["2.1.2".into(), SERVER_VERSION.into()]],
+                rows: vec![vec!["2.1.2".into(), server_version().into()]],
             },
         );
         databases.insert("sys".into(), sys);
@@ -846,7 +851,7 @@ impl QueryEngine {
             current_db: None,
             databases,
             fs: FakeFs::default(),
-            next_connection_id: 1402,
+            next_connection_id: u64::from(persona::get().mysql_connection_id_base),
         }
     }
 
@@ -1056,7 +1061,7 @@ impl QueryEngine {
         }
         let upper = expression.to_ascii_uppercase();
         let value = match upper.as_str() {
-            "VERSION ( )" | "VERSION()" | "@@VERSION" => SERVER_VERSION.to_string(),
+            "VERSION ( )" | "VERSION()" | "@@VERSION" => server_version().to_string(),
             "@@VERSION_COMMENT" => "MariaDB Server".to_string(),
             "DATABASE ( )" | "DATABASE()" => self.current_db.clone().unwrap_or_default(),
             "USER ( )" | "USER()" | "CURRENT_USER ( )" | "CURRENT_USER()" => "root@%".to_string(),
@@ -1172,7 +1177,7 @@ impl QueryEngine {
                     vec!["datadir".into(), "/var/lib/mysql/".into()],
                     vec!["hostname".into(), self.hostname.clone()],
                     vec!["port".into(), self.port.to_string()],
-                    vec!["version".into(), SERVER_VERSION.into()],
+                    vec!["version".into(), server_version().into()],
                     vec!["version_comment".into(), "MariaDB Server".into()],
                     vec!["secure_file_priv".into(), "/var/lib/mysql-files/".into()],
                 ];

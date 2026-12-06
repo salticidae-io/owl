@@ -1,15 +1,15 @@
 # owl
 
 `owl` is a multi-service honeypot written in safe Rust (`#![forbid(unsafe_code)]`).
-It pretends to be an ordinary Ubuntu server and records everything attackers do
-as structured JSON events.
+It emulates a Linux server and records activity as structured JSON events. Its
+per-deployment persona is stable across restarts but can vary across deployments.
 
 ## Services
 
 | Service | Default port | What it emulates |
 |---------|--------------|------------------|
-| SSH     | `2222`       | OpenSSH (`SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5`) with password and public-key auth, then an interactive fake Linux shell |
-| MariaDB | `3306`       | MariaDB 10.11 wire protocol (`mysql_native_password`, auth switch), with a fake catalog (`wordpress`, `shop`, `mysql`, `information_schema`, ...) |
+| SSH     | `2222`       | OpenSSH-style banner with password and public-key auth, then an interactive fake Linux shell |
+| MariaDB | `3306`       | MariaDB wire protocol (`mysql_native_password`, auth switch), with a fake catalog (`wordpress`, `shop`, `mysql`, `information_schema`, ...) |
 | HTTP    | `8080`       | nginx or Apache persona, bait routes (`/wp-login.php`, `/phpmyadmin/`, `/.git/config`, ...) and ACME HTTP-01 challenges |
 | HTTPS   | `8443`       | Same persona over TLS, using a self-signed, file-based, or Let's Encrypt certificate |
 | IMAP    | `1143`       | Dovecot IMAP4rev1 with `STARTTLS`, `LOGIN` and `AUTHENTICATE PLAIN`/`LOGIN`, then a fake mailbox |
@@ -17,11 +17,25 @@ as structured JSON events.
 | SMTP    | `2525`       | Postfix ESMTP with `STARTTLS` and `AUTH PLAIN`/`LOGIN`; accepts mail for any recipient like an open relay, but never delivers it |
 | Submission | `5587`    | The same Postfix as a port 587 submission service: `STARTTLS`, and relaying only after `AUTH` (`554 5.7.1 Relay access denied` before) |
 | SMTPS   | `4465`       | The same Postfix over implicit TLS, as on port 465, also relaying only after `AUTH` |
+| NetBIOS session | `1139` | NetBIOS session requests and SMB1/SMB2 negotiate metadata |
+| NetBIOS name service | `1137/udp` | NBNS name and node-status responses |
+| RDP | `3389` | X.224 negotiation over TLS, with client metadata and CredSSP/NTLM message-type logging |
 
-IMAP, IMAPS, SMTPS, and the `STARTTLS` services use the same certificate as
-HTTPS. The mail listeners default to unprivileged ports so the Docker image can
-bind them; forward the standard ports (25, 143, 465, 587, 993) to them, or set
-the `--*-listen` options when owl starts as root.
+IMAP, IMAPS, SMTP, submission, SMTPS, and RDP use the same certificate as
+HTTPS. Mail and NetBIOS listeners use high ports by default for unprivileged
+container deployments; forward the standard ports (25, 137/udp, 139, 143, 465,
+587, 993) to them, or configure the `--*-listen` options. RDP listens on its
+standard port, 3389.
+
+### Service persona
+
+By default owl chooses a consistent Ubuntu 24.04, Ubuntu 22.04, or Debian 12
+profile from the SSH host key, so its banners and fake OS files stay stable on
+restart while separate deployments can look different. `--persona-seed` lets
+you provide a stable seed; `--no-persona-random` keeps the original Ubuntu 24.04
+identity. Small seeded timing variations are added to service responses. RDP
+logs client metadata and whether an NTLMSSP message was observed, but does not
+capture or store RDP passwords.
 
 ### Fake Linux environment
 
@@ -98,10 +112,16 @@ corresponding YAML list.
 | `--smtp-listen ADDR:PORT` | `0.0.0.0:2525` | SMTP listener (offers `STARTTLS`) |
 | `--submission-listen ADDR:PORT` | `0.0.0.0:5587` | Mail submission listener (offers `STARTTLS`, relays only after `AUTH`) |
 | `--smtps-listen ADDR:PORT` | `0.0.0.0:4465` | SMTPS listener (implicit TLS, relays only after `AUTH`) |
+| `--netbios-listen ADDR:PORT` | `0.0.0.0:1139` | NetBIOS session service (SMB negotiation metadata) |
+| `--netbios-ns-listen ADDR:PORT` | `0.0.0.0:1137` | NetBIOS name service over UDP |
+| `--rdp-listen ADDR:PORT` | `0.0.0.0:3389` | RDP negotiation listener; uses the configured TLS certificate |
+| `--netbios` / `--no-netbios`, `--netbios-ns` / `--no-netbios-ns`, `--rdp` / `--no-rdp` | | Enable or disable NetBIOS, NBNS and RDP listeners |
+| `--persona-seed STRING` | SSH host-key based | Stable per-deployment persona seed |
+| `--no-persona-random` | | Use the original Ubuntu 24.04 identity instead of a seeded profile |
 | `--imap` / `--no-imap`, `--imaps` / `--no-imaps`, `--smtp` / `--no-smtp`, `--submission` / `--no-submission`, `--smtps` / `--no-smtps` | | Enable or disable the mail listeners |
 | `--web-server nginx\|apache` | `nginx` | Web server persona |
 | `--tls-mode self-signed\|file\|acme` | `self-signed` | Where the HTTPS certificate comes from |
-| `--tls-cert PATH` / `--tls-key PATH` | | PEM certificate chain and key (required for `file`) |
+| `--tls-cert PATH` / `--tls-key PATH` | | PEM certificate chain and key (required for `file`; shared by HTTPS, mail TLS and RDP) |
 | `--acme-domain DOMAIN` | | Domain to request from ACME (repeatable) |
 | `--acme-ip IP` | | IP address to request from ACME (repeatable) |
 | `--acme-email EMAIL` | | ACME account contact |
@@ -119,6 +139,9 @@ corresponding YAML list.
 | `--vector-http-url URL` | | POST Vector NDJSON events to an `http://` or `https://` endpoint |
 | `--vector-http-header 'Name: value'` | | Add a request header; repeatable and replaces YAML headers when supplied |
 | `--vector-http-batch-size N` | `100` | Flush an HTTP batch after this many events |
+
+NetBIOS and RDP listeners, persona controls, and their defaults are listed
+above. RDP also enables the shared TLS configuration, even when HTTPS is off.
 
 ### TLS certificates
 
@@ -143,7 +166,9 @@ owl --tls-mode acme --acme-domain honeypot.example.com --acme-email ops@example.
 Each event is a single JSON line (`ssh_connect`, SSH auth attempts and
 `ssh_command` events for SSH exec requests and interactive shell lines,
 `ssh_disconnect`, `mysql_connect`, MariaDB auth attempts and queries,
-`mysql_disconnect`, `http_request`, `imap_auth`, `imap_command`, `imap_append`,
+`mysql_disconnect`, `http_request`, `netbios_ns_query`, `netbios_session`,
+`netbios_smb_negotiate`, `rdp_connect`, `rdp_client_info`, `rdp_credssp`,
+`imap_auth`, `imap_command`, `imap_append`,
 `smtp_auth`, `smtp_command`, `smtp_message`, ...). `--log-format vector` emits a schema
 meant for [Vector](https://vector.dev) with RFC 3339 `timestamp`,
 `message`, `host`, `service`, `event_type`, `src_ip`, `src_port`, `username`,
@@ -235,6 +260,9 @@ docker compose down        # add -v to also delete the owl-data volume
 | `OWL_SMTP_PORT` | `25` | `2525` |
 | `OWL_SMTPS_PORT` | `465` | `4465` |
 | `OWL_SUBMISSION_PORT` | `587` | `5587` |
+| `OWL_NETBIOS_PORT` | `139` | `1139` |
+| `OWL_NETBIOS_NS_PORT` | `137/udp` | `1137/udp` |
+| `OWL_RDP_PORT` | `3389` | `3389` |
 
 Set these in the shell or in a `.env` file next to `compose.yaml`; for example,
 `OWL_SSH_PORT=2222` if the host's own `sshd` already uses port 22.

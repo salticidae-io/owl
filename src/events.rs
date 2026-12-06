@@ -195,6 +195,10 @@ fn vector_event_line(
     if !fields.get("service").is_some_and(Value::is_string) {
         let service = if kind.starts_with("mysql_") {
             "mysql"
+        } else if kind.starts_with("rdp_") {
+            "rdp"
+        } else if kind.starts_with("netbios_") {
+            "netbios"
         } else if kind.starts_with("http_") {
             if fields.get("tls").and_then(Value::as_bool) == Some(true) {
                 "https"

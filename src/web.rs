@@ -121,6 +121,7 @@ pub(crate) async fn handle_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    crate::persona::jitter().await;
     let mut reader = BufReader::new(stream);
     for _ in 0..MAX_KEEP_ALIVE_REQUESTS {
         let parsed = timeout(REQUEST_TIMEOUT, read_request(&mut reader)).await;
@@ -433,10 +434,10 @@ fn status_text(status: u16) -> &'static str {
     }
 }
 
-fn server_name(persona: WebServer) -> &'static str {
+fn server_name(persona: WebServer) -> String {
     match persona {
-        WebServer::Nginx => "nginx/1.24.0 (Ubuntu)",
-        WebServer::Apache => "Apache/2.4.58 (Ubuntu)",
+        WebServer::Nginx => crate::persona::get().nginx_server.clone(),
+        WebServer::Apache => crate::persona::get().apache_server.clone(),
     }
 }
 
