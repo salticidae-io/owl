@@ -212,6 +212,43 @@ With `--chroot`, all files needed after startup (including the ACME cache and, f
 ACME issuance, DNS/TLS trust configuration) must be available inside the chroot;
 the host key, file-based TLS certificate, and log are opened before entering it.
 
+### Docker Compose
+
+[`compose.yaml`](compose.yaml) builds the image and publishes every service on
+its standard port:
+
+```sh
+docker compose up -d --build
+docker compose logs -f owl
+docker compose exec owl tail -f /data/events.jsonl
+docker compose down        # add -v to also delete the owl-data volume
+```
+
+| Variable | Default host port | Container port |
+|---|---|---|
+| `OWL_SSH_PORT` | `22` | `2222` |
+| `OWL_MYSQL_PORT` | `3306` | `3306` |
+| `OWL_HTTP_PORT` | `80` | `8080` |
+| `OWL_HTTPS_PORT` | `443` | `8443` |
+| `OWL_IMAP_PORT` | `143` | `1143` |
+| `OWL_IMAPS_PORT` | `993` | `1993` |
+| `OWL_SMTP_PORT` | `25` | `2525` |
+| `OWL_SMTPS_PORT` | `465` | `4465` |
+| `OWL_SUBMISSION_PORT` | `587` | `5587` |
+
+Set these in the shell or in a `.env` file next to `compose.yaml`; for example,
+`OWL_SSH_PORT=2222` if the host's own `sshd` already uses port 22.
+`OWL_RUST_LOG` sets the log level (default `info`).
+
+The host key, ACME cache and `events.jsonl` live in the `owl-data` named volume,
+so they survive `docker compose down` and image rebuilds. The container runs
+with a read-only root filesystem, an in-memory `/tmp`, no capabilities and
+`no-new-privileges`. To change owl's options, uncomment the `command:` block in
+`compose.yaml`; it replaces the image's whole default command, so keep the
+listen, `--host-key /data/owl_host_key` and `--log-file /data/events.jsonl`
+options you still need. With `--tls-mode acme`, HTTP-01 validation reaches the
+container through `OWL_HTTP_PORT`, which must stay `80` on a public address.
+
 ## Ubuntu packages
 
 The GitHub Actions workflow builds `.deb` packages for Ubuntu 24.04 Noble and
@@ -239,6 +276,10 @@ The service starts as root to bind listeners and open its files, then drops to
 the system's `nobody` account by default. The package creates `/var/lib/owl` for
 root-owned keys and logs, and gives `nobody` access to `/var/lib/owl/acme` for
 certificate issuance and renewal. Purging the package removes `/var/lib/owl`.
+The unit also restricts system calls to systemd's `@system-service` set plus
+`chroot` (native architecture only); other calls fail with `EPERM`. To relax the
+filter, add a drop-in with `sudo systemctl edit owl` (an empty
+`SystemCallFilter=` line resets it).
 
 ## Fuzzing
 
