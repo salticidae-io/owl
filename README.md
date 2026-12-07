@@ -118,6 +118,10 @@ corresponding YAML list.
 | `--netbios` / `--no-netbios`, `--netbios-ns` / `--no-netbios-ns`, `--rdp` / `--no-rdp` | | Enable or disable NetBIOS, NBNS and RDP listeners |
 | `--persona-seed STRING` | SSH host-key based | Stable per-deployment persona seed |
 | `--no-persona-random` | | Use the original Ubuntu 24.04 identity instead of a seeded profile |
+| `--random-ports N` | `0` (disabled) | Bind up to N extra TCP/UDP ports selected from the services file |
+| `--random-ports-file PATH` | `/etc/services` | Service list used to choose random listener ports |
+| `--random-ports-address IP` | `0.0.0.0` | Local address for the extra listeners |
+| `--no-random-ports-udp` | UDP enabled | Restrict random listeners to TCP entries |
 | `--imap` / `--no-imap`, `--imaps` / `--no-imaps`, `--smtp` / `--no-smtp`, `--submission` / `--no-submission`, `--smtps` / `--no-smtps` | | Enable or disable the mail listeners |
 | `--web-server nginx\|apache` | `nginx` | Web server persona |
 | `--tls-mode self-signed\|file\|acme` | `self-signed` | Where the HTTPS certificate comes from |
@@ -168,6 +172,7 @@ Each event is a single JSON line (`ssh_connect`, SSH auth attempts and
 `ssh_disconnect`, `mysql_connect`, MariaDB auth attempts and queries,
 `mysql_disconnect`, `http_request`, `netbios_ns_query`, `netbios_session`,
 `netbios_smb_negotiate`, `rdp_connect`, `rdp_client_info`, `rdp_credssp`,
+`port_connect`, `port_data`,
 `imap_auth`, `imap_command`, `imap_append`,
 `smtp_auth`, `smtp_command`, `smtp_message`, ...). `--log-format vector` emits a schema
 meant for [Vector](https://vector.dev) with RFC 3339 `timestamp`,
@@ -198,6 +203,19 @@ shows whether the session was encrypted at that point, including after `STARTTLS
 Requests for currently active ACME HTTP-01 challenge tokens (`GET` and `HEAD`)
 are not recorded as `http_request` events; requests with unknown tokens remain
 logged.
+When `--random-ports N` is enabled, owl selects a stable shuffled set of unique
+port/protocol entries from `/etc/services` (or `--random-ports-file`), excluding
+ports already used by enabled configured listeners. It skips ports that are
+already bound or cannot be bound, and may therefore start fewer than requested;
+ports below 1024 generally require starting as root before the privilege drop.
+TCP connections emit `port_connect` and `port_data`; each UDP datagram emits
+`port_data`. Captures are capped at 64 KiB, TCP sessions have 30-second idle and
+five-minute total timeouts, and owl does not reply with a protocol banner. The
+payload and its SHA-256 are included in structured events, while legacy events
+include the payload in `detail`. Treat these events as untrusted, potentially
+sensitive input when setting log retention or forwarding rules. Random ports
+are not published by the Docker or Compose examples; publish the selected ports
+through the host firewall or container configuration separately.
 
 ### ClickHouse
 

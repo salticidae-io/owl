@@ -190,16 +190,16 @@ impl Persona {
     }
 }
 
-struct SeedRng(u64);
+pub(crate) struct SeedRng(u64);
 
 impl SeedRng {
-    fn new(seed: &[u8]) -> Self {
+    pub(crate) fn new(seed: &[u8]) -> Self {
         let mut bytes = [0; 8];
         bytes.copy_from_slice(&seed[..8]);
         Self(u64::from_be_bytes(bytes))
     }
 
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut value = self.0;
         value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);

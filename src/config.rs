@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -63,6 +63,10 @@ pub struct Config {
     pub no_rdp: bool,
     pub persona_seed: Option<String>,
     pub persona_randomize: bool,
+    pub random_ports: usize,
+    pub random_ports_file: PathBuf,
+    pub random_ports_address: IpAddr,
+    pub random_ports_udp: bool,
     pub web_server: WebServer,
     pub tls_mode: TlsMode,
     pub tls_cert: Option<PathBuf>,
@@ -97,6 +101,7 @@ struct FileConfig {
     netbios_ns: Option<ServiceFileConfig>,
     rdp: Option<ServiceFileConfig>,
     persona: Option<PersonaFileConfig>,
+    random_ports: Option<RandomPortsFileConfig>,
     tls: Option<TlsFileConfig>,
     acme: Option<AcmeFileConfig>,
     logging: Option<LoggingFileConfig>,
@@ -171,6 +176,23 @@ struct PersonaFileConfig {
     randomize: Option<bool>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RandomPortsFileConfig {
+    count: Option<usize>,
+    services_file: Option<PathBuf>,
+    address: Option<String>,
+    udp: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Proto {
+    Tcp,
+    Udp,
+}
+
+const MAX_RANDOM_PORTS: usize = 1024;
+
 impl Config {
     pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut raw_args = args.into_iter();
@@ -219,6 +241,10 @@ impl Config {
         let mut no_rdp = false;
         let mut persona_seed = None;
         let mut persona_randomize = true;
+        let mut random_ports = 0;
+        let mut random_ports_file = PathBuf::from("/etc/services");
+        let mut random_ports_address = "0.0.0.0".parse().expect("static IP address");
+        let mut random_ports_udp = true;
         let mut web_server = WebServer::Nginx;
         let mut tls_mode = TlsMode::SelfSigned;
         let mut tls_cert = None;
@@ -330,6 +356,22 @@ impl Config {
                 persona_seed = persona.seed.or(persona_seed);
                 if let Some(value) = persona.randomize {
                     persona_randomize = value;
+                }
+            }
+            if let Some(random) = file.random_ports {
+                if let Some(value) = random.count {
+                    random_ports = value;
+                }
+                if let Some(value) = random.services_file {
+                    random_ports_file = value;
+                }
+                if let Some(value) = random.address {
+                    random_ports_address = value.parse().map_err(|_| {
+                        "random_ports.address must be an IPv4 or IPv6 address".to_string()
+                    })?;
+                }
+                if let Some(value) = random.udp {
+                    random_ports_udp = value;
                 }
             }
             if let Some(tls) = file.tls {
@@ -481,6 +523,23 @@ impl Config {
                 "--no-rdp" => no_rdp = true,
                 "--persona-seed" => persona_seed = Some(next_value(&mut args, &arg)?),
                 "--no-persona-random" => persona_randomize = false,
+                "--random-ports" => {
+                    random_ports = next_value(&mut args, &arg)?
+                        .parse()
+                        .map_err(|_| "--random-ports must be a non-negative integer".to_string())?;
+                }
+                "--random-ports-file" => {
+                    random_ports_file = PathBuf::from(next_value(&mut args, &arg)?);
+                }
+                "--random-ports-address" => {
+                    let value = next_value(&mut args, &arg)?;
+                    random_ports_address = value.parse().map_err(|_| {
+                        format!(
+                            "--random-ports-address must be an IPv4 or IPv6 address, got {value}"
+                        )
+                    })?;
+                }
+                "--no-random-ports-udp" => random_ports_udp = false,
                 "--web-server" => {
                     web_server = parse_web_server(&next_value(&mut args, &arg)?)?;
                 }
@@ -512,7 +571,7 @@ impl Config {
                 "--chroot" => chroot = Some(PathBuf::from(next_value(&mut args, &arg)?)),
                 "--keep-root" => keep_root = true,
                 "--help" | "-h" => {
-                    return Err("usage: owl [--config PATH] [--ssh-listen ADDRESS:PORT] [--mysql-listen ADDRESS:PORT] [--mysql|--no-mysql] [--host-key PATH] [--log-file PATH] [--log-format legacy|vector] [--vector-addr HOST:PORT] [--vector-http-url URL] [--vector-http-header 'Name: value'] [--vector-http-batch-size N] [--hostname NAME] [--http-listen ADDRESS:PORT] [--https-listen ADDRESS:PORT] [--http|--no-http] [--https|--no-https] [--imap-listen ADDRESS:PORT] [--imaps-listen ADDRESS:PORT] [--smtp-listen ADDRESS:PORT] [--smtps-listen ADDRESS:PORT] [--submission-listen ADDRESS:PORT] [--imap|--no-imap] [--imaps|--no-imaps] [--smtp|--no-smtp] [--smtps|--no-smtps] [--submission|--no-submission] [--netbios-listen ADDRESS:PORT] [--netbios|--no-netbios] [--netbios-ns-listen ADDRESS:PORT] [--netbios-ns|--no-netbios-ns] [--rdp-listen ADDRESS:PORT] [--rdp|--no-rdp] [--persona-seed STRING] [--no-persona-random] [--web-server nginx|apache] [--tls-mode self-signed|file|acme] [--tls-cert PATH] [--tls-key PATH] [--acme-domain DOMAIN] [--acme-ip IP] [--acme-email EMAIL] [--acme-directory production|staging|URL] [--acme-cache DIR] [--acme-profile PROFILE] [--user NAME|UID] [--group NAME|GID] [--chroot DIR] [--keep-root]".into());
+                    return Err("usage: owl [--config PATH] [--ssh-listen ADDRESS:PORT] [--mysql-listen ADDRESS:PORT] [--mysql|--no-mysql] [--host-key PATH] [--log-file PATH] [--log-format legacy|vector] [--vector-addr HOST:PORT] [--vector-http-url URL] [--vector-http-header 'Name: value'] [--vector-http-batch-size N] [--hostname NAME] [--http-listen ADDRESS:PORT] [--https-listen ADDRESS:PORT] [--http|--no-http] [--https|--no-https] [--imap-listen ADDRESS:PORT] [--imaps-listen ADDRESS:PORT] [--smtp-listen ADDRESS:PORT] [--smtps-listen ADDRESS:PORT] [--submission-listen ADDRESS:PORT] [--imap|--no-imap] [--imaps|--no-imaps] [--smtp|--no-smtp] [--smtps|--no-smtps] [--submission|--no-submission] [--netbios-listen ADDRESS:PORT] [--netbios|--no-netbios] [--netbios-ns-listen ADDRESS:PORT] [--netbios-ns|--no-netbios-ns] [--rdp-listen ADDRESS:PORT] [--rdp|--no-rdp] [--persona-seed STRING] [--no-persona-random] [--random-ports N] [--random-ports-file PATH] [--random-ports-address IP] [--no-random-ports-udp] [--web-server nginx|apache] [--tls-mode self-signed|file|acme] [--tls-cert PATH] [--tls-key PATH] [--acme-domain DOMAIN] [--acme-ip IP] [--acme-email EMAIL] [--acme-directory production|staging|URL] [--acme-cache DIR] [--acme-profile PROFILE] [--user NAME|UID] [--group NAME|GID] [--chroot DIR] [--keep-root]".into());
                 }
                 _ => return Err(format!("unknown argument: {arg}")),
             }
@@ -563,6 +622,11 @@ impl Config {
                 validate_http_header(name, value)?;
             }
         }
+        if random_ports > MAX_RANDOM_PORTS {
+            return Err(format!(
+                "--random-ports must be no greater than {MAX_RANDOM_PORTS}"
+            ));
+        }
 
         Ok(Self {
             ssh_listen,
@@ -596,6 +660,10 @@ impl Config {
             no_rdp,
             persona_seed,
             persona_randomize,
+            random_ports,
+            random_ports_file,
+            random_ports_address,
+            random_ports_udp,
             web_server,
             tls_mode,
             tls_cert,
@@ -626,6 +694,27 @@ impl Config {
             || !self.no_submission
             || !self.no_rdp
             || self.tls_mode == TlsMode::Acme
+    }
+
+    pub(crate) fn reserved_ports(&self) -> Vec<(u16, Proto)> {
+        let mut ports = vec![(self.ssh_listen.port(), Proto::Tcp)];
+        let mut add = |enabled: bool, address: SocketAddr, protocol| {
+            if enabled {
+                ports.push((address.port(), protocol));
+            }
+        };
+        add(!self.no_mysql, self.mysql_listen, Proto::Tcp);
+        add(!self.no_http, self.http_listen, Proto::Tcp);
+        add(!self.no_https, self.https_listen, Proto::Tcp);
+        add(!self.no_imap, self.imap_listen, Proto::Tcp);
+        add(!self.no_imaps, self.imaps_listen, Proto::Tcp);
+        add(!self.no_smtp, self.smtp_listen, Proto::Tcp);
+        add(!self.no_smtps, self.smtps_listen, Proto::Tcp);
+        add(!self.no_submission, self.submission_listen, Proto::Tcp);
+        add(!self.no_netbios, self.netbios_listen, Proto::Tcp);
+        add(!self.no_netbios_ns, self.netbios_ns_listen, Proto::Udp);
+        add(!self.no_rdp, self.rdp_listen, Proto::Tcp);
+        ports
     }
 }
 
@@ -709,9 +798,54 @@ fn validate_http_header(name: &str, value: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, TlsMode, WebServer};
+    use super::{Config, Proto, TlsMode, WebServer};
     use std::path::PathBuf;
     use std::time::Duration;
+
+    #[test]
+    fn random_ports_cli_and_yaml_options_are_applied() {
+        let config = Config::parse_args(
+            [
+                "owl",
+                "--random-ports",
+                "12",
+                "--random-ports-file",
+                "/tmp/services",
+                "--random-ports-address",
+                "127.0.0.1",
+                "--no-random-ports-udp",
+            ]
+            .map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(config.random_ports, 12);
+        assert_eq!(config.random_ports_file, PathBuf::from("/tmp/services"));
+        assert_eq!(config.random_ports_address.to_string(), "127.0.0.1");
+        assert!(!config.random_ports_udp);
+        assert!(config.reserved_ports().contains(&(2222, Proto::Tcp)));
+        assert!(config.reserved_ports().contains(&(3306, Proto::Tcp)));
+        assert!(config.reserved_ports().contains(&(1137, Proto::Udp)));
+
+        let config = parse_yaml(
+            "random_ports:\n  count: 5\n  services_file: /custom/services\n  address: ::1\n  udp: false\n",
+            &["--random-ports", "2"],
+        )
+        .unwrap();
+        assert_eq!(config.random_ports, 2);
+        assert_eq!(config.random_ports_file, PathBuf::from("/custom/services"));
+        assert_eq!(config.random_ports_address.to_string(), "::1");
+        assert!(!config.random_ports_udp);
+        assert_eq!(
+            Config::parse_args(["owl", "--random-ports-address", "invalid"].map(str::to_string))
+                .unwrap_err(),
+            "--random-ports-address must be an IPv4 or IPv6 address, got invalid"
+        );
+        assert!(
+            Config::parse_args(["owl", "--random-ports", "1025"].map(str::to_string))
+                .unwrap_err()
+                .contains("no greater than 1024")
+        );
+    }
 
     #[test]
     fn ssh_listener_uses_the_ssh_specific_option() {

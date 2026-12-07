@@ -43,6 +43,13 @@ CREATE TABLE IF NOT EXISTS owl.events
     query_type UInt16,
     query_kind LowCardinality(String),
     name String,
+    port UInt16,
+    service_name String,
+    bytes_received UInt64,
+    duration_ms UInt64,
+    data String,
+    data_base64 String,
+    data_sha256 String,
 
     `database` String,
     plugin String,
@@ -98,6 +105,16 @@ ALTER TABLE owl.events
     ADD COLUMN IF NOT EXISTS flags Array(String),
     ADD COLUMN IF NOT EXISTS complete Nullable(Bool),
     ADD COLUMN IF NOT EXISTS truncated Nullable(Bool);
+
+-- Upgrade path for random-port capture events.
+ALTER TABLE owl.events
+    ADD COLUMN IF NOT EXISTS port UInt16,
+    ADD COLUMN IF NOT EXISTS service_name String,
+    ADD COLUMN IF NOT EXISTS bytes_received UInt64,
+    ADD COLUMN IF NOT EXISTS duration_ms UInt64,
+    ADD COLUMN IF NOT EXISTS data String,
+    ADD COLUMN IF NOT EXISTS data_base64 String,
+    ADD COLUMN IF NOT EXISTS data_sha256 String;
 
 -- Optional retention policy; uncomment and choose an appropriate duration.
 -- ALTER TABLE owl.events MODIFY TTL timestamp + INTERVAL 90 DAY;

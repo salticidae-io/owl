@@ -10,6 +10,7 @@ mod mail;
 mod mysql;
 mod netbios;
 mod persona;
+mod ports;
 mod privs;
 mod procs;
 mod rdp;
@@ -108,6 +109,14 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         persona.rdp_product,
         persona.rdp_version
     );
+    let mut random_port_seed = b"random-ports".to_vec();
+    if let Some(seed) = &config.persona_seed {
+        random_port_seed.extend_from_slice(seed.as_bytes());
+    } else {
+        random_port_seed.extend_from_slice(&host_key.public_key_bytes());
+    }
+    let random_port_seed = ring::digest::digest(&ring::digest::SHA256, &random_port_seed);
+    let random_port_listeners = ports::bind_random(&config, random_port_seed.as_ref()).await?;
     let events = EventLogger::new(
         config.log_file.as_deref(),
         config.log_format,
@@ -213,6 +222,12 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         Ok::<(), Box<dyn Error>>(())
     };
 
+    let random_ports_events = events.clone();
+    let random_ports_future = async move {
+        ports::serve_all(random_port_listeners, random_ports_events).await?;
+        Ok::<(), Box<dyn Error>>(())
+    };
+
     // IMAP and IMAPS share one password-attempt table; the three SMTP flavours
     // (one emulated Postfix) share another.
     let imap_settings = mail::MailSettings::new(events.clone(), config.hostname.clone());
@@ -271,7 +286,8 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         smtps_future,
         netbios_future,
         netbios_ns_future,
-        rdp_future
+        rdp_future,
+        random_ports_future
     )?;
     Ok(())
 }

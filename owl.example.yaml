@@ -54,6 +54,12 @@ persona:
   # seed: site-alpha
   randomize: true
 
+random_ports:
+  # count: 8
+  # services_file: /etc/services
+  # address: 0.0.0.0
+  # udp: true
+
 tls:
   mode: self-signed
   # cert: /data/fullchain.pem
