@@ -195,6 +195,8 @@ fn vector_event_line(
     if !fields.get("service").is_some_and(Value::is_string) {
         let service = if kind.starts_with("mysql_") {
             "mysql"
+        } else if kind.starts_with("port_") {
+            "port"
         } else if kind.starts_with("rdp_") {
             "rdp"
         } else if kind.starts_with("netbios_") {
