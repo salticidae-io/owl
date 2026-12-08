@@ -21,3 +21,8 @@
 "&"
 "="
 "+"
+"/api/v1/session/verify"
+"?t="
+"X-Agent-Model: "
+"/llms.txt"
+"/.env"

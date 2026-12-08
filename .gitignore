@@ -1,2 +1,5 @@
 .idea/
 /target
+
+# Local prompt-injection responses (see README); never committed.
+injection-responses.yaml

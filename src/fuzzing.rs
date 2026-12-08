@@ -89,6 +89,10 @@ pub fn http(data: &[u8]) {
                 "fuzz-token".to_string(),
                 "fuzz-token.key".to_string(),
             )]))),
+            injection: Some(Arc::new(crate::injection::Injector::new(
+                &crate::injection::InjectionConfig::for_tests(),
+                &[0],
+            ))),
         };
         session(data, |stream| {
             crate::web::handle_connection(stream, peer(), settings, false, None)

@@ -85,7 +85,18 @@ CREATE TABLE IF NOT EXISTS owl.events
     mailbox String,
     flags Array(String),
     complete Nullable(Bool),
-    truncated Nullable(Bool)
+    truncated Nullable(Bool),
+
+    injection_token String,
+    injection_placement LowCardinality(String),
+    injection_template Nullable(UInt16),
+    injection_token_valid Nullable(Bool),
+    injection_issued_peer String,
+    injection_issued_path String,
+    injection_latency_ms Nullable(UInt64),
+    injection_same_ip Nullable(Bool),
+    agent_model String,
+    seen_in_event LowCardinality(String)
 )
 ENGINE = MergeTree
 PARTITION BY toYYYYMM(timestamp)
@@ -135,6 +146,42 @@ SELECT
     truncated
 FROM owl.events
 WHERE service = 'port' AND event_type = 'port_data';
+
+-- Upgrade path for prompt-injection canary events.
+ALTER TABLE owl.events
+    ADD COLUMN IF NOT EXISTS injection_token String,
+    ADD COLUMN IF NOT EXISTS injection_placement LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS injection_template Nullable(UInt16),
+    ADD COLUMN IF NOT EXISTS injection_token_valid Nullable(Bool),
+    ADD COLUMN IF NOT EXISTS injection_issued_peer String,
+    ADD COLUMN IF NOT EXISTS injection_issued_path String,
+    ADD COLUMN IF NOT EXISTS injection_latency_ms Nullable(UInt64),
+    ADD COLUMN IF NOT EXISTS injection_same_ip Nullable(Bool),
+    ADD COLUMN IF NOT EXISTS agent_model String,
+    ADD COLUMN IF NOT EXISTS seen_in_event LowCardinality(String);
+
+CREATE VIEW IF NOT EXISTS owl.injection_hits AS
+SELECT
+    timestamp,
+    host,
+    service,
+    event_type,
+    src_ip,
+    src_port,
+    user_agent,
+    agent_model,
+    injection_token,
+    injection_token_valid,
+    injection_issued_peer,
+    injection_issued_path,
+    injection_placement,
+    injection_template,
+    injection_latency_ms,
+    injection_same_ip,
+    seen_in_event,
+    message
+FROM owl.events
+WHERE event_type IN ('http_injection_triggered', 'injection_token_seen');
 
 -- Optional retention policy; uncomment and choose an appropriate duration.
 -- ALTER TABLE owl.events MODIFY TTL timestamp + INTERVAL 90 DAY;
