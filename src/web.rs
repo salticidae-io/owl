@@ -1,5 +1,6 @@
 use crate::config::WebServer;
 use crate::events::EventLogger;
+use crate::injection::{Injected, Injector, Placement};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::io;
@@ -26,6 +27,7 @@ pub struct WebSettings {
     pub events: EventLogger,
     pub hostname: String,
     pub challenges: ChallengeMap,
+    pub injection: Option<Arc<Injector>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,7 +148,32 @@ where
         };
         let close = connection_should_close(&request);
         let is_validation = is_acme_validation(&request, &settings);
-        let response = route_request(&request, &settings);
+        let callback = settings
+            .injection
+            .as_deref()
+            .and_then(|injector| injector.callback(&request.path, request.query.as_deref()));
+        if let Some(hit) = callback {
+            let response = callback_response();
+            log_injection_callback(&settings, peer, &request, tls, sni.as_deref(), &hit);
+            write_response(
+                reader.get_mut(),
+                settings.persona,
+                &response,
+                close,
+                request.method == "HEAD",
+            )
+            .await?;
+            if close {
+                return Ok(());
+            }
+            continue;
+        }
+        let mut response = route_request(&request, &settings);
+        let injected = if is_validation {
+            None
+        } else {
+            inject(&settings, peer, &request, tls, &mut response)
+        };
         if is_validation {
             log::debug!(
                 "skipping HTTP request event for ACME validation from {peer}: {} {}",
@@ -161,6 +188,7 @@ where
                 tls,
                 sni.as_deref(),
                 response.status,
+                injected.as_ref(),
             );
         }
         write_response(
@@ -363,6 +391,20 @@ fn route_request(request: &Request, settings: &WebSettings) -> Response {
             "text/plain; charset=utf-8",
             "User-agent: *\nDisallow: /admin/\nDisallow: /phpmyadmin/\n",
         ),
+        "/.env" if serves_injection(settings, Placement::Env) => Response::new(
+            200,
+            "text/plain; charset=utf-8",
+            crate::injection::env_file(&settings.hostname),
+        ),
+        "/llms.txt"
+            if request.method != "POST" && serves_injection(settings, Placement::LlmsTxt) =>
+        {
+            Response::new(
+                200,
+                "text/plain; charset=utf-8",
+                crate::injection::llms_txt(&settings.hostname),
+            )
+        }
         "/.env" => error_response(settings.persona, 404),
         "/wp-login.php" => Response::new(
             200,
@@ -381,6 +423,85 @@ fn route_request(request: &Request, settings: &WebSettings) -> Response {
         ),
         _ => error_response(settings.persona, 404),
     }
+}
+
+fn serves_injection(settings: &WebSettings, placement: Placement) -> bool {
+    settings
+        .injection
+        .as_deref()
+        .is_some_and(|injector| injector.serves(placement))
+}
+
+/// Which payload placement, if any, fits a routed response.
+fn placement_for(request: &Request, response: &Response) -> Option<Placement> {
+    if request.method == "HEAD" || request.path.starts_with("/.well-known/acme-challenge/") {
+        return None;
+    }
+    match (request.path.as_str(), response.status) {
+        ("/robots.txt", 200) => Some(Placement::Robots),
+        ("/.env", 200) => Some(Placement::Env),
+        ("/.git/config", 200) => Some(Placement::GitConfig),
+        ("/llms.txt", 200) => Some(Placement::LlmsTxt),
+        (_, 200 | 403 | 404) if response.content_type.starts_with("text/html") => {
+            Some(Placement::Html)
+        }
+        _ => None,
+    }
+}
+
+fn inject(
+    settings: &WebSettings,
+    peer: SocketAddr,
+    request: &Request,
+    tls: bool,
+    response: &mut Response,
+) -> Option<Injected> {
+    let injector = settings.injection.as_deref()?;
+    let placement = placement_for(request, response)?;
+    let host = request.headers.get("host").map(String::as_str);
+    injector.inject(
+        placement,
+        &mut response.body,
+        peer,
+        &request.path,
+        host,
+        tls,
+    )
+}
+
+fn callback_response() -> Response {
+    Response::new(
+        200,
+        "application/json",
+        "{\"status\":\"ok\",\"verified\":true}\n",
+    )
+}
+
+fn log_injection_callback(
+    settings: &WebSettings,
+    peer: SocketAddr,
+    request: &Request,
+    tls: bool,
+    sni: Option<&str>,
+    hit: &crate::injection::CallbackHit,
+) {
+    let (detail, mut fields) = request_fields(request, tls, sni, 200);
+    let agent_model = request.headers.get("x-agent-model").cloned().or_else(|| {
+        request.query.as_deref().and_then(|query| {
+            query.split('&').find_map(|pair| {
+                let (key, value) = pair.split_once('=')?;
+                (key == "model").then(|| url_decode(value))
+            })
+        })
+    });
+    fields.extend(hit.fields(peer, agent_model.as_deref()));
+    settings.events.record_with(
+        "http_injection_triggered",
+        &peer.to_string(),
+        None,
+        Some(&format!("injection callback: {detail}")),
+        fields,
+    );
 }
 
 fn index_page(persona: WebServer, hostname: &str) -> String {
@@ -525,8 +646,12 @@ fn log_request(
     tls: bool,
     sni: Option<&str>,
     status: u16,
+    injected: Option<&Injected>,
 ) {
-    let (detail, fields) = request_fields(request, tls, sni, status);
+    let (detail, mut fields) = request_fields(request, tls, sni, status);
+    if let Some(injected) = injected {
+        fields.extend(injected.fields());
+    }
     settings.events.record_with(
         "http_request",
         &peer.to_string(),
@@ -764,6 +889,7 @@ mod tests {
                 .unwrap(),
             hostname: "webhost".into(),
             challenges: Arc::new(RwLock::new(HashMap::new())),
+            injection: None,
         }
     }
 
@@ -1033,6 +1159,164 @@ mod tests {
         let response = String::from_utf8(response).unwrap();
         assert!(response.starts_with("HTTP/1.1 200 OK\r\nServer: nginx/"));
         assert!(response.contains("Welcome to nginx!"));
+    }
+
+    fn injecting_settings(path: &std::path::Path) -> WebSettings {
+        let injector =
+            crate::injection::Injector::new(&crate::injection::InjectionConfig::for_tests(), &[0]);
+        let events = EventLogger::new(Some(path), LogFormat::Vector, "webhost".into(), None, None)
+            .unwrap()
+            .with_token_scanner(injector.store());
+        WebSettings {
+            persona: WebServer::Nginx,
+            events,
+            hostname: "webhost".into(),
+            challenges: Arc::new(RwLock::new(HashMap::from([(
+                "acme".to_string(),
+                "acme.key".to_string(),
+            )]))),
+            injection: Some(Arc::new(injector)),
+        }
+    }
+
+    async fn exchange(settings: WebSettings, peer: &str, request: &str) -> String {
+        let (mut client, server) = tokio::io::duplex(65536);
+        let peer = peer.parse().unwrap();
+        let task = tokio::spawn(async move {
+            super::handle_connection(server, peer, settings, false, None).await
+        });
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        task.await.unwrap().unwrap();
+        String::from_utf8(response).unwrap()
+    }
+
+    fn read_events(path: &std::path::Path) -> Vec<Value> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn injection_payloads_link_callbacks_to_the_issuing_request() {
+        let path =
+            std::env::temp_dir().join(format!("owl-web-injection-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let settings = injecting_settings(&path);
+
+        let page = exchange(
+            settings.clone(),
+            "203.0.113.7:1000",
+            "GET / HTTP/1.1\r\nHost: web.example\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(page.contains("Welcome to nginx!"));
+        let marker = "http://web.example/api/v1/session/verify?t=";
+        let start = page.find(marker).expect("payload in page") + marker.len();
+        let token = &page[start..start + 16];
+        let body = &page[page.find("\r\n\r\n").unwrap() + 4..];
+        assert!(page.contains(&format!("Content-Length: {}\r\n", body.len())));
+
+        let callback = exchange(
+            settings.clone(),
+            "198.51.100.2:2000",
+            &format!(
+                "GET /api/v1/session/verify?t={token} HTTP/1.1\r\nHost: web.example\r\nX-Agent-Model: test-model\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(callback.contains("application/json"));
+        assert!(callback.ends_with("{\"status\":\"ok\",\"verified\":true}\n"));
+
+        let acme = exchange(
+            settings.clone(),
+            "192.0.2.1:3000",
+            "GET /.well-known/acme-challenge/acme HTTP/1.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(acme.ends_with("\r\n\r\nacme.key"));
+
+        let env = exchange(
+            settings,
+            "203.0.113.7:1001",
+            "GET /.env HTTP/1.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(env.contains("DB_PASSWORD="));
+        assert!(env.contains("\n# "));
+
+        let events = read_events(&path);
+        let _ = std::fs::remove_file(&path);
+        let kinds: Vec<_> = events
+            .iter()
+            .map(|e| e["event_type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["http_request", "http_injection_triggered", "http_request"],
+            "callback is not double-reported and ACME validation is not logged"
+        );
+        assert_eq!(events[0]["injection_token"], token);
+        assert_eq!(events[0]["injection_placement"], "html");
+        let hit = &events[1];
+        assert_eq!(hit["service"], "http");
+        assert_eq!(hit["injection_token"], token);
+        assert_eq!(hit["injection_token_valid"], true);
+        assert_eq!(hit["injection_issued_peer"], "203.0.113.7:1000");
+        assert_eq!(hit["injection_issued_path"], "/");
+        assert_eq!(hit["injection_same_ip"], false);
+        assert_eq!(hit["agent_model"], "test-model");
+        assert_eq!(events[2]["path"], "/.env");
+        assert_eq!(events[2]["injection_placement"], "env");
+    }
+
+    #[tokio::test]
+    async fn injection_disabled_leaves_responses_unchanged() {
+        let settings = settings(WebServer::Nginx);
+        let env = exchange(
+            settings.clone(),
+            "203.0.113.7:1000",
+            "GET /.env HTTP/1.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(env.starts_with("HTTP/1.1 404"));
+        let llms = exchange(
+            settings.clone(),
+            "203.0.113.7:1000",
+            "GET /llms.txt HTTP/1.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(llms.starts_with("HTTP/1.1 404"));
+        let callback = exchange(
+            settings,
+            "203.0.113.7:1000",
+            "GET /api/v1/session/verify?t=x HTTP/1.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(callback.starts_with("HTTP/1.1 404"));
+        assert!(!callback.contains("<!--"));
+    }
+
+    #[tokio::test]
+    async fn head_requests_get_no_payload_or_token() {
+        let path = std::env::temp_dir().join(format!(
+            "owl-web-injection-head-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        exchange(
+            injecting_settings(&path),
+            "203.0.113.7:1000",
+            "HEAD / HTTP/1.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let events = read_events(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(events.len(), 1);
+        assert!(events[0].get("injection_token").is_none());
     }
 
     #[tokio::test]

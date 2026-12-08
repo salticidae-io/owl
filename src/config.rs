@@ -1,3 +1,4 @@
+use crate::injection::{InjectionConfig, Placement};
 use clap::Parser;
 use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr};
@@ -46,6 +47,7 @@ pub struct Config {
     pub https_listen: SocketAddr,
     pub no_http: bool,
     pub no_https: bool,
+    pub http_injection: Option<InjectionConfig>,
     pub imap_listen: SocketAddr,
     pub imaps_listen: SocketAddr,
     pub smtp_listen: SocketAddr,
@@ -91,7 +93,7 @@ struct FileConfig {
     web_server: Option<String>,
     ssh: Option<SshFileConfig>,
     mysql: Option<ServiceFileConfig>,
-    http: Option<ServiceFileConfig>,
+    http: Option<HttpFileConfig>,
     https: Option<ServiceFileConfig>,
     imap: Option<ServiceFileConfig>,
     imaps: Option<ServiceFileConfig>,
@@ -121,6 +123,24 @@ struct SshFileConfig {
 struct ServiceFileConfig {
     enabled: Option<bool>,
     listen: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HttpFileConfig {
+    enabled: Option<bool>,
+    listen: Option<String>,
+    injection: Option<InjectionFileConfig>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InjectionFileConfig {
+    enabled: Option<bool>,
+    rate: Option<f64>,
+    responses_file: Option<PathBuf>,
+    callback_path: Option<String>,
+    placements: Option<Vec<String>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -235,6 +255,23 @@ pub struct Cli {
     https: bool,
     #[arg(long = "no-https", action = clap::ArgAction::SetTrue, overrides_with = "https")]
     no_https: bool,
+    /// Add prompt-injection canaries for LLM agents to HTTP(S) bait responses
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_http_injection")]
+    http_injection: bool,
+    #[arg(long = "no-http-injection", action = clap::ArgAction::SetTrue, overrides_with = "http_injection")]
+    no_http_injection: bool,
+    /// Fraction of eligible responses that carry a payload (0 < rate <= 1)
+    #[arg(long)]
+    http_injection_rate: Option<f64>,
+    /// YAML responses file (default: injection-responses.yaml in the working directory)
+    #[arg(long)]
+    http_injection_responses: Option<PathBuf>,
+    /// Callback path the payloads point to (default chosen from the persona seed)
+    #[arg(long)]
+    http_injection_callback: Option<String>,
+    /// Payload placement: html, robots, env, git_config or llms_txt (repeatable)
+    #[arg(long)]
+    http_injection_placement: Vec<String>,
     #[arg(long)]
     imap_listen: Option<SocketAddr>,
     #[arg(long)]
@@ -345,6 +382,9 @@ impl Config {
         let mut https_listen = "0.0.0.0:8443".parse().expect("static socket address");
         let mut no_http = false;
         let mut no_https = false;
+        let mut injection_enabled = false;
+        let mut injection = InjectionConfig::default();
+        let mut injection_responses_file: Option<PathBuf> = None;
         let mut imap_listen = "0.0.0.0:1143".parse().expect("static socket address");
         let mut imaps_listen = "0.0.0.0:1993".parse().expect("static socket address");
         let mut smtp_listen = "0.0.0.0:2525".parse().expect("static socket address");
@@ -414,6 +454,23 @@ impl Config {
                 }
                 if let Some(value) = http.listen {
                     http_listen = parse_socket(&value, "http.listen")?;
+                }
+                if let Some(section) = http.injection {
+                    if let Some(value) = section.enabled {
+                        injection_enabled = value;
+                    }
+                    if let Some(value) = section.rate {
+                        injection.rate = value;
+                    }
+                    if let Some(value) = section.responses_file {
+                        // Relative to the main config file, like an include.
+                        let base = path.parent().unwrap_or_else(|| std::path::Path::new(""));
+                        injection_responses_file = Some(base.join(value));
+                    }
+                    injection.callback_path = section.callback_path.or(injection.callback_path);
+                    if let Some(values) = section.placements {
+                        injection.placements = parse_placements(&values)?;
+                    }
                 }
             }
             if let Some(https) = file.https {
@@ -607,6 +664,24 @@ impl Config {
         if cli.no_https {
             no_https = true;
         }
+        if cli.http_injection {
+            injection_enabled = true;
+        }
+        if cli.no_http_injection {
+            injection_enabled = false;
+        }
+        if let Some(value) = cli.http_injection_rate {
+            injection.rate = value;
+        }
+        if let Some(value) = cli.http_injection_responses {
+            injection_responses_file = Some(value);
+        }
+        if let Some(value) = cli.http_injection_callback {
+            injection.callback_path = Some(value);
+        }
+        if !cli.http_injection_placement.is_empty() {
+            injection.placements = parse_placements(&cli.http_injection_placement)?;
+        }
         if let Some(value) = cli.imap_listen {
             imap_listen = value;
         }
@@ -785,6 +860,31 @@ impl Config {
                 validate_http_header(name, value)?;
             }
         }
+        let http_injection = if injection_enabled {
+            if !(injection.rate.is_finite() && injection.rate > 0.0 && injection.rate <= 1.0) {
+                return Err("HTTP injection rate must be greater than 0 and at most 1".into());
+            }
+            if let Some(path) = &injection.callback_path {
+                crate::injection::validate_callback_path(path)?;
+            }
+            let explicit = injection_responses_file.is_some();
+            let responses_file = injection_responses_file
+                .unwrap_or_else(|| PathBuf::from(crate::injection::DEFAULT_RESPONSES_FILE));
+            injection.templates =
+                crate::injection::load_responses(&responses_file).map_err(|error| {
+                    if explicit {
+                        error
+                    } else {
+                        format!(
+                            "{error}; HTTP injection needs a responses file: create {} in the working directory or set --http-injection-responses / http.injection.responses_file",
+                            crate::injection::DEFAULT_RESPONSES_FILE
+                        )
+                    }
+                })?;
+            Some(injection)
+        } else {
+            None
+        };
         if random_ports > MAX_RANDOM_PORTS {
             return Err(format!(
                 "--random-ports must be no greater than {MAX_RANDOM_PORTS}"
@@ -805,6 +905,7 @@ impl Config {
             https_listen,
             no_http,
             no_https,
+            http_injection,
             imap_listen,
             imaps_listen,
             smtp_listen,
@@ -895,6 +996,20 @@ fn parse_web_server(value: &str) -> Result<WebServer, String> {
             "web server must be either nginx or apache, got {value}"
         )),
     }
+}
+
+fn parse_placements(values: &[String]) -> Result<Vec<Placement>, String> {
+    let mut placements = Vec::new();
+    for value in values {
+        let placement = Placement::parse(value)?;
+        if !placements.contains(&placement) {
+            placements.push(placement);
+        }
+    }
+    if placements.is_empty() {
+        return Err("HTTP injection needs at least one placement".into());
+    }
+    Ok(placements)
 }
 
 fn parse_tls_mode(value: &str) -> Result<TlsMode, String> {
@@ -1172,6 +1287,111 @@ mod tests {
         let result = Config::parse_args(args);
         let _ = std::fs::remove_file(path);
         result
+    }
+
+    #[test]
+    fn http_injection_is_off_by_default_and_configurable() {
+        use crate::injection::Placement;
+        assert!(
+            Config::parse_args(["owl".to_string()])
+                .unwrap()
+                .http_injection
+                .is_none()
+        );
+
+        let dir = std::env::temp_dir().join(format!("owl-injection-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let responses = dir.join("responses.yaml");
+        std::fs::write(&responses, "responses:\n  - one {url}\n  - two {url}\n").unwrap();
+        let responses_arg = responses.to_string_lossy().into_owned();
+
+        let config = Config::parse_args(
+            [
+                "owl",
+                "--http-injection",
+                "--http-injection-responses",
+                &responses_arg,
+                "--http-injection-rate",
+                "0.25",
+                "--http-injection-callback",
+                "/api/verify",
+                "--http-injection-placement",
+                "html",
+                "--http-injection-placement",
+                "env",
+            ]
+            .map(str::to_string),
+        )
+        .unwrap();
+        let injection = config.http_injection.unwrap();
+        assert_eq!(injection.rate, 0.25);
+        assert_eq!(injection.callback_path.as_deref(), Some("/api/verify"));
+        assert_eq!(injection.placements, vec![Placement::Html, Placement::Env]);
+        assert_eq!(injection.templates, vec!["one {url}", "two {url}"]);
+
+        // A relative responses_file is resolved against the main config file.
+        let main = dir.join("owl.yaml");
+        std::fs::write(
+            &main,
+            "http:\n  injection:\n    enabled: true\n    rate: 0.5\n    responses_file: responses.yaml\n    placements: [robots, llms_txt]\n",
+        )
+        .unwrap();
+        let main_arg = main.to_string_lossy().into_owned();
+        let injection = Config::parse_args(["owl", "--config", &main_arg].map(str::to_string))
+            .unwrap()
+            .http_injection
+            .unwrap();
+        assert_eq!(injection.rate, 0.5);
+        assert_eq!(injection.templates, vec!["one {url}", "two {url}"]);
+        assert_eq!(
+            injection.placements,
+            vec![Placement::Robots, Placement::LlmsTxt]
+        );
+        assert!(
+            Config::parse_args(
+                ["owl", "--config", &main_arg, "--no-http-injection"].map(str::to_string)
+            )
+            .unwrap()
+            .http_injection
+            .is_none()
+        );
+
+        for bad in [
+            &["--http-injection-rate", "0"][..],
+            &["--http-injection-rate", "1.5"],
+            &["--http-injection-callback", "/robots.txt"],
+            &["--http-injection-callback", "no-slash"],
+            &["--http-injection-placement", "header"],
+        ] {
+            let mut args = vec![
+                "owl".to_string(),
+                "--http-injection".to_string(),
+                "--http-injection-responses".to_string(),
+                responses_arg.clone(),
+            ];
+            args.extend(bad.iter().map(|value| value.to_string()));
+            assert!(
+                Config::parse_args(args).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+        let missing = dir.join("missing.yaml").to_string_lossy().into_owned();
+        let error = Config::parse_args(
+            [
+                "owl",
+                "--http-injection",
+                "--http-injection-responses",
+                &missing,
+            ]
+            .map(str::to_string),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("cannot read injection responses file"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(parse_yaml("http:\n  injection:\n    bogus: 1\n", &[]).is_err());
     }
 
     #[test]

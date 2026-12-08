@@ -6,6 +6,7 @@ mod config;
 mod events;
 mod fs;
 mod imap;
+mod injection;
 mod mail;
 mod mysql;
 mod netbios;
@@ -117,13 +118,32 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     }
     let random_port_seed = ring::digest::digest(&ring::digest::SHA256, &random_port_seed);
     let random_port_listeners = ports::bind_random(&config, random_port_seed.as_ref()).await?;
-    let events = EventLogger::new(
+    let injector = config.http_injection.as_ref().map(|injection| {
+        let mut seed = b"http-injection".to_vec();
+        if let Some(persona_seed) = &config.persona_seed {
+            seed.extend_from_slice(persona_seed.as_bytes());
+        } else {
+            seed.extend_from_slice(&host_key.public_key_bytes());
+        }
+        let seed = ring::digest::digest(&ring::digest::SHA256, &seed);
+        Arc::new(injection::Injector::new(injection, seed.as_ref()))
+    });
+    if let Some(injector) = &injector {
+        log::info!(
+            "HTTP prompt injection enabled; callback path {}",
+            injector.callback_path()
+        );
+    }
+    let mut events = EventLogger::new(
         config.log_file.as_deref(),
         config.log_format,
         config.hostname.clone(),
         config.vector_addr.clone(),
         config.vector_http.clone(),
     )?;
+    if let Some(injector) = &injector {
+        events = events.with_token_scanner(injector.store());
+    }
     let ssh_config = russh::server::Config {
         server_id: russh::SshId::Standard(Cow::Owned(persona.ssh_banner.clone())),
         auth_rejection_time: Duration::from_millis(100),
@@ -185,6 +205,7 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         events: events.clone(),
         hostname: config.hostname.clone(),
         challenges,
+        injection: injector,
     };
     let http_settings = web_settings.clone();
     let http_future = async move {

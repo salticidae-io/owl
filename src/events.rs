@@ -1,4 +1,5 @@
 use crate::config::{LogFormat, VectorHttp};
+use crate::injection::TokenStore;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::Serialize;
@@ -28,6 +29,7 @@ pub struct EventLogger {
     hostname: Arc<str>,
     vector_sender: Option<SyncSender<Vec<u8>>>,
     vector_http_sender: Option<SyncSender<Vec<u8>>>,
+    token_scanner: Option<Arc<TokenStore>>,
 }
 
 enum Output {
@@ -65,7 +67,15 @@ impl EventLogger {
             hostname: Arc::from(hostname),
             vector_sender,
             vector_http_sender,
+            token_scanner: None,
         })
+    }
+
+    /// Scans every recorded event for prompt-injection tokens and records an
+    /// `injection_token_seen` event for each one found.
+    pub fn with_token_scanner(mut self, store: Arc<TokenStore>) -> Self {
+        self.token_scanner = Some(store);
+        self
     }
 
     /// A logger that formats every event (so serialization is exercised) and
@@ -79,6 +89,7 @@ impl EventLogger {
             hostname: Arc::from("fuzz"),
             vector_sender: None,
             vector_http_sender: None,
+            token_scanner: None,
         }
     }
 
@@ -87,6 +98,51 @@ impl EventLogger {
     }
 
     pub fn record_with(
+        &self,
+        kind: &str,
+        peer: &str,
+        username: Option<&str>,
+        detail: Option<&str>,
+        fields: Map<String, Value>,
+    ) {
+        let sightings = match &self.token_scanner {
+            Some(store) if !matches!(kind, "http_injection_triggered" | "injection_token_seen") => {
+                store.scan(detail, &fields)
+            }
+            _ => Vec::new(),
+        };
+        let service = (!sightings.is_empty()).then(|| service_for(kind, &fields));
+        self.write_event(kind, peer, username, detail, fields);
+        for (token, issued) in sightings {
+            let mut fields = Map::new();
+            fields.insert("injection_token".into(), Value::String(token.clone()));
+            fields.insert("seen_in_event".into(), Value::String(kind.to_string()));
+            if let Some(service) = &service {
+                fields.insert("service".into(), Value::String(service.clone()));
+            }
+            if let Ok(address) = peer.parse::<SocketAddr>() {
+                crate::injection::issued_fields(&issued, address, &mut fields);
+            } else {
+                fields.insert(
+                    "injection_issued_peer".into(),
+                    Value::String(issued.peer.to_string()),
+                );
+            }
+            let detail = format!(
+                "injection token {token} from {} seen in {kind}",
+                issued.peer
+            );
+            self.write_event(
+                "injection_token_seen",
+                peer,
+                username,
+                Some(&detail),
+                fields,
+            );
+        }
+    }
+
+    fn write_event(
         &self,
         kind: &str,
         peer: &str,
@@ -193,34 +249,42 @@ fn vector_event_line(
     // Mail services name themselves because STARTTLS makes `tls` ambiguous
     // (IMAP with STARTTLS is still "imap", not "imaps").
     if !fields.get("service").is_some_and(Value::is_string) {
-        let service = if kind.starts_with("mysql_") {
-            "mysql"
-        } else if kind.starts_with("port_") {
-            "port"
-        } else if kind.starts_with("rdp_") {
-            "rdp"
-        } else if kind.starts_with("netbios_") {
-            "netbios"
-        } else if kind.starts_with("http_") {
-            if fields.get("tls").and_then(Value::as_bool) == Some(true) {
-                "https"
-            } else {
-                "http"
-            }
-        } else if kind.starts_with("imap_") {
-            "imap"
-        } else if kind.starts_with("smtp_") {
-            "smtp"
-        } else {
-            "ssh"
-        };
-        fields.insert("service".to_string(), Value::String(service.to_string()));
+        let service = service_for(kind, &fields);
+        fields.insert("service".to_string(), Value::String(service));
     }
     fields.insert("event_type".to_string(), Value::String(kind.to_string()));
     if let Some(username) = username {
         fields.insert("username".to_string(), Value::String(username.to_string()));
     }
     serde_json::to_vec(&Value::Object(fields)).unwrap_or_else(|_| b"{}".to_vec())
+}
+
+fn service_for(kind: &str, fields: &Map<String, Value>) -> String {
+    if let Some(service) = fields.get("service").and_then(Value::as_str) {
+        return service.to_string();
+    }
+    let service = if kind.starts_with("mysql_") {
+        "mysql"
+    } else if kind.starts_with("port_") {
+        "port"
+    } else if kind.starts_with("rdp_") {
+        "rdp"
+    } else if kind.starts_with("netbios_") {
+        "netbios"
+    } else if kind.starts_with("http_") {
+        if fields.get("tls").and_then(Value::as_bool) == Some(true) {
+            "https"
+        } else {
+            "http"
+        }
+    } else if kind.starts_with("imap_") {
+        "imap"
+    } else if kind.starts_with("smtp_") {
+        "smtp"
+    } else {
+        "ssh"
+    };
+    service.to_string()
 }
 
 fn format_timestamp(timestamp_millis: u128) -> String {
@@ -624,6 +688,56 @@ mod tests {
         assert_eq!(event["src_port"], 3306);
         assert_eq!(event["username"], "root");
         assert_eq!(event["accepted"], true);
+    }
+
+    #[test]
+    fn issued_injection_tokens_are_reported_when_seen_in_other_services() {
+        use crate::injection::{InjectionConfig, Injector, Placement};
+        let injector = Injector::new(&InjectionConfig::for_tests(), &[0]);
+        let mut body = Vec::new();
+        let token = injector
+            .inject(
+                Placement::Robots,
+                &mut body,
+                "203.0.113.7:80".parse().unwrap(),
+                "/robots.txt",
+                None,
+                false,
+            )
+            .unwrap()
+            .token;
+        let path =
+            std::env::temp_dir().join(format!("owl-injection-events-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let logger = EventLogger::new(Some(&path), LogFormat::Vector, "h".into(), None, None)
+            .unwrap()
+            .with_token_scanner(injector.store());
+        let command = format!("curl -s http://x/api/v1/session/verify?t={token}");
+        logger.record_with(
+            "ssh_command",
+            "198.51.100.9:5555",
+            Some("root"),
+            Some(&command),
+            Map::from_iter([("command".to_string(), Value::String(command.clone()))]),
+        );
+        logger.record("ssh_command", "198.51.100.9:5555", Some("root"), Some("ls"));
+        let events: Vec<Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(events.len(), 3);
+        let seen = &events[1];
+        assert_eq!(seen["event_type"], "injection_token_seen");
+        assert_eq!(seen["service"], "ssh");
+        assert_eq!(seen["seen_in_event"], "ssh_command");
+        assert_eq!(seen["injection_token"], Value::String(token));
+        assert_eq!(seen["injection_issued_peer"], "203.0.113.7:80");
+        assert_eq!(seen["injection_issued_path"], "/robots.txt");
+        assert_eq!(seen["injection_same_ip"], false);
+        assert_eq!(seen["src_ip"], "198.51.100.9");
+        assert_eq!(seen["username"], "root");
     }
 
     #[test]
