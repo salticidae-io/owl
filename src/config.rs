@@ -1,3 +1,4 @@
+use clap::Parser;
 use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -193,23 +194,144 @@ pub(crate) enum Proto {
 
 const MAX_RANDOM_PORTS: usize = 1024;
 
+#[derive(Debug, Parser)]
+#[command(name = "owl", version, about = "Multi-service Linux honeypot")]
+pub struct Cli {
+    #[arg(long)]
+    config: Option<PathBuf>,
+    #[arg(long)]
+    ssh_listen: Option<SocketAddr>,
+    #[arg(long)]
+    mysql_listen: Option<SocketAddr>,
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_mysql")]
+    mysql: bool,
+    #[arg(long = "no-mysql", action = clap::ArgAction::SetTrue, overrides_with = "mysql")]
+    no_mysql: bool,
+    #[arg(long)]
+    host_key: Option<PathBuf>,
+    #[arg(long)]
+    log_file: Option<PathBuf>,
+    #[arg(long)]
+    log_format: Option<String>,
+    #[arg(long)]
+    vector_addr: Option<String>,
+    #[arg(long)]
+    vector_http_url: Option<String>,
+    #[arg(long)]
+    vector_http_header: Vec<String>,
+    #[arg(long)]
+    vector_http_batch_size: Option<usize>,
+    #[arg(long)]
+    hostname: Option<String>,
+    #[arg(long)]
+    http_listen: Option<SocketAddr>,
+    #[arg(long)]
+    https_listen: Option<SocketAddr>,
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_http")]
+    http: bool,
+    #[arg(long = "no-http", action = clap::ArgAction::SetTrue, overrides_with = "http")]
+    no_http: bool,
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_https")]
+    https: bool,
+    #[arg(long = "no-https", action = clap::ArgAction::SetTrue, overrides_with = "https")]
+    no_https: bool,
+    #[arg(long)]
+    imap_listen: Option<SocketAddr>,
+    #[arg(long)]
+    imaps_listen: Option<SocketAddr>,
+    #[arg(long)]
+    smtp_listen: Option<SocketAddr>,
+    #[arg(long)]
+    smtps_listen: Option<SocketAddr>,
+    #[arg(long)]
+    submission_listen: Option<SocketAddr>,
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_imap")]
+    imap: bool,
+    #[arg(long = "no-imap", action = clap::ArgAction::SetTrue, overrides_with = "imap")]
+    no_imap: bool,
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_imaps")]
+    imaps: bool,
+    #[arg(long = "no-imaps", action = clap::ArgAction::SetTrue, overrides_with = "imaps")]
+    no_imaps: bool,
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_smtp")]
+    smtp: bool,
+    #[arg(long = "no-smtp", action = clap::ArgAction::SetTrue, overrides_with = "smtp")]
+    no_smtp: bool,
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_smtps")]
+    smtps: bool,
+    #[arg(long = "no-smtps", action = clap::ArgAction::SetTrue, overrides_with = "smtps")]
+    no_smtps: bool,
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_submission")]
+    submission: bool,
+    #[arg(long = "no-submission", action = clap::ArgAction::SetTrue, overrides_with = "submission")]
+    no_submission: bool,
+    #[arg(long)]
+    netbios_listen: Option<SocketAddr>,
+    #[arg(long)]
+    netbios_ns_listen: Option<SocketAddr>,
+    #[arg(long)]
+    rdp_listen: Option<SocketAddr>,
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_netbios")]
+    netbios: bool,
+    #[arg(long = "no-netbios", action = clap::ArgAction::SetTrue, overrides_with = "netbios")]
+    no_netbios: bool,
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_netbios_ns")]
+    netbios_ns: bool,
+    #[arg(long = "no-netbios-ns", action = clap::ArgAction::SetTrue, overrides_with = "netbios_ns")]
+    no_netbios_ns: bool,
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_rdp")]
+    rdp: bool,
+    #[arg(long = "no-rdp", action = clap::ArgAction::SetTrue, overrides_with = "rdp")]
+    no_rdp: bool,
+    #[arg(long)]
+    persona_seed: Option<String>,
+    #[arg(long = "no-persona-random", action = clap::ArgAction::SetTrue)]
+    no_persona_random: bool,
+    #[arg(long)]
+    random_ports: Option<usize>,
+    #[arg(long)]
+    random_ports_file: Option<PathBuf>,
+    #[arg(long)]
+    random_ports_address: Option<IpAddr>,
+    #[arg(long = "no-random-ports-udp", action = clap::ArgAction::SetTrue)]
+    no_random_ports_udp: bool,
+    #[arg(long)]
+    web_server: Option<String>,
+    #[arg(long)]
+    tls_mode: Option<String>,
+    #[arg(long)]
+    tls_cert: Option<PathBuf>,
+    #[arg(long)]
+    tls_key: Option<PathBuf>,
+    #[arg(long)]
+    acme_domain: Vec<String>,
+    #[arg(long)]
+    acme_ip: Vec<String>,
+    #[arg(long)]
+    acme_email: Option<String>,
+    #[arg(long)]
+    acme_directory: Option<String>,
+    #[arg(long)]
+    acme_cache: Option<PathBuf>,
+    #[arg(long)]
+    acme_profile: Option<String>,
+    #[arg(long)]
+    user: Option<String>,
+    #[arg(long)]
+    group: Option<String>,
+    #[arg(long)]
+    chroot: Option<PathBuf>,
+    #[arg(long = "keep-root", action = clap::ArgAction::SetTrue)]
+    keep_root: bool,
+}
+
 impl Config {
     pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
-        let mut raw_args = args.into_iter();
-        let _program = raw_args.next();
-        let mut config_path = None;
-        let mut cli_args = Vec::new();
-        while let Some(arg) = raw_args.next() {
-            if arg == "--config" {
-                if config_path.is_some() {
-                    return Err("--config may only be specified once".into());
-                }
-                config_path = Some(PathBuf::from(next_value(&mut raw_args, &arg)?));
-            } else {
-                cli_args.push(arg);
-            }
-        }
+        let cli = Cli::try_parse_from(args).map_err(|error| error.to_string())?;
+        Self::from_cli(cli)
+    }
 
+    pub fn from_cli(cli: Cli) -> Result<Self, String> {
         let mut ssh_listen = "0.0.0.0:2222".parse().expect("static socket address");
         let mut mysql_listen = "0.0.0.0:3306".parse().expect("static socket address");
         let mut no_mysql = false;
@@ -259,13 +381,8 @@ impl Config {
         let mut group = None;
         let mut chroot = None;
         let mut keep_root = false;
-        let mut args = cli_args.into_iter();
-        let mut acme_domains_cli = false;
-        let mut acme_ips_cli = false;
-        let mut vector_http_headers_cli = false;
-
-        if let Some(path) = config_path {
-            let contents = std::fs::read_to_string(&path)
+        if let Some(path) = &cli.config {
+            let contents = std::fs::read_to_string(path)
                 .map_err(|error| format!("cannot read config file {}: {error}", path.display()))?;
             let file: FileConfig = serde_saphyr::from_str(&contents)
                 .map_err(|error| format!("cannot parse config file {}: {error}", path.display()))?;
@@ -424,157 +541,203 @@ impl Config {
             }
         }
 
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "--ssh-listen" => {
-                    ssh_listen = next_value(&mut args, &arg)?.parse().map_err(|_| {
-                        "--ssh-listen must be a socket address such as 0.0.0.0:2222".to_string()
-                    })?;
-                }
-                "--mysql-listen" => {
-                    mysql_listen = next_value(&mut args, &arg)?.parse().map_err(|_| {
-                        "--mysql-listen must be a socket address such as 0.0.0.0:3306".to_string()
-                    })?;
-                }
-                "--no-mysql" => no_mysql = true,
-                "--mysql" => no_mysql = false,
-                "--host-key" => host_key = PathBuf::from(next_value(&mut args, &arg)?),
-                "--log-file" => log_file = Some(PathBuf::from(next_value(&mut args, &arg)?)),
-                "--log-format" => {
-                    log_format = parse_log_format(&next_value(&mut args, &arg)?)?;
-                }
-                "--vector-addr" => vector_addr = Some(next_value(&mut args, &arg)?),
-                "--vector-http-url" => {
-                    vector_http.get_or_insert_with(default_vector_http).url =
-                        next_value(&mut args, &arg)?;
-                }
-                "--vector-http-header" => {
-                    let value = next_value(&mut args, &arg)?;
-                    let (name, value) = value.split_once(':').ok_or_else(|| {
-                        "--vector-http-header must use the form 'Name: value'".to_string()
-                    })?;
-                    let name = name.trim();
-                    let value = value.trim();
-                    validate_http_header(name, value)?;
-                    let http = vector_http.get_or_insert_with(default_vector_http);
-                    if !vector_http_headers_cli {
-                        http.headers.clear();
-                        vector_http_headers_cli = true;
-                    }
-                    http.headers.push((name.to_string(), value.to_string()));
-                }
-                "--vector-http-batch-size" => {
-                    let value = next_value(&mut args, &arg)?;
-                    let batch_size = value.parse::<usize>().map_err(|_| {
-                        "--vector-http-batch-size must be a positive integer".to_string()
-                    })?;
-                    vector_http
-                        .get_or_insert_with(default_vector_http)
-                        .batch_size = batch_size;
-                }
-                "--hostname" => hostname = next_value(&mut args, &arg)?,
-                "--http-listen" => {
-                    http_listen = next_value(&mut args, &arg)?.parse().map_err(|_| {
-                        "--http-listen must be a socket address such as 0.0.0.0:8080".to_string()
-                    })?;
-                }
-                "--https-listen" => {
-                    https_listen = next_value(&mut args, &arg)?.parse().map_err(|_| {
-                        "--https-listen must be a socket address such as 0.0.0.0:8443".to_string()
-                    })?;
-                }
-                "--no-http" => no_http = true,
-                "--http" => no_http = false,
-                "--no-https" => no_https = true,
-                "--https" => no_https = false,
-                "--imap-listen" => imap_listen = parse_socket(&next_value(&mut args, &arg)?, &arg)?,
-                "--imaps-listen" => {
-                    imaps_listen = parse_socket(&next_value(&mut args, &arg)?, &arg)?;
-                }
-                "--smtp-listen" => smtp_listen = parse_socket(&next_value(&mut args, &arg)?, &arg)?,
-                "--no-imap" => no_imap = true,
-                "--imap" => no_imap = false,
-                "--no-imaps" => no_imaps = true,
-                "--imaps" => no_imaps = false,
-                "--no-smtp" => no_smtp = true,
-                "--smtp" => no_smtp = false,
-                "--smtps-listen" => {
-                    smtps_listen = parse_socket(&next_value(&mut args, &arg)?, &arg)?;
-                }
-                "--submission-listen" => {
-                    submission_listen = parse_socket(&next_value(&mut args, &arg)?, &arg)?;
-                }
-                "--no-smtps" => no_smtps = true,
-                "--smtps" => no_smtps = false,
-                "--no-submission" => no_submission = true,
-                "--submission" => no_submission = false,
-                "--netbios-listen" => {
-                    netbios_listen = parse_socket(&next_value(&mut args, &arg)?, &arg)?;
-                }
-                "--netbios-ns-listen" => {
-                    netbios_ns_listen = parse_socket(&next_value(&mut args, &arg)?, &arg)?;
-                }
-                "--rdp-listen" => rdp_listen = parse_socket(&next_value(&mut args, &arg)?, &arg)?,
-                "--netbios" => no_netbios = false,
-                "--no-netbios" => no_netbios = true,
-                "--netbios-ns" => no_netbios_ns = false,
-                "--no-netbios-ns" => no_netbios_ns = true,
-                "--rdp" => no_rdp = false,
-                "--no-rdp" => no_rdp = true,
-                "--persona-seed" => persona_seed = Some(next_value(&mut args, &arg)?),
-                "--no-persona-random" => persona_randomize = false,
-                "--random-ports" => {
-                    random_ports = next_value(&mut args, &arg)?
-                        .parse()
-                        .map_err(|_| "--random-ports must be a non-negative integer".to_string())?;
-                }
-                "--random-ports-file" => {
-                    random_ports_file = PathBuf::from(next_value(&mut args, &arg)?);
-                }
-                "--random-ports-address" => {
-                    let value = next_value(&mut args, &arg)?;
-                    random_ports_address = value.parse().map_err(|_| {
-                        format!(
-                            "--random-ports-address must be an IPv4 or IPv6 address, got {value}"
-                        )
-                    })?;
-                }
-                "--no-random-ports-udp" => random_ports_udp = false,
-                "--web-server" => {
-                    web_server = parse_web_server(&next_value(&mut args, &arg)?)?;
-                }
-                "--tls-mode" => {
-                    tls_mode = parse_tls_mode(&next_value(&mut args, &arg)?)?;
-                }
-                "--tls-cert" => tls_cert = Some(PathBuf::from(next_value(&mut args, &arg)?)),
-                "--tls-key" => tls_key = Some(PathBuf::from(next_value(&mut args, &arg)?)),
-                "--acme-domain" => {
-                    if !acme_domains_cli {
-                        acme_domains.clear();
-                        acme_domains_cli = true;
-                    }
-                    acme_domains.push(next_value(&mut args, &arg)?);
-                }
-                "--acme-ip" => {
-                    if !acme_ips_cli {
-                        acme_ips.clear();
-                        acme_ips_cli = true;
-                    }
-                    acme_ips.push(next_value(&mut args, &arg)?);
-                }
-                "--acme-email" => acme_email = Some(next_value(&mut args, &arg)?),
-                "--acme-directory" => acme_directory = next_value(&mut args, &arg)?,
-                "--acme-cache" => acme_cache = PathBuf::from(next_value(&mut args, &arg)?),
-                "--acme-profile" => acme_profile = Some(next_value(&mut args, &arg)?),
-                "--user" => user = Some(next_value(&mut args, &arg)?),
-                "--group" => group = Some(next_value(&mut args, &arg)?),
-                "--chroot" => chroot = Some(PathBuf::from(next_value(&mut args, &arg)?)),
-                "--keep-root" => keep_root = true,
-                "--help" | "-h" => {
-                    return Err("usage: owl [--config PATH] [--ssh-listen ADDRESS:PORT] [--mysql-listen ADDRESS:PORT] [--mysql|--no-mysql] [--host-key PATH] [--log-file PATH] [--log-format legacy|vector] [--vector-addr HOST:PORT] [--vector-http-url URL] [--vector-http-header 'Name: value'] [--vector-http-batch-size N] [--hostname NAME] [--http-listen ADDRESS:PORT] [--https-listen ADDRESS:PORT] [--http|--no-http] [--https|--no-https] [--imap-listen ADDRESS:PORT] [--imaps-listen ADDRESS:PORT] [--smtp-listen ADDRESS:PORT] [--smtps-listen ADDRESS:PORT] [--submission-listen ADDRESS:PORT] [--imap|--no-imap] [--imaps|--no-imaps] [--smtp|--no-smtp] [--smtps|--no-smtps] [--submission|--no-submission] [--netbios-listen ADDRESS:PORT] [--netbios|--no-netbios] [--netbios-ns-listen ADDRESS:PORT] [--netbios-ns|--no-netbios-ns] [--rdp-listen ADDRESS:PORT] [--rdp|--no-rdp] [--persona-seed STRING] [--no-persona-random] [--random-ports N] [--random-ports-file PATH] [--random-ports-address IP] [--no-random-ports-udp] [--web-server nginx|apache] [--tls-mode self-signed|file|acme] [--tls-cert PATH] [--tls-key PATH] [--acme-domain DOMAIN] [--acme-ip IP] [--acme-email EMAIL] [--acme-directory production|staging|URL] [--acme-cache DIR] [--acme-profile PROFILE] [--user NAME|UID] [--group NAME|GID] [--chroot DIR] [--keep-root]".into());
-                }
-                _ => return Err(format!("unknown argument: {arg}")),
+        if let Some(value) = cli.ssh_listen {
+            ssh_listen = value;
+        }
+        if let Some(value) = cli.mysql_listen {
+            mysql_listen = value;
+        }
+        if cli.mysql {
+            no_mysql = false;
+        }
+        if cli.no_mysql {
+            no_mysql = true;
+        }
+        if let Some(value) = cli.host_key {
+            host_key = value;
+        }
+        if let Some(value) = cli.log_file {
+            log_file = Some(value);
+        }
+        if let Some(value) = cli.log_format {
+            log_format = parse_log_format(&value)?;
+        }
+        if let Some(value) = cli.vector_addr {
+            vector_addr = Some(value);
+        }
+        if let Some(value) = cli.vector_http_url {
+            vector_http.get_or_insert_with(default_vector_http).url = value;
+        }
+        if !cli.vector_http_header.is_empty() {
+            let http = vector_http.get_or_insert_with(default_vector_http);
+            http.headers.clear();
+            for header in cli.vector_http_header {
+                let (name, value) = header.split_once(':').ok_or_else(|| {
+                    "--vector-http-header must use the form 'Name: value'".to_string()
+                })?;
+                let name = name.trim();
+                let value = value.trim();
+                validate_http_header(name, value)?;
+                http.headers.push((name.to_string(), value.to_string()));
             }
+        }
+        if let Some(batch_size) = cli.vector_http_batch_size {
+            vector_http
+                .get_or_insert_with(default_vector_http)
+                .batch_size = batch_size;
+        }
+        if let Some(value) = cli.hostname {
+            hostname = value;
+        }
+        if let Some(value) = cli.http_listen {
+            http_listen = value;
+        }
+        if let Some(value) = cli.https_listen {
+            https_listen = value;
+        }
+        if cli.http {
+            no_http = false;
+        }
+        if cli.no_http {
+            no_http = true;
+        }
+        if cli.https {
+            no_https = false;
+        }
+        if cli.no_https {
+            no_https = true;
+        }
+        if let Some(value) = cli.imap_listen {
+            imap_listen = value;
+        }
+        if let Some(value) = cli.imaps_listen {
+            imaps_listen = value;
+        }
+        if let Some(value) = cli.smtp_listen {
+            smtp_listen = value;
+        }
+        if let Some(value) = cli.smtps_listen {
+            smtps_listen = value;
+        }
+        if let Some(value) = cli.submission_listen {
+            submission_listen = value;
+        }
+        if cli.imap {
+            no_imap = false;
+        }
+        if cli.no_imap {
+            no_imap = true;
+        }
+        if cli.imaps {
+            no_imaps = false;
+        }
+        if cli.no_imaps {
+            no_imaps = true;
+        }
+        if cli.smtp {
+            no_smtp = false;
+        }
+        if cli.no_smtp {
+            no_smtp = true;
+        }
+        if cli.smtps {
+            no_smtps = false;
+        }
+        if cli.no_smtps {
+            no_smtps = true;
+        }
+        if cli.submission {
+            no_submission = false;
+        }
+        if cli.no_submission {
+            no_submission = true;
+        }
+        if let Some(value) = cli.netbios_listen {
+            netbios_listen = value;
+        }
+        if let Some(value) = cli.netbios_ns_listen {
+            netbios_ns_listen = value;
+        }
+        if let Some(value) = cli.rdp_listen {
+            rdp_listen = value;
+        }
+        if cli.netbios {
+            no_netbios = false;
+        }
+        if cli.no_netbios {
+            no_netbios = true;
+        }
+        if cli.netbios_ns {
+            no_netbios_ns = false;
+        }
+        if cli.no_netbios_ns {
+            no_netbios_ns = true;
+        }
+        if cli.rdp {
+            no_rdp = false;
+        }
+        if cli.no_rdp {
+            no_rdp = true;
+        }
+        if let Some(value) = cli.persona_seed {
+            persona_seed = Some(value);
+        }
+        if cli.no_persona_random {
+            persona_randomize = false;
+        }
+        if let Some(value) = cli.random_ports {
+            random_ports = value;
+        }
+        if let Some(value) = cli.random_ports_file {
+            random_ports_file = value;
+        }
+        if let Some(value) = cli.random_ports_address {
+            random_ports_address = value;
+        }
+        if cli.no_random_ports_udp {
+            random_ports_udp = false;
+        }
+        if let Some(value) = cli.web_server {
+            web_server = parse_web_server(&value)?;
+        }
+        if let Some(value) = cli.tls_mode {
+            tls_mode = parse_tls_mode(&value)?;
+        }
+        if let Some(value) = cli.tls_cert {
+            tls_cert = Some(value);
+        }
+        if let Some(value) = cli.tls_key {
+            tls_key = Some(value);
+        }
+        if !cli.acme_domain.is_empty() {
+            acme_domains = cli.acme_domain;
+        }
+        if !cli.acme_ip.is_empty() {
+            acme_ips = cli.acme_ip;
+        }
+        if let Some(value) = cli.acme_email {
+            acme_email = Some(value);
+        }
+        if let Some(value) = cli.acme_directory {
+            acme_directory = value;
+        }
+        if let Some(value) = cli.acme_cache {
+            acme_cache = value;
+        }
+        if let Some(value) = cli.acme_profile {
+            acme_profile = Some(value);
+        }
+        if let Some(value) = cli.user {
+            user = Some(value);
+        }
+        if let Some(value) = cli.group {
+            group = Some(value);
+        }
+        if let Some(value) = cli.chroot {
+            chroot = Some(value);
+        }
+        if cli.keep_root {
+            keep_root = true;
         }
 
         if tls_mode == TlsMode::File && (tls_cert.is_none() || tls_key.is_none()) {
@@ -718,11 +881,6 @@ impl Config {
     }
 }
 
-fn next_value(args: &mut impl Iterator<Item = String>, option: &str) -> Result<String, String> {
-    args.next()
-        .ok_or_else(|| format!("missing value after {option}"))
-}
-
 fn parse_socket(value: &str, name: &str) -> Result<SocketAddr, String> {
     value
         .parse()
@@ -835,10 +993,10 @@ mod tests {
         assert_eq!(config.random_ports_file, PathBuf::from("/custom/services"));
         assert_eq!(config.random_ports_address.to_string(), "::1");
         assert!(!config.random_ports_udp);
-        assert_eq!(
+        assert!(
             Config::parse_args(["owl", "--random-ports-address", "invalid"].map(str::to_string))
-                .unwrap_err(),
-            "--random-ports-address must be an IPv4 or IPv6 address, got invalid"
+                .unwrap_err()
+                .contains("invalid value 'invalid'")
         );
         assert!(
             Config::parse_args(["owl", "--random-ports", "1025"].map(str::to_string))
@@ -856,8 +1014,19 @@ mod tests {
         assert!(
             Config::parse_args(["owl", "--listen", "127.0.0.1:2223"].map(str::to_string))
                 .unwrap_err()
-                .contains("unknown argument: --listen")
+                .contains("unexpected argument '--listen'")
         );
+    }
+
+    #[test]
+    fn paired_service_flags_use_the_last_flag() {
+        let config =
+            Config::parse_args(["owl", "--no-mysql", "--mysql"].map(str::to_string)).unwrap();
+        assert!(!config.no_mysql);
+
+        let config =
+            Config::parse_args(["owl", "--mysql", "--no-mysql"].map(str::to_string)).unwrap();
+        assert!(config.no_mysql);
     }
 
     #[test]

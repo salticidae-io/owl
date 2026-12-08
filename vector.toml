@@ -53,6 +53,20 @@ path = "/var/log/vector/owl-ssh-commands-%Y-%m-%d.jsonl"
 encoding.codec = "json"
 framing.method = "newline_delimited"
 
+# Events from the additional listeners enabled with --random-ports.
+[transforms.owl_port_events]
+type = "filter"
+inputs = ["owl_normalize"]
+condition = '.service == "port"'
+
+# Captured random-port data, one JSON object per line, in a daily file.
+[sinks.owl_port_events_file]
+type = "file"
+inputs = ["owl_port_events"]
+path = "/var/log/vector/owl-port-events-%Y-%m-%d.jsonl"
+encoding.codec = "json"
+framing.method = "newline_delimited"
+
 # Alternative to the socket source above: replace [sources.owl_socket] with
 # this file source and change the owl_normalize input to ["owl_file"].
 # [sources.owl_file]
