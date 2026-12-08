@@ -23,7 +23,7 @@ mod web;
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;
 
-pub use config::Config;
+pub use config::{Cli, Config};
 
 use config::TlsMode;
 use events::EventLogger;

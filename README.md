@@ -215,7 +215,8 @@ payload and its SHA-256 are included in structured events, while legacy events
 include the payload in `detail`. Treat these events as untrusted, potentially
 sensitive input when setting log retention or forwarding rules. Random ports
 are not published by the Docker or Compose examples; publish the selected ports
-through the host firewall or container configuration separately.
+through the host firewall or container configuration separately. The sample
+`vector.toml` routes `port_connect` and `port_data` events to a daily JSONL file.
 
 ### ClickHouse
 
@@ -233,7 +234,8 @@ transform and sink, then configure the endpoint for your ClickHouse server.
 The transform encodes decoded form fields as JSON text for the table's `form`
 column; the schema also keeps both normalized headers and the original ordered
 header list, with IPv6 source addresses available in the materialized
-`src_ip_v6` column.
+`src_ip_v6` column. The `owl.port_data` view selects captured random-port data
+and its connection metadata from `owl.events`.
 
 ## Docker
 

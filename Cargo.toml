@@ -7,6 +7,7 @@ readme = "README.md"
 description = "Multi-service Linux honeypot with simulated SSH, MariaDB, HTTP, HTTPS, IMAP, IMAPS, SMTP, SMTPS and submission"
 
 [dependencies]
+clap = { version = "4", features = ["derive"] }
 env_logger = "0.11"
 httpdate = "1"
 log = "0.4"

@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
-use owl::Config;
+use clap::Parser;
+use owl::{Cli, Config};
 
 #[tokio::main]
 async fn main() {
+    let cli = Cli::parse();
     env_logger::init();
-    let config = match Config::parse_args(std::env::args()) {
+    let config = match Config::from_cli(cli) {
         Ok(config) => config,
         Err(error) => {
             eprintln!("{error}");

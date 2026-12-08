@@ -109,12 +109,32 @@ ALTER TABLE owl.events
 -- Upgrade path for random-port capture events.
 ALTER TABLE owl.events
     ADD COLUMN IF NOT EXISTS port UInt16,
+    ADD COLUMN IF NOT EXISTS protocol LowCardinality(String),
     ADD COLUMN IF NOT EXISTS service_name String,
     ADD COLUMN IF NOT EXISTS bytes_received UInt64,
     ADD COLUMN IF NOT EXISTS duration_ms UInt64,
     ADD COLUMN IF NOT EXISTS data String,
     ADD COLUMN IF NOT EXISTS data_base64 String,
-    ADD COLUMN IF NOT EXISTS data_sha256 String;
+    ADD COLUMN IF NOT EXISTS data_sha256 String,
+    ADD COLUMN IF NOT EXISTS truncated Nullable(Bool);
+
+CREATE VIEW IF NOT EXISTS owl.port_data AS
+SELECT
+    timestamp,
+    host,
+    src_ip,
+    src_port,
+    port,
+    protocol,
+    service_name,
+    bytes_received,
+    duration_ms,
+    data,
+    data_base64,
+    data_sha256,
+    truncated
+FROM owl.events
+WHERE service = 'port' AND event_type = 'port_data';
 
 -- Optional retention policy; uncomment and choose an appropriate duration.
 -- ALTER TABLE owl.events MODIFY TTL timestamp + INTERVAL 90 DAY;
