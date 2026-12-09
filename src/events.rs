@@ -106,7 +106,15 @@ impl EventLogger {
         fields: Map<String, Value>,
     ) {
         let sightings = match &self.token_scanner {
-            Some(store) if !matches!(kind, "http_injection_triggered" | "injection_token_seen") => {
+            Some(store)
+                if !matches!(
+                    kind,
+                    "http_injection_triggered"
+                        | "ssh_injection_triggered"
+                        | "ssh_injection_served"
+                        | "injection_token_seen"
+                ) =>
+            {
                 store.scan(detail, &fields)
             }
             _ => Vec::new(),

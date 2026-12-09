@@ -1,5 +1,6 @@
 use crate::config::WebServer;
 use crate::events::EventLogger;
+use crate::injection::Injector;
 use crate::persona;
 use crate::shell::Shell;
 use russh::keys::HashAlg;
@@ -8,21 +9,45 @@ use russh::{Channel, ChannelId};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct SshServer {
     events: EventLogger,
     hostname: String,
     web_server: WebServer,
+    injection: Option<Arc<Injector>>,
 }
 
 impl SshServer {
-    pub fn new(events: EventLogger, hostname: String, web_server: WebServer) -> Self {
+    pub fn new(
+        events: EventLogger,
+        hostname: String,
+        web_server: WebServer,
+        injection: Option<Arc<Injector>>,
+    ) -> Self {
         Self {
             events,
             hostname,
             web_server,
+            injection,
         }
+    }
+}
+
+/// A shell for a new channel, with prompt-injection canaries when enabled and
+/// the peer address is known.
+fn new_shell(
+    username: Option<&str>,
+    hostname: &str,
+    web_server: WebServer,
+    injection: Option<&Arc<Injector>>,
+    peer: Option<SocketAddr>,
+) -> Shell {
+    let shell = Shell::new_with_web_server(username.unwrap_or("ubuntu"), hostname, web_server);
+    match (injection, peer) {
+        (Some(injector), Some(peer)) => shell.with_injection(injector.clone(), peer),
+        _ => shell,
     }
 }
 
@@ -31,6 +56,8 @@ pub struct SshSession {
     peer: String,
     hostname: String,
     web_server: WebServer,
+    injection: Option<Arc<Injector>>,
+    peer_address: Option<SocketAddr>,
     username: Option<String>,
     password_attempts: usize,
     shells: HashMap<ChannelId, Shell>,
@@ -38,13 +65,23 @@ pub struct SshSession {
 }
 
 impl SshSession {
-    fn new(events: EventLogger, peer: String, hostname: String, web_server: WebServer) -> Self {
+    fn new(
+        events: EventLogger,
+        peer_address: Option<SocketAddr>,
+        hostname: String,
+        web_server: WebServer,
+        injection: Option<Arc<Injector>>,
+    ) -> Self {
+        let peer =
+            peer_address.map_or_else(|| "unknown".to_string(), |address| address.to_string());
         events.record("ssh_connect", &peer, None, None);
         Self {
             events,
             peer,
             hostname,
             web_server,
+            injection,
+            peer_address,
             username: None,
             password_attempts: 0,
             shells: HashMap::new(),
@@ -53,9 +90,14 @@ impl SshSession {
     }
 
     fn ensure_shell(&mut self, channel: ChannelId) -> &mut Shell {
-        let username = self.username.as_deref().unwrap_or("ubuntu");
         self.shells.entry(channel).or_insert_with(|| {
-            Shell::new_with_web_server(username, self.hostname.clone(), self.web_server)
+            new_shell(
+                self.username.as_deref(),
+                &self.hostname,
+                self.web_server,
+                self.injection.as_ref(),
+                self.peer_address,
+            )
         })
     }
 
@@ -70,15 +112,29 @@ impl SshSession {
     fn record_executed_commands(&mut self, channel: ChannelId, mode: &str) {
         let commands = self.ensure_shell(channel).take_executed();
         for command in commands {
-            let fields = Map::from_iter([
+            let mut fields = Map::from_iter([
                 ("command".to_string(), Value::String(command.line.clone())),
                 ("command_mode".to_string(), Value::String(mode.to_string())),
                 ("cwd".to_string(), Value::String(command.cwd)),
                 ("exit_status".to_string(), Value::from(command.status)),
                 ("channel".to_string(), Value::String(format!("{channel:?}"))),
             ]);
+            // A line whose output carried a payload records it, like an
+            // http_request does. Only the first is recorded on the event.
+            if let Some(injected) = command.injected.first() {
+                fields.extend(injected.fields());
+            }
+            // A run of the prompt-injection command replaces ssh_command, as
+            // http_injection_triggered replaces http_request.
+            let kind = match command.injection_hit {
+                Some(hit) => {
+                    fields.extend(hit);
+                    "ssh_injection_triggered"
+                }
+                None => "ssh_command",
+            };
             self.events.record_with(
-                "ssh_command",
+                kind,
                 &self.peer,
                 self.username.as_deref(),
                 Some(&command.line),
@@ -111,9 +167,10 @@ impl Server for SshServer {
     fn new_client(&mut self, peer: Option<SocketAddr>) -> Self::Handler {
         SshSession::new(
             self.events.clone(),
-            peer.map_or_else(|| "unknown".to_string(), |address| address.to_string()),
+            peer,
             self.hostname.clone(),
             self.web_server,
+            self.injection.clone(),
         )
     }
 
@@ -186,10 +243,12 @@ impl Handler for SshSession {
     ) -> Result<(), Self::Error> {
         self.shells.insert(
             channel.id(),
-            Shell::new_with_web_server(
-                self.username.as_deref().unwrap_or("ubuntu"),
+            new_shell(
+                self.username.as_deref(),
                 &self.hostname,
                 self.web_server,
+                self.injection.as_ref(),
+                self.peer_address,
             ),
         );
         let _ = reply.accept().await;
@@ -216,7 +275,17 @@ impl Handler for SshSession {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let greeting = self.ensure_shell(channel).greeting();
+        let shell = self.ensure_shell(channel);
+        let greeting = shell.greeting();
+        if let Some(injected) = shell.take_motd_injection() {
+            self.events.record_with(
+                "ssh_injection_served",
+                &self.peer,
+                self.username.as_deref(),
+                None,
+                Map::from_iter(injected.fields()),
+            );
+        }
         session.channel_success(channel)?;
         session.data(channel, greeting.into_bytes())?;
         Ok(())

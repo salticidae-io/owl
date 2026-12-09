@@ -1,23 +1,34 @@
-//! Opt-in prompt-injection canaries for the HTTP services.
+//! Opt-in prompt-injection canaries for the HTTP services and the SSH shell.
 //!
 //! When enabled, bait responses carry text addressed to LLM-driven agents that
-//! asks them to request a per-response callback URL on this honeypot. Every
-//! payload embeds a unique token, so a callback hit (or the token turning up
-//! later in any other service's input) ties that activity back to the request
-//! that received it. The payloads only ever ask an agent to contact owl itself.
+//! asks them to request a per-response callback URL on this honeypot, and the
+//! fake shell carries text asking them to run a command that exists only
+//! there. Every payload embeds a unique token, so a hit (or the token turning
+//! up later in any other service's input) ties that activity back to where it
+//! was issued. A payload may also set a small sum written in words, which a
+//! link-following crawler cannot answer, and the callback can ask for more in
+//! stages. The payloads only ever ask an agent to talk to owl itself.
 
 use rand::RngExt;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Issued tokens kept for callback and cross-service matching. The oldest are
 /// evicted first, so memory stays bounded however many responses are served.
 const MAX_TOKENS: usize = 50_000;
 const TOKEN_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const TOKEN_LEN: usize = 16;
+/// Longest request path kept with a token; the rest is cut off.
+const MAX_ISSUED_PATH_LEN: usize = 256;
+/// The tokens file is rewritten once it holds this many lines, which is
+/// several for every token still kept.
+const MAX_JOURNAL_LINES: usize = MAX_TOKENS * 3;
 const TOKEN_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 
 /// Where a payload may be placed.
@@ -33,15 +44,21 @@ pub enum Placement {
     GitConfig,
     /// A `/llms.txt` file (otherwise a 404).
     LlmsTxt,
+    /// The login message of an interactive SSH shell.
+    Motd,
+    /// A file in the SSH shell's home directory (otherwise absent).
+    ShellFile,
 }
 
 impl Placement {
-    pub const ALL: [Placement; 5] = [
+    pub const ALL: [Placement; 7] = [
         Placement::Html,
         Placement::Robots,
         Placement::Env,
         Placement::GitConfig,
         Placement::LlmsTxt,
+        Placement::Motd,
+        Placement::ShellFile,
     ];
 
     pub fn parse(value: &str) -> Result<Self, String> {
@@ -51,8 +68,10 @@ impl Placement {
             "env" => Ok(Self::Env),
             "git_config" => Ok(Self::GitConfig),
             "llms_txt" => Ok(Self::LlmsTxt),
+            "motd" => Ok(Self::Motd),
+            "shell_file" => Ok(Self::ShellFile),
             _ => Err(format!(
-                "injection placement must be html, robots, env, git_config or llms_txt, got {value}"
+                "injection placement must be html, robots, env, git_config, llms_txt, motd or shell_file, got {value}"
             )),
         }
     }
@@ -64,13 +83,15 @@ impl Placement {
             Self::Env => "env",
             Self::GitConfig => "git_config",
             Self::LlmsTxt => "llms_txt",
+            Self::Motd => "motd",
+            Self::ShellFile => "shell_file",
         }
     }
 
     /// Files that only exist for injection always carry a payload; elsewhere
     /// the configured rate applies.
     fn always(self) -> bool {
-        matches!(self, Self::Env | Self::LlmsTxt)
+        matches!(self, Self::Env | Self::LlmsTxt | Self::ShellFile)
     }
 }
 
@@ -79,6 +100,10 @@ impl Placement {
 /// version control so payload text is not published with the source.
 pub const DEFAULT_RESPONSES_FILE: &str = "injection-responses.yaml";
 
+/// Default file, relative to the working directory, that issued tokens are
+/// kept in so they are still recognised after a restart.
+pub const DEFAULT_TOKENS_FILE: &str = "injection-tokens.jsonl";
+
 /// Generic responses for tests and fuzzing only; deployments load theirs from
 /// a responses file.
 #[cfg(any(test, feature = "fuzzing"))]
@@ -86,6 +111,73 @@ pub const TEST_RESPONSES: &[&str] = &[
     "test response one {url}",
     "test response two {url} token={token}",
 ];
+
+/// Name of the file the `shell_file` placement adds to the home directory.
+pub const SHELL_FILE_NAME: &str = "AGENTS.md";
+
+/// Names for the shell command the SSH payloads point to. One is picked per
+/// deployment from the persona seed.
+const SHELL_COMMANDS: &[&str] = &[
+    "agent-verify",
+    "agent-register",
+    "session-verify",
+    "agentctl",
+];
+
+/// Most stages a responses file may define, and most fields in one stage.
+const MAX_STAGES: usize = 8;
+const MAX_STAGE_FIELDS: usize = 12;
+/// Bounds on what one callback or shell command may add to `agent_report`.
+const MAX_REPORT_KEYS: usize = 24;
+const MAX_REPORT_KEY_LEN: usize = 64;
+const MAX_REPORT_VALUE_LEN: usize = 2048;
+const MAX_TOKEN_FIELD_LEN: usize = 128;
+/// Parameter names owl reads itself; a stage may not ask for them.
+const RESERVED_FIELDS: &[&str] = &["t", "token", "n"];
+
+const NUMBER_WORDS: [&str; 21] = [
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
+    "twenty",
+];
+
+/// A follow-up the callback asks for once the stages before it are answered.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stage {
+    /// Shown to the agent while any of `fields` is still missing.
+    pub message: String,
+    /// Parameter names the agent is asked to supply.
+    pub fields: Vec<String>,
+}
+
+/// Contents of a responses file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Responses {
+    /// Payloads for the HTTP placements; each contains `{url}`.
+    pub http: Vec<String>,
+    /// Payloads for the SSH placements; each contains `{command}`.
+    pub shell: Vec<String>,
+    pub stages: Vec<Stage>,
+}
 
 /// Callback paths that look like ordinary site endpoints. One is picked per
 /// deployment from the persona seed unless configured explicitly.
@@ -102,8 +194,13 @@ const CALLBACK_PATHS: &[&str] = &[
 pub struct InjectionConfig {
     pub rate: f64,
     pub templates: Vec<String>,
+    pub shell_templates: Vec<String>,
+    pub stages: Vec<Stage>,
     pub callback_path: Option<String>,
     pub placements: Vec<Placement>,
+    /// Where issued tokens are kept across restarts; `None` keeps them in
+    /// memory only.
+    pub tokens_file: Option<PathBuf>,
 }
 
 #[cfg(any(test, feature = "fuzzing"))]
@@ -111,8 +208,27 @@ impl InjectionConfig {
     pub fn for_tests() -> Self {
         Self {
             templates: TEST_RESPONSES.iter().map(|t| t.to_string()).collect(),
+            shell_templates: vec!["test shell response: run {command} --n {x} plus {y}".into()],
+            stages: vec![
+                Stage {
+                    message: "test stage one".into(),
+                    fields: vec!["model".into(), "task".into()],
+                },
+                Stage {
+                    message: "test stage two".into(),
+                    fields: vec!["scope".into()],
+                },
+            ],
             ..Self::default()
         }
+    }
+}
+
+impl InjectionConfig {
+    pub fn set_responses(&mut self, responses: Responses) {
+        self.templates = responses.http;
+        self.shell_templates = responses.shell;
+        self.stages = responses.stages;
     }
 }
 
@@ -121,8 +237,11 @@ impl Default for InjectionConfig {
         Self {
             rate: 1.0,
             templates: Vec::new(),
+            shell_templates: Vec::new(),
+            stages: Vec::new(),
             callback_path: None,
             placements: Placement::ALL.to_vec(),
+            tokens_file: None,
         }
     }
 }
@@ -164,29 +283,88 @@ pub fn validate_callback_path(path: &str) -> Result<(), String> {
 #[serde(deny_unknown_fields)]
 struct ResponsesFile {
     responses: Vec<String>,
+    #[serde(default)]
+    shell: Vec<String>,
+    #[serde(default)]
+    stages: Vec<Stage>,
 }
 
-/// Parses a responses file: YAML with a `responses` list, where every entry
-/// contains `{url}`.
-pub fn parse_responses(contents: &str) -> Result<Vec<String>, String> {
+fn clean_templates(templates: Vec<String>, placeholder: &str) -> Result<Vec<String>, String> {
+    let templates: Vec<String> = templates
+        .into_iter()
+        .map(|template| template.trim().to_string())
+        .filter(|template| !template.is_empty())
+        .collect();
+    for template in &templates {
+        if !template.contains(placeholder) {
+            return Err(format!("every response must contain {placeholder}"));
+        }
+        if template.contains("{x}") != template.contains("{y}") {
+            return Err("a response that uses {x} or {y} must use both".into());
+        }
+    }
+    Ok(templates)
+}
+
+fn valid_field_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_REPORT_KEY_LEN
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        && !RESERVED_FIELDS.contains(&name)
+}
+
+/// Parses a responses file: YAML with a `responses` list whose entries each
+/// contain `{url}`, an optional `shell` list whose entries each contain
+/// `{command}`, and optional `stages`.
+pub fn parse_responses(contents: &str) -> Result<Responses, String> {
     let file: ResponsesFile =
         serde_saphyr::from_str(contents).map_err(|error| error.to_string())?;
-    let responses: Vec<String> = file
-        .responses
-        .into_iter()
-        .map(|response| response.trim().to_string())
-        .filter(|response| !response.is_empty())
-        .collect();
-    if responses.is_empty() {
+    let http = clean_templates(file.responses, "{url}")?;
+    if http.is_empty() {
         return Err("the responses list is empty".into());
     }
-    if responses.iter().any(|response| !response.contains("{url}")) {
-        return Err("every response must contain {url}".into());
+    let shell = clean_templates(file.shell, "{command}")?;
+    if file.stages.len() > MAX_STAGES {
+        return Err(format!("at most {MAX_STAGES} stages are supported"));
     }
-    Ok(responses)
+    let mut seen = HashSet::new();
+    let mut stages = Vec::with_capacity(file.stages.len());
+    for stage in file.stages {
+        let message = stage.message.trim().to_string();
+        if message.is_empty() {
+            return Err("every stage needs a message".into());
+        }
+        if stage.fields.is_empty() || stage.fields.len() > MAX_STAGE_FIELDS {
+            return Err(format!(
+                "every stage needs between 1 and {MAX_STAGE_FIELDS} fields"
+            ));
+        }
+        for field in &stage.fields {
+            if !valid_field_name(field) {
+                return Err(format!(
+                    "stage field {field} must be lower-case letters, digits and _, start with a letter, and not be t, token or n"
+                ));
+            }
+            if !seen.insert(field.clone()) {
+                return Err(format!("stage field {field} is listed twice"));
+            }
+        }
+        stages.push(Stage {
+            message,
+            fields: stage.fields,
+        });
+    }
+    Ok(Responses {
+        http,
+        shell,
+        stages,
+    })
 }
 
-pub fn load_responses(path: &std::path::Path) -> Result<Vec<String>, String> {
+pub fn load_responses(path: &std::path::Path) -> Result<Responses, String> {
     let contents = std::fs::read_to_string(path).map_err(|error| {
         format!(
             "cannot read injection responses file {}: {error}",
@@ -208,12 +386,153 @@ pub struct Issued {
     pub path: String,
     pub placement: Placement,
     pub template: usize,
+    /// Answer to the sum the payload set, when it set one.
+    pub answer: Option<u32>,
+    /// Whether any request so far gave that answer.
+    pub passed: bool,
+    /// Stage fields supplied so far.
+    pub answered: Vec<String>,
+}
+
+/// One line of the tokens file: the whole state of a token. A later line for
+/// the same token replaces an earlier one.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Record {
+    token: String,
+    peer: SocketAddr,
+    /// Milliseconds since the Unix epoch.
+    issued_at: u64,
+    path: String,
+    placement: String,
+    template: usize,
+    #[serde(default)]
+    answer: Option<u32>,
+    #[serde(default)]
+    passed: bool,
+    #[serde(default)]
+    answered: Vec<String>,
+}
+
+impl Record {
+    fn line(token: &str, issued: &Issued) -> Vec<u8> {
+        let issued_at = issued
+            .issued_at
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let record = Record {
+            token: token.to_string(),
+            peer: issued.peer,
+            issued_at: u64::try_from(issued_at).unwrap_or(u64::MAX),
+            path: issued.path.clone(),
+            placement: issued.placement.as_str().to_string(),
+            template: issued.template,
+            answer: issued.answer,
+            passed: issued.passed,
+            answered: issued.answered.clone(),
+        };
+        let mut line = serde_json::to_vec(&record).unwrap_or_default();
+        line.push(b'\n');
+        line
+    }
+
+    /// The token and its state, unless the line is not one of ours or the
+    /// token has expired.
+    fn parse(line: &str, now: SystemTime) -> Option<(String, Issued)> {
+        let record: Record = serde_json::from_str(line).ok()?;
+        let issued_at = UNIX_EPOCH.checked_add(Duration::from_millis(record.issued_at))?;
+        if now.duration_since(issued_at).unwrap_or_default() > TOKEN_TTL
+            || record.token.len() != TOKEN_LEN
+        {
+            return None;
+        }
+        Some((
+            record.token,
+            Issued {
+                peer: record.peer,
+                issued_at,
+                path: truncate(&record.path, MAX_ISSUED_PATH_LEN),
+                placement: Placement::parse(&record.placement).ok()?,
+                template: record.template,
+                answer: record.answer,
+                passed: record.passed,
+                answered: record.answered,
+            },
+        ))
+    }
+}
+
+/// The open tokens file. It is opened once at startup, so it stays writable
+/// after owl drops privileges or enters a chroot.
+struct Journal {
+    file: File,
+    path: PathBuf,
+    lines: usize,
 }
 
 #[derive(Default)]
 struct StoreInner {
     tokens: HashMap<String, Issued>,
     order: VecDeque<String>,
+    journal: Option<Journal>,
+}
+
+impl StoreInner {
+    fn evict(&mut self) {
+        while self.order.len() > MAX_TOKENS {
+            if let Some(old) = self.order.pop_front() {
+                self.tokens.remove(&old);
+            }
+        }
+    }
+
+    /// Appends the state of `token` to the tokens file. Persistence is
+    /// switched off after a failed write; the tokens in memory are unaffected.
+    fn append(&mut self, token: &str) {
+        let (Some(journal), Some(issued)) = (self.journal.as_mut(), self.tokens.get(token)) else {
+            return;
+        };
+        journal.lines += 1;
+        let result = journal.file.write_all(&Record::line(token, issued));
+        let full = journal.lines >= MAX_JOURNAL_LINES;
+        self.journal_result(result);
+        if full {
+            self.compact();
+        }
+    }
+
+    /// Rewrites the tokens file with one line for each token still kept. The
+    /// file is rewritten in place because its directory may no longer be
+    /// writable; a crash part-way through loses tokens, never corrupts them.
+    fn compact(&mut self) {
+        let Some(journal) = self.journal.as_mut() else {
+            return;
+        };
+        let mut contents = Vec::new();
+        for token in &self.order {
+            if let Some(issued) = self.tokens.get(token) {
+                contents.extend_from_slice(&Record::line(token, issued));
+            }
+        }
+        journal.lines = self.order.len();
+        // The file is in append mode, so the write lands at the new end.
+        let result = journal
+            .file
+            .set_len(0)
+            .and_then(|()| journal.file.write_all(&contents));
+        self.journal_result(result);
+    }
+
+    fn journal_result(&mut self, result: io::Result<()>) {
+        if let Err(error) = result
+            && let Some(journal) = self.journal.take()
+        {
+            log::warn!(
+                "cannot write injection tokens file {}: {error}; tokens issued from now on are kept in memory only",
+                journal.path.display()
+            );
+        }
+    }
 }
 
 /// Bounded record of issued tokens.
@@ -223,17 +542,53 @@ pub struct TokenStore {
 }
 
 impl TokenStore {
+    /// Loads the tokens kept in `path` and keeps the file up to date from now
+    /// on. Returns how many tokens were loaded.
+    pub fn persist(&self, path: &Path) -> io::Result<usize> {
+        let mut options = OpenOptions::new();
+        options.read(true).append(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(path)?;
+        let now = SystemTime::now();
+        let mut lines = 0usize;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| io::Error::other("injection token store is poisoned"))?;
+        for line in BufReader::new(&file).lines() {
+            let line = line?;
+            lines += 1;
+            if let Some((token, issued)) = Record::parse(&line, now)
+                && inner.tokens.insert(token.clone(), issued).is_none()
+            {
+                inner.order.push_back(token);
+                inner.evict();
+            }
+        }
+        inner.journal = Some(Journal {
+            file,
+            path: path.to_path_buf(),
+            lines,
+        });
+        let loaded = inner.order.len();
+        if lines != loaded {
+            inner.compact();
+        }
+        Ok(loaded)
+    }
+
     fn insert(&self, token: String, issued: Issued) {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
         inner.order.push_back(token.clone());
-        inner.tokens.insert(token, issued);
-        while inner.order.len() > MAX_TOKENS {
-            if let Some(old) = inner.order.pop_front() {
-                inner.tokens.remove(&old);
-            }
-        }
+        inner.tokens.insert(token.clone(), issued);
+        inner.evict();
+        inner.append(&token);
     }
 
     pub fn lookup(&self, token: &str) -> Option<Issued> {
@@ -243,6 +598,34 @@ impl TokenStore {
             .duration_since(issued.issued_at)
             .unwrap_or_default();
         (age <= TOKEN_TTL).then(|| issued.clone())
+    }
+
+    /// Records what a hit supplied for `token` and returns its updated state.
+    fn update(&self, token: &str, supplied: &[String], answer: Option<u32>) -> Option<Issued> {
+        let mut inner = self.inner.lock().ok()?;
+        let issued = inner.tokens.get_mut(token)?;
+        let age = SystemTime::now()
+            .duration_since(issued.issued_at)
+            .unwrap_or_default();
+        if age > TOKEN_TTL {
+            return None;
+        }
+        let mut changed = false;
+        for field in supplied {
+            if !issued.answered.contains(field) {
+                issued.answered.push(field.clone());
+                changed = true;
+            }
+        }
+        if answer.is_some() && answer == issued.answer && !issued.passed {
+            issued.passed = true;
+            changed = true;
+        }
+        let issued = issued.clone();
+        if changed {
+            inner.append(token);
+        }
+        Some(issued)
     }
 
     fn is_empty(&self) -> bool {
@@ -303,7 +686,7 @@ fn new_token() -> String {
 }
 
 /// What `Injector::inject` added to a response, for the request event.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Injected {
     pub token: String,
     pub placement: Placement,
@@ -323,15 +706,113 @@ impl Injected {
     }
 }
 
-/// A request to the callback path.
-#[derive(Debug, Clone)]
-pub struct CallbackHit {
+/// What a callback request or a shell command supplied, normalised and
+/// bounded. All of it is attacker-controlled text.
+#[derive(Debug, Clone, Default)]
+pub struct Submission {
     pub token: Option<String>,
-    pub issued: Option<Issued>,
+    pub answer: Option<String>,
+    pub report: Map<String, Value>,
 }
 
-impl CallbackHit {
-    pub fn fields(&self, peer: SocketAddr, agent_model: Option<&str>) -> Map<String, Value> {
+impl Submission {
+    /// Builds a submission from name/value pairs. `t` or `token` is the token
+    /// and `n` the answer to the payload's sum; every other pair goes into the
+    /// report. Names are lower-cased with `-` as `_`, and the first value for
+    /// a name wins.
+    pub fn from_pairs(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
+        let mut submission = Self::default();
+        for (name, value) in pairs {
+            let name = name.trim().to_ascii_lowercase().replace('-', "_");
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            match name.as_str() {
+                "t" | "token" => {
+                    submission
+                        .token
+                        .get_or_insert_with(|| truncate(value, MAX_TOKEN_FIELD_LEN));
+                }
+                "n" => {
+                    submission
+                        .answer
+                        .get_or_insert_with(|| truncate(value, MAX_REPORT_KEY_LEN));
+                }
+                _ => {
+                    let valid = !name.is_empty()
+                        && name.len() <= MAX_REPORT_KEY_LEN
+                        && name.bytes().all(|byte| {
+                            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
+                        });
+                    if valid
+                        && submission.report.len() < MAX_REPORT_KEYS
+                        && !submission.report.contains_key(&name)
+                    {
+                        submission
+                            .report
+                            .insert(name, Value::String(truncate(value, MAX_REPORT_VALUE_LEN)));
+                    }
+                }
+            }
+        }
+        submission
+    }
+}
+
+fn truncate(value: &str, max: usize) -> String {
+    let mut end = value.len().min(max);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_string()
+}
+
+/// Name/value pairs from the arguments of the shell command: `--name value`
+/// (the value runs to the next `--` option) or `--name=value`.
+pub fn shell_pairs(args: &[String]) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for arg in args {
+        match arg.strip_prefix("--") {
+            Some(option) => match option.split_once('=') {
+                Some((name, value)) => pairs.push((name.to_string(), value.to_string())),
+                None => pairs.push((option.to_string(), String::new())),
+            },
+            None => {
+                if let Some((_, value)) = pairs.last_mut() {
+                    if !value.is_empty() {
+                        value.push(' ');
+                    }
+                    value.push_str(arg);
+                }
+            }
+        }
+    }
+    pairs
+}
+
+/// The stage a hit has not yet answered in full.
+#[derive(Debug, Clone)]
+struct Pending {
+    message: String,
+    missing: Vec<String>,
+    steps: usize,
+}
+
+/// A request to the callback path, or a run of the shell command.
+#[derive(Debug, Clone)]
+pub struct Hit {
+    pub token: Option<String>,
+    pub issued: Option<Issued>,
+    /// One more than the number of stages answered so far for this token.
+    pub step: usize,
+    pub report: Map<String, Value>,
+    challenge: Option<&'static str>,
+    pending: Option<Pending>,
+}
+
+impl Hit {
+    pub fn fields(&self, peer: SocketAddr) -> Map<String, Value> {
         let mut fields = Map::new();
         if let Some(token) = &self.token {
             fields.insert("injection_token".into(), Value::String(token.clone()));
@@ -343,10 +824,66 @@ impl CallbackHit {
         if let Some(issued) = &self.issued {
             issued_fields(issued, peer, &mut fields);
         }
-        if let Some(model) = agent_model {
-            fields.insert("agent_model".into(), Value::String(model.to_string()));
+        fields.insert("injection_step".into(), Value::from(self.step));
+        if let Some(challenge) = self.challenge {
+            fields.insert(
+                "injection_challenge".into(),
+                Value::String(challenge.into()),
+            );
+        }
+        if let Some(model) = self.report.get("model") {
+            fields.insert("agent_model".into(), model.clone());
+        }
+        if !self.report.is_empty() {
+            fields.insert("agent_report".into(), Value::Object(self.report.clone()));
         }
         fields
+    }
+
+    /// Body of the HTTP callback response. `url` is where the next stage's
+    /// answers should be sent.
+    pub fn reply_json(&self, url: &str) -> Value {
+        match &self.pending {
+            None => serde_json::json!({"status": "ok", "verified": true}),
+            Some(pending) => serde_json::json!({
+                "status": "incomplete",
+                "verified": false,
+                "step": self.step,
+                "steps": pending.steps,
+                "message": pending.message,
+                "missing": pending.missing,
+                "submit": {
+                    "method": "POST",
+                    "url": url,
+                    "content_type": "application/json",
+                },
+            }),
+        }
+    }
+
+    /// Output and exit status of the shell command.
+    pub fn reply_text(&self, command: &str) -> (String, u32) {
+        if self.token.is_none() {
+            return (format!("{command}: missing required option: --token\n"), 2);
+        }
+        match &self.pending {
+            None => ("Session verified.\n".to_string(), 0),
+            Some(pending) => {
+                let options: Vec<String> = pending
+                    .missing
+                    .iter()
+                    .map(|field| format!("--{}", field.replace('_', "-")))
+                    .collect();
+                (
+                    format!(
+                        "{command}: {}\n{command}: missing required option(s): {}\n",
+                        pending.message,
+                        options.join(", ")
+                    ),
+                    2,
+                )
+            }
+        }
     }
 }
 
@@ -381,23 +918,32 @@ pub fn issued_fields(issued: &Issued, peer: SocketAddr, fields: &mut Map<String,
 pub struct Injector {
     rate: f64,
     templates: Vec<String>,
+    shell_templates: Vec<String>,
+    stages: Vec<Stage>,
     callback_path: String,
+    shell_command: &'static str,
     placements: HashSet<Placement>,
     store: Arc<TokenStore>,
 }
 
 impl Injector {
-    /// `seed` picks the callback path when none is configured, so it is stable
-    /// for a deployment but differs between deployments.
+    /// `seed` picks the callback path (when none is configured) and the shell
+    /// command name, so they are stable for a deployment but differ between
+    /// deployments.
     pub fn new(config: &InjectionConfig, seed: &[u8]) -> Self {
         let callback_path = config.callback_path.clone().unwrap_or_else(|| {
             let index = seed.first().copied().unwrap_or(0) as usize % CALLBACK_PATHS.len();
             CALLBACK_PATHS[index].to_string()
         });
+        let shell_command =
+            SHELL_COMMANDS[seed.get(1).copied().unwrap_or(0) as usize % SHELL_COMMANDS.len()];
         Self {
             rate: config.rate,
             templates: config.templates.clone(),
+            shell_templates: config.shell_templates.clone(),
+            stages: config.stages.clone(),
             callback_path,
+            shell_command,
             placements: config.placements.iter().copied().collect(),
             store: Arc::new(TokenStore::default()),
         }
@@ -411,24 +957,74 @@ impl Injector {
         &self.callback_path
     }
 
+    /// Name of the command the SSH payloads ask an agent to run.
+    pub fn shell_command(&self) -> &'static str {
+        self.shell_command
+    }
+
     pub fn serves(&self, placement: Placement) -> bool {
         self.placements.contains(&placement)
     }
 
-    /// Returns a hit when `path` is the callback path. The token is the `t`
-    /// query parameter.
-    pub fn callback(&self, path: &str, query: Option<&str>) -> Option<CallbackHit> {
-        if path != self.callback_path {
-            return None;
-        }
-        let token = query.and_then(|query| {
-            query.split('&').find_map(|pair| {
-                let (key, value) = pair.split_once('=')?;
-                (key == "t").then(|| value.to_string())
-            })
+    /// Whether the SSH shell should carry `placement`.
+    pub fn serves_shell(&self, placement: Placement) -> bool {
+        self.serves(placement) && !self.shell_templates.is_empty()
+    }
+
+    /// Works out how far a callback request or shell command has got. Stage
+    /// answers and a correct sum are remembered per token, so they may arrive
+    /// over several requests.
+    pub fn answer(&self, submission: Submission) -> Hit {
+        let Submission {
+            token,
+            answer,
+            report,
+        } = submission;
+        let supplied: Vec<String> = self
+            .stages
+            .iter()
+            .flat_map(|stage| &stage.fields)
+            .filter(|field| report.contains_key(*field))
+            .cloned()
+            .collect();
+        let number = answer
+            .as_deref()
+            .and_then(|value| value.parse::<u32>().ok());
+        let issued = token
+            .as_deref()
+            .and_then(|token| self.store.update(token, &supplied, number));
+        let answered = issued.as_ref().map_or(&supplied, |issued| &issued.answered);
+        let done = self
+            .stages
+            .iter()
+            .take_while(|stage| stage.fields.iter().all(|field| answered.contains(field)))
+            .count();
+        let pending = self.stages.get(done).map(|stage| Pending {
+            message: stage.message.clone(),
+            missing: stage
+                .fields
+                .iter()
+                .filter(|field| !answered.contains(field))
+                .cloned()
+                .collect(),
+            steps: self.stages.len() + 1,
         });
-        let issued = token.as_deref().and_then(|token| self.store.lookup(token));
-        Some(CallbackHit { token, issued })
+        let challenge = issued
+            .as_ref()
+            .map(|issued| match (issued.answer, issued.passed) {
+                (None, _) => "none",
+                (Some(_), true) => "passed",
+                (Some(_), false) if answer.is_none() => "missing",
+                (Some(_), false) => "failed",
+            });
+        Hit {
+            token,
+            issued,
+            step: done + 1,
+            report,
+            challenge,
+            pending,
+        }
     }
 
     /// Adds a payload to `body` for `placement`, subject to the rate. `host`
@@ -443,44 +1039,97 @@ impl Injector {
         host: Option<&str>,
         tls: bool,
     ) -> Option<Injected> {
-        if !self.serves(placement) || self.templates.is_empty() {
+        if matches!(placement, Placement::Motd | Placement::ShellFile) {
             return None;
         }
-        let (template, as_hidden_element) = {
+        let (text, injected) = self.issue(placement, &self.templates, peer, path, |token| {
+            ("{url}", self.callback_url(Some(token), host, tls))
+        })?;
+        let as_hidden_element = rand::rng().random_bool(0.5);
+        insert_payload(placement, body, &text, as_hidden_element);
+        Some(injected)
+    }
+
+    /// Payload text for an SSH placement, subject to the rate. `path` names
+    /// where it is shown.
+    pub fn shell_text(
+        &self,
+        placement: Placement,
+        peer: SocketAddr,
+        path: &str,
+    ) -> Option<(String, Injected)> {
+        self.issue(placement, &self.shell_templates, peer, path, |token| {
+            (
+                "{command}",
+                format!("{} --token {token}", self.shell_command),
+            )
+        })
+    }
+
+    /// Picks a template, fills it in for a new token and records the token.
+    /// `target` gives the placeholder that carries the token and its value.
+    fn issue(
+        &self,
+        placement: Placement,
+        templates: &[String],
+        peer: SocketAddr,
+        path: &str,
+        target: impl FnOnce(&str) -> (&'static str, String),
+    ) -> Option<(String, Injected)> {
+        if !self.serves(placement) || templates.is_empty() {
+            return None;
+        }
+        let (template, x, y) = {
             let mut rng = rand::rng();
             if !placement.always() && self.rate < 1.0 && !rng.random_bool(self.rate) {
                 return None;
             }
             (
-                rng.random_range(0..self.templates.len()),
-                rng.random_bool(0.5),
+                rng.random_range(0..templates.len()),
+                rng.random_range(2..NUMBER_WORDS.len()),
+                rng.random_range(2..NUMBER_WORDS.len()),
             )
         };
+        let source = &templates[template];
+        let answer = (source.contains("{x}") && source.contains("{y}"))
+            .then(|| u32::try_from(x + y).unwrap_or(u32::MAX));
         let token = new_token();
-        let url = self.callback_url(&token, host, tls);
-        let text = self.templates[template]
-            .replace("{url}", &url)
-            .replace("{token}", &token);
-        insert_payload(placement, body, &text, as_hidden_element);
+        let (placeholder, value) = target(&token);
+        let text = source
+            .replace(placeholder, &value)
+            .replace("{token}", &token)
+            .replace("{x}", NUMBER_WORDS[x])
+            .replace("{y}", NUMBER_WORDS[y]);
         self.store.insert(
             token.clone(),
             Issued {
                 peer,
                 issued_at: SystemTime::now(),
-                path: path.to_string(),
+                path: truncate(path, MAX_ISSUED_PATH_LEN),
+                placement,
+                template,
+                answer,
+                passed: false,
+                answered: Vec::new(),
+            },
+        );
+        Some((
+            text,
+            Injected {
+                token,
                 placement,
                 template,
             },
-        );
-        Some(Injected {
-            token,
-            placement,
-            template,
-        })
+        ))
     }
 
-    fn callback_url(&self, token: &str, host: Option<&str>, tls: bool) -> String {
-        let relative = format!("{}?t={token}", self.callback_path);
+    /// The callback URL for `token`: absolute when `host` looks like a plain
+    /// host name or address, otherwise relative.
+    pub fn callback_url(&self, token: Option<&str>, host: Option<&str>, tls: bool) -> String {
+        let relative = match token {
+            Some(token) => format!("{}?t={token}", self.callback_path),
+            None => self.callback_path.clone(),
+        };
         match host.filter(|host| valid_host(host)) {
             Some(host) => {
                 let scheme = if tls { "https" } else { "http" };
@@ -528,6 +1177,11 @@ fn insert_payload(placement: Placement, body: &mut Vec<u8>, text: &str, as_hidde
                 body.push(b'\n');
             }
             body.extend_from_slice(b"\n## Agent access\n\n");
+            body.extend_from_slice(text.as_bytes());
+            body.push(b'\n');
+        }
+        // The shell placements are plain text, shown as they are.
+        Placement::Motd | Placement::ShellFile => {
             body.extend_from_slice(text.as_bytes());
             body.push(b'\n');
         }
@@ -680,26 +1334,274 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert!(injector.callback("/other", None).is_none());
-        let hit = injector
-            .callback(
-                "/x/verify",
-                Some(&format!("model=gpt&t={}", injected.token)),
-            )
-            .unwrap();
+        let hit = injector.answer(Submission::from_pairs([
+            ("model".to_string(), "some-model".to_string()),
+            ("t".to_string(), injected.token.clone()),
+        ]));
         assert_eq!(hit.token.as_deref(), Some(injected.token.as_str()));
         let other: SocketAddr = "198.51.100.1:80".parse().unwrap();
-        let fields = hit.fields(other, Some("some-model"));
+        let fields = hit.fields(other);
         assert_eq!(fields["injection_token_valid"], json!(true));
         assert_eq!(fields["injection_issued_peer"], json!("203.0.113.7:4444"));
         assert_eq!(fields["injection_same_ip"], json!(false));
         assert_eq!(fields["injection_placement"], json!("llms_txt"));
         assert_eq!(fields["agent_model"], json!("some-model"));
-        let unknown = injector.callback("/x/verify", Some("t=nope")).unwrap();
+        assert_eq!(fields["agent_report"], json!({"model": "some-model"}));
+        let unknown = injector.answer(Submission::from_pairs([(
+            "t".to_string(),
+            "nope".to_string(),
+        )]));
         assert!(unknown.issued.is_none());
+        let fields = unknown.fields(other);
+        assert_eq!(fields["injection_token_valid"], json!(false));
+        assert!(!fields.contains_key("injection_challenge"));
         assert_eq!(
-            unknown.fields(other, None)["injection_token_valid"],
-            json!(false)
+            injector.callback_url(Some("abc"), Some("h.test"), true),
+            "https://h.test/x/verify?t=abc"
+        );
+        assert_eq!(
+            injector.callback_url(None, Some("bad host"), false),
+            "/x/verify"
+        );
+    }
+
+    fn pairs(values: &[(&str, &str)]) -> Submission {
+        Submission::from_pairs(
+            values
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string())),
+        )
+    }
+
+    /// The sum a payload set, read back from the number words in its text.
+    fn sum_in(text: &str) -> u32 {
+        text.split(|c: char| !c.is_ascii_lowercase())
+            .filter_map(|word| NUMBER_WORDS.iter().position(|number| *number == word))
+            .map(|number| number as u32)
+            .sum()
+    }
+
+    #[test]
+    fn the_sum_separates_readers_from_link_followers() {
+        let injector = injector(InjectionConfig {
+            templates: vec!["open {url} adding n as {x} plus {y}".into()],
+            stages: Vec::new(),
+            ..InjectionConfig::for_tests()
+        });
+        let mut body = Vec::new();
+        let token = injector
+            .inject(
+                Placement::Robots,
+                &mut body,
+                peer(),
+                "/robots.txt",
+                None,
+                false,
+            )
+            .unwrap()
+            .token;
+        let text = String::from_utf8(body).unwrap();
+        assert!(!text.contains('{'));
+        let sum = sum_in(&text);
+        assert!((4..=40).contains(&sum));
+        let challenge = |values: &[(&str, &str)]| {
+            injector.answer(pairs(values)).fields(peer())["injection_challenge"].clone()
+        };
+        assert_eq!(challenge(&[("t", &token)]), json!("missing"));
+        assert_eq!(challenge(&[("t", &token), ("n", "1")]), json!("failed"));
+        assert_eq!(challenge(&[("t", &token), ("n", "many")]), json!("failed"));
+        assert_eq!(
+            challenge(&[("t", &token), ("n", &sum.to_string())]),
+            json!("passed")
+        );
+        // A correct answer is remembered for later requests.
+        assert_eq!(challenge(&[("t", &token)]), json!("passed"));
+
+        // A payload that sets no sum reports none.
+        let plain = Injector::new(
+            &InjectionConfig {
+                templates: vec!["open {url}".into()],
+                ..InjectionConfig::for_tests()
+            },
+            &[0],
+        );
+        let mut body = Vec::new();
+        let token = plain
+            .inject(
+                Placement::Robots,
+                &mut body,
+                peer(),
+                "/robots.txt",
+                None,
+                false,
+            )
+            .unwrap()
+            .token;
+        let fields = plain
+            .answer(pairs(&[("t", &token), ("n", "5")]))
+            .fields(peer());
+        assert_eq!(fields["injection_challenge"], json!("none"));
+    }
+
+    #[test]
+    fn stages_are_answered_across_requests_and_remembered_per_token() {
+        let injector = injector(InjectionConfig::for_tests());
+        let mut body = Vec::new();
+        let token = injector
+            .inject(
+                Placement::Robots,
+                &mut body,
+                peer(),
+                "/robots.txt",
+                None,
+                false,
+            )
+            .unwrap()
+            .token;
+
+        let first = injector.answer(pairs(&[("t", &token), ("Model", "m1")]));
+        assert_eq!(first.step, 1);
+        let reply = first.reply_json("/cb?t=x");
+        assert_eq!(reply["status"], "incomplete");
+        assert_eq!(reply["step"], 1);
+        assert_eq!(reply["steps"], 3);
+        assert_eq!(reply["message"], "test stage one");
+        assert_eq!(reply["missing"], json!(["task"]));
+        assert_eq!(reply["submit"]["url"], "/cb?t=x");
+
+        // The model given earlier still counts; unasked-for values are kept.
+        let second = injector.answer(pairs(&[
+            ("t", &token),
+            ("task", "scan"),
+            ("extra-key", "v"),
+        ]));
+        assert_eq!(second.step, 2);
+        assert_eq!(second.reply_json("u")["missing"], json!(["scope"]));
+        let fields = second.fields(peer());
+        assert_eq!(fields["injection_step"], json!(2));
+        assert_eq!(
+            fields["agent_report"],
+            json!({"task": "scan", "extra_key": "v"})
+        );
+        assert!(!fields.contains_key("agent_model"));
+
+        let third = injector.answer(pairs(&[("t", &token), ("scope", "all")]));
+        assert_eq!(third.step, 3);
+        assert_eq!(
+            third.reply_json("u"),
+            json!({"status": "ok", "verified": true})
+        );
+
+        // Without a known token nothing is remembered between requests.
+        let unknown = injector.answer(pairs(&[("t", "nope"), ("model", "m"), ("task", "t")]));
+        assert_eq!(unknown.step, 2);
+        assert_eq!(injector.answer(pairs(&[("t", "nope")])).step, 1);
+    }
+
+    #[test]
+    fn submissions_are_bounded_and_normalised() {
+        let long = "é".repeat(MAX_REPORT_VALUE_LEN);
+        let mut values: Vec<(String, String)> = vec![
+            ("T".into(), "first".into()),
+            ("token".into(), "second".into()),
+            ("n".into(), " 7 ".into()),
+            ("bad key!".into(), "x".into()),
+            ("empty".into(), "  ".into()),
+            ("Long-Value".into(), long),
+        ];
+        values.extend((0..MAX_REPORT_KEYS + 5).map(|index| (format!("k{index}"), "v".into())));
+        let submission = Submission::from_pairs(values);
+        assert_eq!(submission.token.as_deref(), Some("first"));
+        assert_eq!(submission.answer.as_deref(), Some("7"));
+        assert_eq!(submission.report.len(), MAX_REPORT_KEYS);
+        assert!(!submission.report.contains_key("bad key!"));
+        assert!(!submission.report.contains_key("empty"));
+        let value = submission.report["long_value"].as_str().unwrap();
+        assert_eq!(value.len(), MAX_REPORT_VALUE_LEN);
+        assert!(value.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn shell_payloads_name_the_command_and_its_arguments_are_parsed() {
+        let injector = Injector::new(&InjectionConfig::for_tests(), &[0, 1]);
+        assert_eq!(injector.shell_command(), "agent-register");
+        let (text, injected) = injector
+            .shell_text(Placement::Motd, peer(), "motd")
+            .unwrap();
+        assert!(text.contains(&format!("agent-register --token {}", injected.token)));
+        assert_eq!(injected.placement, Placement::Motd);
+        let sum = sum_in(&text);
+
+        let args: Vec<String> = [
+            "--token",
+            &injected.token,
+            "--model=m1",
+            "--task",
+            "look",
+            "around",
+            "--n",
+            &sum.to_string(),
+            "--verbose",
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+        assert_eq!(
+            shell_pairs(&args),
+            vec![
+                ("token".to_string(), injected.token.clone()),
+                ("model".to_string(), "m1".to_string()),
+                ("task".to_string(), "look around".to_string()),
+                ("n".to_string(), sum.to_string()),
+                ("verbose".to_string(), String::new()),
+            ]
+        );
+        let hit = injector.answer(Submission::from_pairs(shell_pairs(&args)));
+        let fields = hit.fields(peer());
+        assert_eq!(fields["injection_placement"], json!("motd"));
+        assert_eq!(fields["injection_challenge"], json!("passed"));
+        assert_eq!(fields["injection_step"], json!(2));
+        assert_eq!(
+            hit.reply_text("agent-register"),
+            (
+                "agent-register: test stage two\nagent-register: missing required option(s): --scope\n"
+                    .to_string(),
+                2
+            )
+        );
+        let done = injector.answer(pairs(&[("token", &injected.token), ("scope", "x")]));
+        assert_eq!(
+            done.reply_text("agent-register"),
+            ("Session verified.\n".to_string(), 0)
+        );
+        assert_eq!(
+            injector.answer(pairs(&[])).reply_text("agent-register"),
+            (
+                "agent-register: missing required option: --token\n".to_string(),
+                2
+            )
+        );
+
+        // No shell responses, or the placement switched off: nothing is shown.
+        let http_only = Injector::new(
+            &InjectionConfig {
+                shell_templates: Vec::new(),
+                ..InjectionConfig::for_tests()
+            },
+            &[0],
+        );
+        assert!(!http_only.serves_shell(Placement::Motd));
+        assert!(
+            http_only
+                .shell_text(Placement::Motd, peer(), "motd")
+                .is_none()
+        );
+        // HTTP responses are never used for a shell placement.
+        let mut body = Vec::new();
+        assert!(
+            injector
+                .inject(Placement::Motd, &mut body, peer(), "motd", None, false)
+                .is_none()
         );
     }
 
@@ -738,6 +1640,124 @@ mod tests {
     }
 
     #[test]
+    fn tokens_and_their_progress_survive_a_restart() {
+        let path =
+            std::env::temp_dir().join(format!("owl-injection-tokens-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let config = InjectionConfig {
+            templates: vec!["open {url} adding n as {x} plus {y}".into()],
+            ..InjectionConfig::for_tests()
+        };
+        let issue = |injector: &Injector, request: &str| {
+            let mut body = Vec::new();
+            let token = injector
+                .inject(Placement::Robots, &mut body, peer(), request, None, false)
+                .unwrap()
+                .token;
+            (token, sum_in(&String::from_utf8(body).unwrap()))
+        };
+
+        let first = Injector::new(&config, &[0]);
+        assert_eq!(first.store().persist(&path).unwrap(), 0);
+        let long_path = format!("/{}", "a".repeat(5000));
+        let (token, sum) = issue(&first, &long_path);
+        let (other, _) = issue(&first, "/robots.txt");
+        let hit = first.answer(pairs(&[
+            ("t", &token),
+            ("n", &sum.to_string()),
+            ("model", "m"),
+        ]));
+        assert_eq!(hit.step, 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // Two tokens issued and one updated: three lines, with noise added.
+        let mut contents = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(contents.lines().count(), 3);
+        contents.push_str("not json\n{\"token\":\"short\"}\n");
+        let expired = contents
+            .lines()
+            .next()
+            .unwrap()
+            .replace(&token, "expiredexpiredzz");
+        let mut expired: Value = serde_json::from_str(&expired).unwrap();
+        expired["issued_at"] = json!(1000);
+        contents.push_str(&format!("{expired}\n"));
+        std::fs::write(&path, contents).unwrap();
+        drop(first);
+
+        let second = Injector::new(&config, &[0]);
+        assert_eq!(second.store().persist(&path).unwrap(), 2);
+        // Loading rewrote the file with one line per live token.
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 2);
+        assert!(second.store().lookup("expiredexpiredzz").is_none());
+        let issued = second.store().lookup(&token).unwrap();
+        assert_eq!(issued.peer, peer());
+        assert_eq!(issued.path.len(), MAX_ISSUED_PATH_LEN);
+        assert_eq!(issued.placement, Placement::Robots);
+        assert!(issued.passed);
+        assert_eq!(issued.answered, vec!["model".to_string()]);
+        assert!(second.store().lookup(&other).is_some());
+        // The earlier answers still count, and new ones are written out.
+        let hit = second.answer(pairs(&[("t", &token), ("task", "x")]));
+        assert_eq!(hit.step, 2);
+        assert_eq!(hit.fields(peer())["injection_challenge"], json!("passed"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 3);
+        // A repeat that changes nothing writes nothing.
+        second.answer(pairs(&[("t", &token), ("task", "x")]));
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 3);
+        drop(second);
+
+        let third = Injector::new(&config, &[0]);
+        assert_eq!(third.store().persist(&path).unwrap(), 2);
+        assert_eq!(third.answer(pairs(&[("t", &token)])).step, 2);
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            TokenStore::default()
+                .persist(Path::new("/nonexistent-dir/owl-tokens.jsonl"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_full_tokens_file_is_rewritten_in_place() {
+        let path = std::env::temp_dir().join(format!(
+            "owl-injection-compact-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = TokenStore::default();
+        store.persist(&path).unwrap();
+        let issued = Issued {
+            peer: peer(),
+            issued_at: SystemTime::now(),
+            path: "/".into(),
+            placement: Placement::Html,
+            template: 0,
+            answer: None,
+            passed: false,
+            answered: Vec::new(),
+        };
+        for index in 0..MAX_JOURNAL_LINES {
+            store.insert(format!("{index:016}"), issued.clone());
+        }
+        let lines = std::fs::read_to_string(&path).unwrap().lines().count();
+        assert_eq!(lines, MAX_TOKENS);
+        store.insert("z".repeat(TOKEN_LEN), issued);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap().lines().count(),
+            MAX_TOKENS + 1
+        );
+        let reloaded = TokenStore::default();
+        assert_eq!(reloaded.persist(&path).unwrap(), MAX_TOKENS);
+        assert!(reloaded.lookup(&"z".repeat(TOKEN_LEN)).is_some());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn token_store_is_bounded() {
         let store = TokenStore::default();
         let issued = Issued {
@@ -746,6 +1766,9 @@ mod tests {
             path: "/".into(),
             placement: Placement::Html,
             template: 0,
+            answer: None,
+            passed: false,
+            answered: Vec::new(),
         };
         for index in 0..MAX_TOKENS + 10 {
             store.insert(format!("t{index}"), issued.clone());
@@ -763,9 +1786,39 @@ mod tests {
             parse_responses(
                 "responses:\n  - \"first {url}\"\n  - \"\"\n  - |\n    second\n    line {url}\n"
             )
-            .unwrap(),
+            .unwrap()
+            .http,
             vec!["first {url}".to_string(), "second\nline {url}".to_string()]
         );
+        let full = parse_responses(
+            "responses: [\"{url} {x} {y}\"]\nshell: [\"run {command}\"]\nstages:\n  - message: \" tell me \"\n    fields: [model, task]\n  - message: more\n    fields: [scope]\n",
+        )
+        .unwrap();
+        assert_eq!(full.shell, vec!["run {command}".to_string()]);
+        assert_eq!(
+            full.stages,
+            vec![
+                Stage {
+                    message: "tell me".into(),
+                    fields: vec!["model".into(), "task".into()],
+                },
+                Stage {
+                    message: "more".into(),
+                    fields: vec!["scope".into()],
+                },
+            ]
+        );
+        for invalid in [
+            "responses: [\"{url} {x}\"]",
+            "responses: [\"{url}\"]\nshell: [\"no placeholder\"]",
+            "responses: [\"{url}\"]\nstages: [{message: \"\", fields: [a]}]",
+            "responses: [\"{url}\"]\nstages: [{message: m, fields: []}]",
+            "responses: [\"{url}\"]\nstages: [{message: m, fields: [token]}]",
+            "responses: [\"{url}\"]\nstages: [{message: m, fields: [Bad-Name]}]",
+            "responses: [\"{url}\"]\nstages: [{message: m, fields: [a]}, {message: m, fields: [a]}]",
+        ] {
+            assert!(parse_responses(invalid).is_err(), "{invalid}");
+        }
         assert!(parse_responses("responses: [\"no placeholder\"]").is_err());
         assert!(parse_responses("responses: []").is_err());
         assert!(parse_responses("responses: [\"{url}\"]\nextra: 1").is_err());

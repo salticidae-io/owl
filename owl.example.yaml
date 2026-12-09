@@ -12,15 +12,19 @@ mysql:
 http:
   enabled: true
   listen: 0.0.0.0:8080
-  # Prompt-injection canaries for LLM-driven agents (HTTP and HTTPS). Off by default.
+  # Prompt-injection canaries for LLM-driven agents (HTTP, HTTPS and the SSH
+  # shell). Off by default.
   injection:
     enabled: false
     # rate: 1.0                    # fraction of eligible responses that carry a payload
-    # YAML file with a `responses:` list; relative paths are resolved against
-    # this file. Defaults to injection-responses.yaml in the working directory.
+    # YAML file with a `responses:` list and optional `shell:` and `stages:`
+    # lists; relative paths are resolved against this file. Defaults to
+    # injection-responses.yaml in the working directory.
     # responses_file: injection-responses.yaml
+    # Issued tokens are kept here across restarts.
+    # tokens_file: injection-tokens.jsonl
     # callback_path: /api/v1/session/verify   # default is chosen from the persona seed
-    # placements: [html, robots, env, git_config, llms_txt]
+    # placements: [html, robots, env, git_config, llms_txt, motd, shell_file]
 
 https:
   enabled: true
