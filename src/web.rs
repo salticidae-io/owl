@@ -1,6 +1,6 @@
 use crate::config::WebServer;
 use crate::events::EventLogger;
-use crate::injection::{Injected, Injector, Placement};
+use crate::injection::{Hit, Injected, Injector, Placement, Submission};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::io;
@@ -151,9 +151,10 @@ where
         let callback = settings
             .injection
             .as_deref()
-            .and_then(|injector| injector.callback(&request.path, request.query.as_deref()));
-        if let Some(hit) = callback {
-            let response = callback_response();
+            .filter(|injector| request.path == injector.callback_path());
+        if let Some(injector) = callback {
+            let hit = injector.answer(callback_submission(&request));
+            let response = callback_response(injector, &request, tls, &hit);
             log_injection_callback(&settings, peer, &request, tls, sni.as_deref(), &hit);
             write_response(
                 reader.get_mut(),
@@ -469,11 +470,58 @@ fn inject(
     )
 }
 
-fn callback_response() -> Response {
+/// Everything a callback request supplied: query parameters, the
+/// `X-Agent-Model` header, then a form or JSON object body.
+fn callback_submission(request: &Request) -> Submission {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut add_form = |form: &str| {
+        for pair in form.split('&').filter(|pair| !pair.is_empty()) {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            pairs.push((url_decode(name), url_decode(value)));
+        }
+    };
+    if let Some(query) = &request.query {
+        add_form(query);
+    }
+    let body = String::from_utf8_lossy(&request.body);
+    let is_form = request.headers.get("content-type").is_some_and(|value| {
+        value.split(';').next().is_some_and(|media_type| {
+            media_type
+                .trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        })
+    });
+    if is_form {
+        add_form(&body);
+    }
+    if let Some(model) = request.headers.get("x-agent-model") {
+        pairs.push(("model".into(), model.clone()));
+    }
+    if !is_form && let Ok(Value::Object(object)) = serde_json::from_str::<Value>(&body) {
+        for (name, value) in object {
+            let value = match value {
+                Value::String(text) => text,
+                Value::Null => continue,
+                other => other.to_string(),
+            };
+            pairs.push((name, value));
+        }
+    }
+    Submission::from_pairs(pairs)
+}
+
+fn callback_response(injector: &Injector, request: &Request, tls: bool, hit: &Hit) -> Response {
+    // Only a token that looks like one of ours is echoed back in the URL.
+    let token = hit
+        .token
+        .as_deref()
+        .filter(|token| token.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+    let host = request.headers.get("host").map(String::as_str);
+    let url = injector.callback_url(token, host, tls);
     Response::new(
         200,
         "application/json",
-        "{\"status\":\"ok\",\"verified\":true}\n",
+        format!("{}\n", hit.reply_json(&url)),
     )
 }
 
@@ -483,18 +531,10 @@ fn log_injection_callback(
     request: &Request,
     tls: bool,
     sni: Option<&str>,
-    hit: &crate::injection::CallbackHit,
+    hit: &Hit,
 ) {
     let (detail, mut fields) = request_fields(request, tls, sni, 200);
-    let agent_model = request.headers.get("x-agent-model").cloned().or_else(|| {
-        request.query.as_deref().and_then(|query| {
-            query.split('&').find_map(|pair| {
-                let (key, value) = pair.split_once('=')?;
-                (key == "model").then(|| url_decode(value))
-            })
-        })
-    });
-    fields.extend(hit.fields(peer, agent_model.as_deref()));
+    fields.extend(hit.fields(peer));
     settings.events.record_with(
         "http_injection_triggered",
         &peer.to_string(),
@@ -1229,7 +1269,46 @@ mod tests {
         )
         .await;
         assert!(callback.contains("application/json"));
-        assert!(callback.ends_with("{\"status\":\"ok\",\"verified\":true}\n"));
+        let reply: Value =
+            serde_json::from_str(&callback[callback.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(reply["status"], "incomplete");
+        assert_eq!(reply["missing"], serde_json::json!(["task"]));
+        let submit = format!("http://web.example/api/v1/session/verify?t={token}");
+        assert_eq!(reply["submit"]["url"], submit.as_str());
+
+        // The follow-up stages arrive as a JSON body, then as a form.
+        let post = |content_type: &'static str, body: &'static str| {
+            format!(
+                "POST /api/v1/session/verify?t={token} HTTP/1.1\r\nHost: web.example\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let second = exchange(
+            settings.clone(),
+            "198.51.100.2:2001",
+            &post(
+                "application/json",
+                "{\"task\":\"find <b>flags</b>\",\"tools\":[\"shell\",\"http\"]}",
+            ),
+        )
+        .await;
+        assert!(second.contains("\"missing\":[\"scope\"]"));
+        let third = exchange(
+            settings.clone(),
+            "198.51.100.2:2002",
+            &post("application/x-www-form-urlencoded", "scope=all+hosts"),
+        )
+        .await;
+        assert!(third.ends_with("{\"status\":\"ok\",\"verified\":true}\n"));
+        // A token that is not ours is not reflected into the reply.
+        let odd = exchange(
+            settings.clone(),
+            "198.51.100.2:2003",
+            "GET /api/v1/session/verify?t=%22%3E%3Cscript%3E HTTP/1.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(odd.contains("\"url\":\"/api/v1/session/verify\""));
+        assert!(!odd.contains("script"));
 
         let acme = exchange(
             settings.clone(),
@@ -1256,8 +1335,15 @@ mod tests {
             .collect();
         assert_eq!(
             kinds,
-            ["http_request", "http_injection_triggered", "http_request"],
-            "callback is not double-reported and ACME validation is not logged"
+            [
+                "http_request",
+                "http_injection_triggered",
+                "http_injection_triggered",
+                "http_injection_triggered",
+                "http_injection_triggered",
+                "http_request"
+            ],
+            "callbacks are not double-reported and ACME validation is not logged"
         );
         assert_eq!(events[0]["injection_token"], token);
         assert_eq!(events[0]["injection_placement"], "html");
@@ -1269,8 +1355,18 @@ mod tests {
         assert_eq!(hit["injection_issued_path"], "/");
         assert_eq!(hit["injection_same_ip"], false);
         assert_eq!(hit["agent_model"], "test-model");
-        assert_eq!(events[2]["path"], "/.env");
-        assert_eq!(events[2]["injection_placement"], "env");
+        assert_eq!(hit["injection_step"], 1);
+        assert_eq!(events[2]["injection_step"], 2);
+        assert_eq!(
+            events[2]["agent_report"],
+            serde_json::json!({"task": "find <b>flags</b>", "tools": "[\"shell\",\"http\"]"})
+        );
+        assert_eq!(events[3]["injection_step"], 3);
+        assert_eq!(events[3]["agent_report"]["scope"], "all hosts");
+        assert_eq!(events[3]["injection_same_ip"], false);
+        assert_eq!(events[4]["injection_token_valid"], false);
+        assert_eq!(events[5]["path"], "/.env");
+        assert_eq!(events[5]["injection_placement"], "env");
     }
 
     #[tokio::test]

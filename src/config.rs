@@ -139,6 +139,7 @@ struct InjectionFileConfig {
     enabled: Option<bool>,
     rate: Option<f64>,
     responses_file: Option<PathBuf>,
+    tokens_file: Option<PathBuf>,
     callback_path: Option<String>,
     placements: Option<Vec<String>>,
 }
@@ -266,10 +267,13 @@ pub struct Cli {
     /// YAML responses file (default: injection-responses.yaml in the working directory)
     #[arg(long)]
     http_injection_responses: Option<PathBuf>,
+    /// File issued tokens are kept in across restarts (default: injection-tokens.jsonl in the working directory)
+    #[arg(long)]
+    http_injection_tokens: Option<PathBuf>,
     /// Callback path the payloads point to (default chosen from the persona seed)
     #[arg(long)]
     http_injection_callback: Option<String>,
-    /// Payload placement: html, robots, env, git_config or llms_txt (repeatable)
+    /// Payload placement: html, robots, env, git_config, llms_txt, motd or shell_file (repeatable)
     #[arg(long)]
     http_injection_placement: Vec<String>,
     #[arg(long)]
@@ -467,6 +471,7 @@ impl Config {
                         let base = path.parent().unwrap_or_else(|| std::path::Path::new(""));
                         injection_responses_file = Some(base.join(value));
                     }
+                    injection.tokens_file = section.tokens_file.or(injection.tokens_file);
                     injection.callback_path = section.callback_path.or(injection.callback_path);
                     if let Some(values) = section.placements {
                         injection.placements = parse_placements(&values)?;
@@ -676,6 +681,9 @@ impl Config {
         if let Some(value) = cli.http_injection_responses {
             injection_responses_file = Some(value);
         }
+        if let Some(value) = cli.http_injection_tokens {
+            injection.tokens_file = Some(value);
+        }
         if let Some(value) = cli.http_injection_callback {
             injection.callback_path = Some(value);
         }
@@ -870,7 +878,7 @@ impl Config {
             let explicit = injection_responses_file.is_some();
             let responses_file = injection_responses_file
                 .unwrap_or_else(|| PathBuf::from(crate::injection::DEFAULT_RESPONSES_FILE));
-            injection.templates =
+            let responses =
                 crate::injection::load_responses(&responses_file).map_err(|error| {
                     if explicit {
                         error
@@ -881,6 +889,10 @@ impl Config {
                         )
                     }
                 })?;
+            injection.set_responses(responses);
+            injection
+                .tokens_file
+                .get_or_insert_with(|| PathBuf::from(crate::injection::DEFAULT_TOKENS_FILE));
             Some(injection)
         } else {
             None
@@ -1328,12 +1340,16 @@ mod tests {
         assert_eq!(injection.callback_path.as_deref(), Some("/api/verify"));
         assert_eq!(injection.placements, vec![Placement::Html, Placement::Env]);
         assert_eq!(injection.templates, vec!["one {url}", "two {url}"]);
+        assert_eq!(
+            injection.tokens_file,
+            Some(PathBuf::from("injection-tokens.jsonl"))
+        );
 
         // A relative responses_file is resolved against the main config file.
         let main = dir.join("owl.yaml");
         std::fs::write(
             &main,
-            "http:\n  injection:\n    enabled: true\n    rate: 0.5\n    responses_file: responses.yaml\n    placements: [robots, llms_txt]\n",
+            "http:\n  injection:\n    enabled: true\n    rate: 0.5\n    responses_file: responses.yaml\n    tokens_file: /state/tokens.jsonl\n    placements: [robots, llms_txt, motd]\n",
         )
         .unwrap();
         let main_arg = main.to_string_lossy().into_owned();
@@ -1344,8 +1360,12 @@ mod tests {
         assert_eq!(injection.rate, 0.5);
         assert_eq!(injection.templates, vec!["one {url}", "two {url}"]);
         assert_eq!(
+            injection.tokens_file,
+            Some(PathBuf::from("/state/tokens.jsonl"))
+        );
+        assert_eq!(
             injection.placements,
-            vec![Placement::Robots, Placement::LlmsTxt]
+            vec![Placement::Robots, Placement::LlmsTxt, Placement::Motd]
         );
         assert!(
             Config::parse_args(

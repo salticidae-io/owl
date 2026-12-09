@@ -3,3 +3,6 @@
 
 # Local prompt-injection responses (see README); never committed.
 injection-responses.yaml
+
+# Issued prompt-injection tokens, written at run time.
+injection-tokens.jsonl

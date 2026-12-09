@@ -67,11 +67,12 @@ path = "/var/log/vector/owl-port-events-%Y-%m-%d.jsonl"
 encoding.codec = "json"
 framing.method = "newline_delimited"
 
-# Prompt-injection callbacks and token sightings (--http-injection).
+# Prompt-injection callbacks, shell command runs and token sightings
+# (--http-injection).
 [transforms.owl_injection_hits]
 type = "filter"
 inputs = ["owl_normalize"]
-condition = 'includes(["http_injection_triggered", "injection_token_seen"], .event_type)'
+condition = 'includes(["http_injection_triggered", "ssh_injection_triggered", "injection_token_seen"], .event_type)'
 
 [sinks.owl_injection_hits_file]
 type = "file"

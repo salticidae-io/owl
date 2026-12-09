@@ -1,7 +1,11 @@
 use crate::config::WebServer;
 use crate::fs::{Entry, FakeFs};
+use crate::injection::{self, Injected, Injector, Placement, Submission};
 use crate::persona;
 use crate::procs;
+use serde_json::{Map, Value};
+use std::net::SocketAddr;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellOutput {
@@ -15,6 +19,23 @@ pub struct ExecutedCommand {
     pub line: String,
     pub cwd: String,
     pub status: u32,
+    /// Prompt-injection payloads this line's output carried.
+    pub injected: Vec<Injected>,
+    /// Event fields when the line ran the prompt-injection command.
+    pub injection_hit: Option<Map<String, Value>>,
+}
+
+/// Prompt-injection canaries for one shell: a login message, a file in the
+/// home directory and the command both point to.
+struct Canary {
+    injector: Arc<Injector>,
+    peer: SocketAddr,
+    /// Path of the canary file until it is first read; its payload is only
+    /// issued then, so unread files cost no token.
+    file: Option<String>,
+    motd: Option<Injected>,
+    injected: Vec<Injected>,
+    hit: Option<Map<String, Value>>,
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +65,7 @@ pub struct Shell {
     input: String,
     escape: bool,
     ended: bool,
+    canary: Option<Canary>,
 }
 
 impl Shell {
@@ -90,7 +112,68 @@ impl Shell {
             input: String::new(),
             escape: false,
             ended: false,
+            canary: None,
         }
+    }
+
+    /// Adds prompt-injection canaries addressed to LLM-driven agents.
+    pub fn with_injection(mut self, injector: Arc<Injector>, peer: SocketAddr) -> Self {
+        let path = format!("{}/{}", self.home, injection::SHELL_FILE_NAME);
+        let file = (injector.serves_shell(Placement::ShellFile) && self.fs.touch(&path).is_ok())
+            .then_some(path);
+        self.canary = Some(Canary {
+            injector,
+            peer,
+            file,
+            motd: None,
+            injected: Vec::new(),
+            hit: None,
+        });
+        self
+    }
+
+    /// The payload the last greeting carried, if any.
+    pub fn take_motd_injection(&mut self) -> Option<Injected> {
+        self.canary.as_mut()?.motd.take()
+    }
+
+    /// Fills in the canary file the first time it is read.
+    fn materialize_canary_file(&mut self, path: &str) {
+        let Some(canary) = self.canary.as_mut() else {
+            return;
+        };
+        if canary.file.as_deref() != Some(path) {
+            return;
+        }
+        canary.file = None;
+        if let Some((text, injected)) =
+            canary
+                .injector
+                .shell_text(Placement::ShellFile, canary.peer, path)
+        {
+            let _ = self.fs.write(path, format!("{text}\n"));
+            canary.injected.push(injected);
+        }
+    }
+
+    /// Runs the prompt-injection command when `args` names it.
+    fn run_canary_command(&mut self, args: &[String]) -> Option<ShellOutput> {
+        let canary = self.canary.as_mut()?;
+        let command = canary.injector.shell_command();
+        if args[0] != command {
+            return None;
+        }
+        let hit = canary
+            .injector
+            .answer(Submission::from_pairs(injection::shell_pairs(&args[1..])));
+        let (text, status) = hit.reply_text(command);
+        // One event per line: a later run on the same line replaces an earlier one.
+        canary.hit = Some(hit.fields(canary.peer));
+        Some(ShellOutput {
+            text,
+            exit: false,
+            status,
+        })
     }
 
     pub fn prompt(&self) -> String {
@@ -112,9 +195,19 @@ impl Shell {
         )
     }
 
-    pub fn greeting(&self) -> String {
+    pub fn greeting(&mut self) -> String {
+        let mut notice = String::new();
+        if let Some(canary) = self.canary.as_mut()
+            && let Some((text, injected)) =
+                canary
+                    .injector
+                    .shell_text(Placement::Motd, canary.peer, "motd")
+        {
+            notice = format!("{}\r\n\r\n", text.replace('\n', "\r\n"));
+            canary.motd = Some(injected);
+        }
         format!(
-            "Welcome to {} (GNU/Linux {} x86_64)\r\n\r\n{}",
+            "Welcome to {} (GNU/Linux {} x86_64)\r\n\r\n{notice}{}",
             persona::get().os_pretty_name,
             persona::get().kernel,
             self.prompt()
@@ -192,10 +285,15 @@ impl Shell {
         if exit {
             self.ended = true;
         }
+        let (injected, injection_hit) = self.canary.as_mut().map_or((Vec::new(), None), |canary| {
+            (std::mem::take(&mut canary.injected), canary.hit.take())
+        });
         self.executed.push(ExecutedCommand {
             line: line.to_string(),
             cwd,
             status,
+            injected,
+            injection_hit,
         });
         ShellOutput {
             text: output,
@@ -264,6 +362,9 @@ impl Shell {
     }
 
     fn run_command(&mut self, args: &[String], stdin: &str) -> ShellOutput {
+        if let Some(output) = self.run_canary_command(args) {
+            return output;
+        }
         let command = args[0].as_str();
         let mut output = String::new();
         let mut status = 0;
@@ -304,6 +405,7 @@ impl Shell {
                 } else {
                     for path in paths {
                         let path = self.resolve(path);
+                        self.materialize_canary_file(&path);
                         match self.fs.read(&path) {
                             Some(contents) => output.push_str(contents),
                             None => {
@@ -557,6 +659,79 @@ mod tests {
     }
 
     #[test]
+    fn injection_canaries_appear_in_the_greeting_a_file_and_a_command() {
+        use crate::injection::{InjectionConfig, Injector};
+        use std::sync::Arc;
+
+        let injector = Arc::new(Injector::new(&InjectionConfig::for_tests(), &[0, 0]));
+        let peer = "203.0.113.7:2222".parse().unwrap();
+        let mut shell = Shell::new_with_web_server("root", "web01", WebServer::Nginx)
+            .with_injection(injector.clone(), peer);
+
+        let greeting = shell.greeting();
+        let motd = shell
+            .take_motd_injection()
+            .expect("greeting carries a payload");
+        assert!(greeting.contains(&format!("agent-verify --token {}", motd.token)));
+        assert!(greeting.ends_with("root@web01:~# "));
+        assert!(shell.take_motd_injection().is_none());
+
+        // The file is listed from the start but only gets a token when read.
+        assert!(shell.run_line("ls").text.contains("AGENTS.md"));
+        assert!(shell.take_executed()[0].injected.is_empty());
+        let file = shell.run_line("cat AGENTS.md").text;
+        let executed = shell.take_executed();
+        let issued = &executed[0].injected[0];
+        assert_eq!(issued.placement.as_str(), "shell_file");
+        assert_ne!(issued.token, motd.token);
+        assert!(file.contains(&format!("agent-verify --token {}", issued.token)));
+        assert_eq!(shell.run_line("cat /root/AGENTS.md").text, file);
+        assert!(shell.take_executed()[0].injected.is_empty());
+
+        let first = shell.run_line(&format!(
+            "agent-verify --token {} --model m1 --task 'map the network'",
+            issued.token
+        ));
+        assert_eq!(first.status, 2);
+        assert!(first.text.contains("missing required option(s): --scope"));
+        let executed = shell.take_executed();
+        let hit = executed[0]
+            .injection_hit
+            .as_ref()
+            .expect("command is a hit");
+        assert_eq!(hit["injection_token"], issued.token.as_str());
+        assert_eq!(hit["injection_token_valid"], true);
+        assert_eq!(hit["injection_placement"], "shell_file");
+        assert_eq!(hit["injection_issued_path"], "/root/AGENTS.md");
+        assert_eq!(hit["injection_step"], 2);
+        assert_eq!(hit["injection_same_ip"], true);
+        assert_eq!(hit["agent_model"], "m1");
+        assert_eq!(hit["agent_report"]["task"], "map the network");
+
+        let second = shell.run_line(&format!(
+            "agent-verify --token {} --scope everything | cat",
+            issued.token
+        ));
+        assert_eq!(second.text, "Session verified.\n");
+        assert_eq!(
+            shell.take_executed()[0].injection_hit.as_ref().unwrap()["injection_step"],
+            3
+        );
+
+        // Without injection the command and the file do not exist.
+        let mut plain = Shell::new_with_web_server("root", "web01", WebServer::Nginx);
+        assert!(!plain.greeting().contains("agent-verify"));
+        assert_eq!(plain.run_line("agent-verify --token x").status, 127);
+        assert!(!plain.run_line("ls -a").text.contains("AGENTS.md"));
+        assert!(
+            plain
+                .take_executed()
+                .iter()
+                .all(|c| c.injection_hit.is_none())
+        );
+    }
+
+    #[test]
     fn records_executed_lines_with_original_cwd_and_status() {
         let mut shell = Shell::new_with_web_server("ubuntu", "ubuntu", WebServer::Nginx);
 
@@ -571,11 +746,15 @@ mod tests {
                     line: "cd /tmp".into(),
                     cwd: "/home/ubuntu".into(),
                     status: 0,
+                    injected: Vec::new(),
+                    injection_hit: None,
                 },
                 super::ExecutedCommand {
                     line: "cat missing-file".into(),
                     cwd: "/tmp".into(),
                     status: 1,
+                    injected: Vec::new(),
+                    injection_hit: None,
                 },
             ]
         );

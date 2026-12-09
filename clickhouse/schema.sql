@@ -96,7 +96,10 @@ CREATE TABLE IF NOT EXISTS owl.events
     injection_latency_ms Nullable(UInt64),
     injection_same_ip Nullable(Bool),
     agent_model String,
-    seen_in_event LowCardinality(String)
+    seen_in_event LowCardinality(String),
+    injection_step Nullable(UInt8),
+    injection_challenge LowCardinality(String),
+    agent_report String
 )
 ENGINE = MergeTree
 PARTITION BY toYYYYMM(timestamp)
@@ -158,9 +161,14 @@ ALTER TABLE owl.events
     ADD COLUMN IF NOT EXISTS injection_latency_ms Nullable(UInt64),
     ADD COLUMN IF NOT EXISTS injection_same_ip Nullable(Bool),
     ADD COLUMN IF NOT EXISTS agent_model String,
-    ADD COLUMN IF NOT EXISTS seen_in_event LowCardinality(String);
+    ADD COLUMN IF NOT EXISTS seen_in_event LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS injection_step Nullable(UInt8),
+    ADD COLUMN IF NOT EXISTS injection_challenge LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS agent_report String;
 
-CREATE VIEW IF NOT EXISTS owl.injection_hits AS
+-- agent_model and agent_report hold text chosen by the client. agent_report
+-- is a JSON object; read a value with JSONExtractString(agent_report, 'task').
+CREATE OR REPLACE VIEW owl.injection_hits AS
 SELECT
     timestamp,
     host,
@@ -178,10 +186,18 @@ SELECT
     injection_template,
     injection_latency_ms,
     injection_same_ip,
+    injection_step,
+    injection_challenge,
+    agent_report,
+    command,
     seen_in_event,
     message
 FROM owl.events
-WHERE event_type IN ('http_injection_triggered', 'injection_token_seen');
+WHERE event_type IN (
+    'http_injection_triggered',
+    'ssh_injection_triggered',
+    'injection_token_seen'
+);
 
 -- Optional retention policy; uncomment and choose an appropriate duration.
 -- ALTER TABLE owl.events MODIFY TTL timestamp + INTERVAL 90 DAY;

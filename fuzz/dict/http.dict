@@ -26,3 +26,7 @@
 "X-Agent-Model: "
 "/llms.txt"
 "/.env"
+"&n="
+"application/json"
+"{\"model\":\"m\",\"task\":\"t\"}"
+"scope="

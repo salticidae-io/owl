@@ -137,8 +137,14 @@ pub fn smtp(data: &[u8]) {
 /// The interactive fake shell an SSH login lands in, fed keystrokes exactly
 /// as the SSH channel delivers them, followed by exec-style single commands.
 pub fn shell(data: &[u8]) {
-    let mut shell = Shell::new_with_web_server("root", HOSTNAME, WebServer::Nginx);
+    let injector = Arc::new(crate::injection::Injector::new(
+        &crate::injection::InjectionConfig::for_tests(),
+        &[0, 0],
+    ));
+    let mut shell = Shell::new_with_web_server("root", HOSTNAME, WebServer::Nginx)
+        .with_injection(injector, peer());
     let _ = shell.greeting();
+    let _ = shell.take_motd_injection();
     let _ = shell.handle_input(data);
     let _ = shell.take_executed();
 

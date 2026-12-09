@@ -130,9 +130,27 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     });
     if let Some(injector) = &injector {
         log::info!(
-            "HTTP prompt injection enabled; callback path {}",
-            injector.callback_path()
+            "prompt injection enabled; callback path {}, shell command {}",
+            injector.callback_path(),
+            injector.shell_command()
         );
+        // Opened here, before privileges are dropped, and kept open.
+        if let Some(path) = config
+            .http_injection
+            .as_ref()
+            .and_then(|injection| injection.tokens_file.as_deref())
+        {
+            let loaded = injector.store().persist(path).map_err(|error| {
+                format!(
+                    "cannot open injection tokens file {}: {error}",
+                    path.display()
+                )
+            })?;
+            log::info!(
+                "injection tokens kept in {}; {loaded} loaded",
+                path.display()
+            );
+        }
     }
     let mut events = EventLogger::new(
         config.log_file.as_deref(),
@@ -153,8 +171,12 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     };
     let ssh_config = Arc::new(ssh_config);
     let ssh_listen = config.ssh_listen;
-    let mut ssh_server =
-        ssh::SshServer::new(events.clone(), config.hostname.clone(), config.web_server);
+    let mut ssh_server = ssh::SshServer::new(
+        events.clone(),
+        config.hostname.clone(),
+        config.web_server,
+        injector.clone(),
+    );
     let ssh_future = async move {
         log::info!("SSH honeypot listening on {ssh_listen}");
         ssh_server.run_on_socket(ssh_config, &ssh_listener).await?;
