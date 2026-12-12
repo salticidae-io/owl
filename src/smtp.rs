@@ -72,6 +72,10 @@ pub async fn serve(
     );
     loop {
         let (stream, peer) = listener.accept().await?;
+        let Some(stream) = crate::central::admit(&settings.events, mode.service(), stream, peer)
+        else {
+            continue;
+        };
         let settings = settings.clone();
         let acceptor = acceptor.clone();
         tokio::spawn(async move {

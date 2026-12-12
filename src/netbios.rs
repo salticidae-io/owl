@@ -35,6 +35,9 @@ pub async fn serve_ns(socket: UdpSocket, events: EventLogger) -> io::Result<()> 
     let mut buffer = [0; MAX_NBNS_PACKET];
     loop {
         let (length, peer) = socket.recv_from(&mut buffer).await?;
+        if !events.admits_datagram(peer) {
+            continue;
+        }
         let packet = &buffer[..length];
         let Some(query) = parse_query(packet) else {
             continue;
@@ -72,6 +75,9 @@ pub async fn serve_session(listener: TcpListener, events: EventLogger) -> io::Re
     log::info!("NetBIOS session service listening on {address}");
     loop {
         let (stream, peer) = listener.accept().await?;
+        let Some(stream) = crate::central::admit(&events, "netbios", stream, peer) else {
+            continue;
+        };
         let events = events.clone();
         tokio::spawn(async move {
             if let Err(error) = handle_session(stream, peer, events).await {

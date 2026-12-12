@@ -109,6 +109,10 @@ CREATE TABLE IF NOT EXISTS owl.events
     agent_markers Array(LowCardinality(String)),
     http_bait LowCardinality(String),
 
+    ip_tags Array(LowCardinality(String)),
+    ip_rules Array(String),
+    ip_action LowCardinality(String),
+
     browser_timezone LowCardinality(String),
     browser_tz_offset Nullable(Int16),
     browser_locale LowCardinality(String),
@@ -264,6 +268,12 @@ SELECT
     message
 FROM owl.events
 WHERE notEmpty(oob_hosts) OR scanner != '' OR notEmpty(agent_markers);
+
+-- Upgrade path for central policy tags and actions (--central-url).
+ALTER TABLE owl.events
+    ADD COLUMN IF NOT EXISTS ip_tags Array(LowCardinality(String)),
+    ADD COLUMN IF NOT EXISTS ip_rules Array(String),
+    ADD COLUMN IF NOT EXISTS ip_action LowCardinality(String);
 
 -- Upgrade path for browser beacon reports (--http-browser-beacon).
 ALTER TABLE owl.events

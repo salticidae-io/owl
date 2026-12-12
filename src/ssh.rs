@@ -161,6 +161,36 @@ pub(crate) fn password_accepted(password: &str, attempts: usize) -> bool {
     weak_passwords().contains(&password) || attempts >= 3
 }
 
+/// Accepts SSH connections, applying the central policy before the
+/// handshake, and runs each session (what `Server::run_on_socket` does).
+pub async fn serve(
+    server: &mut SshServer,
+    config: Arc<russh::server::Config>,
+    listener: tokio::net::TcpListener,
+) -> std::io::Result<()> {
+    loop {
+        let (stream, peer) = listener.accept().await?;
+        let Some(stream) = crate::central::admit(&server.events, "ssh", stream, peer) else {
+            continue;
+        };
+        if config.nodelay {
+            let _ = stream.set_nodelay(true);
+        }
+        let handler = server.new_client(Some(peer));
+        let config = config.clone();
+        tokio::spawn(async move {
+            match russh::server::run_stream(config, stream, handler).await {
+                Ok(session) => {
+                    if let Err(error) = session.await {
+                        log::debug!("SSH session from {peer} ended: {error}");
+                    }
+                }
+                Err(error) => log::debug!("SSH handshake from {peer} failed: {error}"),
+            }
+        });
+    }
+}
+
 impl Server for SshServer {
     type Handler = SshSession;
 

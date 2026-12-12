@@ -30,6 +30,7 @@ pub struct EventLogger {
     vector_sender: Option<SyncSender<Vec<u8>>>,
     vector_http_sender: Option<SyncSender<Vec<u8>>>,
     token_scanner: Option<Arc<TokenStore>>,
+    policy: Option<crate::central::Policy>,
 }
 
 enum Output {
@@ -68,6 +69,7 @@ impl EventLogger {
             vector_sender,
             vector_http_sender,
             token_scanner: None,
+            policy: None,
         })
     }
 
@@ -76,6 +78,25 @@ impl EventLogger {
     pub fn with_token_scanner(mut self, store: Arc<TokenStore>) -> Self {
         self.token_scanner = Some(store);
         self
+    }
+
+    /// Applies the central policy: events from ignored addresses are dropped
+    /// and tagged addresses' events carry `ip_tags` and `ip_rules`.
+    pub fn with_policy(mut self, policy: crate::central::Policy) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+
+    pub fn policy(&self) -> Option<&crate::central::Policy> {
+        self.policy.as_ref()
+    }
+
+    /// Whether a datagram from `peer` is handled (central policy blocks and
+    /// tarpits drop them).
+    pub fn admits_datagram(&self, peer: SocketAddr) -> bool {
+        self.policy
+            .as_ref()
+            .is_none_or(|policy| policy.admits_datagram(peer))
     }
 
     /// A logger that formats every event (so serialization is exercised) and
@@ -90,6 +111,7 @@ impl EventLogger {
             vector_sender: None,
             vector_http_sender: None,
             token_scanner: None,
+            policy: None,
         }
     }
 
@@ -105,6 +127,11 @@ impl EventLogger {
         detail: Option<&str>,
         mut fields: Map<String, Value>,
     ) {
+        if let Some(policy) = &self.policy
+            && policy.annotate(peer, &mut fields).is_none()
+        {
+            return;
+        }
         crate::intel::annotate(detail, &mut fields);
         let sightings = match &self.token_scanner {
             Some(store)
@@ -552,6 +579,45 @@ fn run_vector_http_sink(settings: VectorHttp, receiver: Receiver<Vec<u8>>) {
             return;
         }
     }
+}
+
+/// GETs `url` (http or https, verified against the system roots) and returns
+/// the body, refusing bodies over `limit` bytes and non-2xx statuses.
+pub(crate) fn http_get(url: &str, limit: usize) -> io::Result<Vec<u8>> {
+    static TLS: std::sync::OnceLock<Result<Arc<ClientConfig>, String>> = std::sync::OnceLock::new();
+    let endpoint = parse_vector_http_url(url)?;
+    let address = (endpoint.host.as_str(), endpoint.port)
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "host resolved to no addresses"))?;
+    let mut tcp = TcpStream::connect_timeout(&address, Duration::from_secs(10))?;
+    tcp.set_read_timeout(Some(Duration::from_secs(30)))?;
+    tcp.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: owl/{}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+        endpoint.path,
+        endpoint.host_header,
+        env!("CARGO_PKG_VERSION")
+    );
+    if !endpoint.secure {
+        tcp.write_all(request.as_bytes())?;
+        return crate::central::read_http_response(tcp, limit);
+    }
+    let tls = TLS
+        .get_or_init(|| vector_http_tls_config().map_err(|error| error.to_string()))
+        .clone()
+        .map_err(io::Error::other)?;
+    let server_name = endpoint
+        .host
+        .parse::<IpAddr>()
+        .map(|address| ServerName::IpAddress(address.into()))
+        .or_else(|_| ServerName::try_from(endpoint.host.clone()).map_err(|_| ()))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid TLS server name"))?;
+    let connection = ClientConnection::new(tls, server_name).map_err(invalid_data)?;
+    let mut stream = StreamOwned::new(connection, tcp);
+    stream.write_all(request.as_bytes())?;
+    stream.flush()?;
+    crate::central::read_http_response(stream, limit)
 }
 
 fn vector_http_tls_config() -> io::Result<Arc<ClientConfig>> {

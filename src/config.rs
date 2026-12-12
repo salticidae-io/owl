@@ -32,6 +32,20 @@ pub struct VectorHttp {
     pub flush_interval: Duration,
 }
 
+/// Where owl polls its central policy from (see `central`).
+#[derive(Debug, Clone)]
+pub struct CentralConfig {
+    pub url: String,
+    /// The 32-byte Ed25519 key that must have signed the document.
+    pub public_key: Vec<u8>,
+    pub interval: Duration,
+    /// The last good document, loaded at startup.
+    pub cache: PathBuf,
+}
+
+pub const DEFAULT_CENTRAL_CACHE: &str = "central/policy.json";
+const DEFAULT_CENTRAL_INTERVAL_SECS: u64 = 60;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub ssh_listen: SocketAddr,
@@ -86,6 +100,7 @@ pub struct Config {
     pub group: Option<String>,
     pub chroot: Option<PathBuf>,
     pub keep_root: bool,
+    pub central: Option<CentralConfig>,
 }
 
 #[derive(Default, Deserialize)]
@@ -111,6 +126,16 @@ struct FileConfig {
     acme: Option<AcmeFileConfig>,
     logging: Option<LoggingFileConfig>,
     privileges: Option<PrivilegesFileConfig>,
+    central: Option<CentralFileConfig>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CentralFileConfig {
+    url: Option<String>,
+    public_key: Option<String>,
+    interval_secs: Option<u64>,
+    cache: Option<PathBuf>,
 }
 
 #[derive(Default, Deserialize)]
@@ -380,6 +405,18 @@ pub struct Cli {
     chroot: Option<PathBuf>,
     #[arg(long = "keep-root", action = clap::ArgAction::SetTrue)]
     keep_root: bool,
+    /// URL of the signed central policy (https://, http:// or file:PATH)
+    #[arg(long)]
+    central_url: Option<String>,
+    /// Base64 Ed25519 public key that must have signed the central policy
+    #[arg(long)]
+    central_public_key: Option<String>,
+    /// Seconds between central policy fetches (default 60)
+    #[arg(long)]
+    central_interval: Option<u64>,
+    /// Where the last good central policy is kept (default central/policy.json)
+    #[arg(long)]
+    central_cache: Option<PathBuf>,
 }
 
 impl Config {
@@ -443,6 +480,10 @@ impl Config {
         let mut group = None;
         let mut chroot = None;
         let mut keep_root = false;
+        let mut central_url: Option<String> = None;
+        let mut central_public_key: Option<String> = None;
+        let mut central_interval = DEFAULT_CENTRAL_INTERVAL_SECS;
+        let mut central_cache = PathBuf::from(DEFAULT_CENTRAL_CACHE);
         if let Some(path) = &cli.config {
             let contents = std::fs::read_to_string(path)
                 .map_err(|error| format!("cannot read config file {}: {error}", path.display()))?;
@@ -624,6 +665,12 @@ impl Config {
                 if let Some(value) = privileges.keep_root {
                     keep_root = value;
                 }
+            }
+            if let Some(central) = file.central {
+                central_url = central.url.or(central_url);
+                central_public_key = central.public_key.or(central_public_key);
+                central_interval = central.interval_secs.unwrap_or(central_interval);
+                central_cache = central.cache.unwrap_or(central_cache);
             }
         }
 
@@ -858,6 +905,34 @@ impl Config {
         if cli.keep_root {
             keep_root = true;
         }
+        central_url = cli.central_url.or(central_url);
+        central_public_key = cli.central_public_key.or(central_public_key);
+        central_interval = cli.central_interval.unwrap_or(central_interval);
+        central_cache = cli.central_cache.unwrap_or(central_cache);
+        let central = match (central_url, central_public_key) {
+            (None, None) => None,
+            (Some(url), Some(key)) => {
+                if !url.starts_with("file:") {
+                    crate::events::validate_vector_http_url(&url)
+                        .map_err(|error| format!("invalid central policy URL: {error}"))?;
+                }
+                if !(10..=86_400).contains(&central_interval) {
+                    return Err("central policy interval must be 10 to 86400 seconds".into());
+                }
+                Some(CentralConfig {
+                    url,
+                    public_key: crate::central::parse_public_key(&key)?,
+                    interval: Duration::from_secs(central_interval),
+                    cache: central_cache,
+                })
+            }
+            _ => {
+                return Err(
+                    "a central policy needs both a URL and a public key (--central-url, --central-public-key)"
+                        .into(),
+                );
+            }
+        };
 
         if tls_mode == TlsMode::File && (tls_cert.is_none() || tls_key.is_none()) {
             return Err("--tls-mode file requires both --tls-cert and --tls-key".into());
@@ -992,6 +1067,7 @@ impl Config {
             group,
             chroot,
             keep_root,
+            central,
         })
     }
 }
@@ -1361,6 +1437,70 @@ mod tests {
         let main = main.to_str().unwrap();
         assert!(parse(&["--config", main]));
         assert!(!parse(&["--config", main, "--no-http-oob-bait"]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn central_policy_needs_url_and_key_together() {
+        let parse = |args: &[&str]| {
+            Config::parse_args(
+                std::iter::once("owl")
+                    .chain(args.iter().copied())
+                    .map(str::to_string),
+            )
+        };
+        let key = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=";
+        assert!(parse(&[]).unwrap().central.is_none());
+        let central = parse(&[
+            "--central-url",
+            "https://example.net/p.json",
+            "--central-public-key",
+            key,
+        ])
+        .unwrap()
+        .central
+        .unwrap();
+        assert_eq!(central.public_key.len(), 32);
+        assert_eq!(central.interval, Duration::from_secs(60));
+        assert_eq!(central.cache, PathBuf::from("central/policy.json"));
+        assert!(parse(&["--central-url", "https://example.net/p.json"]).is_err());
+        assert!(parse(&["--central-public-key", key]).is_err());
+        assert!(parse(&["--central-url", "ftp://x", "--central-public-key", key]).is_err());
+        assert!(
+            parse(&[
+                "--central-url",
+                "file:/tmp/p",
+                "--central-public-key",
+                "AAAA"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--central-url",
+                "file:/tmp/p",
+                "--central-public-key",
+                key,
+                "--central-interval",
+                "5"
+            ])
+            .is_err()
+        );
+
+        let dir = std::env::temp_dir().join(format!("owl-central-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let main = dir.join("owl.yaml");
+        std::fs::write(
+            &main,
+            format!("central:\n  url: file:/tmp/p.json\n  public_key: {key}\n  interval_secs: 300\n  cache: /tmp/c.json\n"),
+        )
+        .unwrap();
+        let central = parse(&["--config", main.to_str().unwrap()])
+            .unwrap()
+            .central
+            .unwrap();
+        assert_eq!(central.interval, Duration::from_secs(300));
+        assert_eq!(central.cache, PathBuf::from("/tmp/c.json"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -89,6 +89,9 @@ pub async fn serve_http(listener: TcpListener, settings: WebSettings) -> io::Res
     );
     loop {
         let (stream, peer) = listener.accept().await?;
+        let Some(stream) = crate::central::admit(&settings.events, "http", stream, peer) else {
+            continue;
+        };
         let settings = settings.clone();
         tokio::spawn(async move {
             if let Err(error) = handle_connection(stream, peer, settings, false, None).await {
@@ -111,6 +114,9 @@ pub async fn serve_https(
     );
     loop {
         let (stream, peer) = listener.accept().await?;
+        let Some(stream) = crate::central::admit(&settings.events, "https", stream, peer) else {
+            continue;
+        };
         let acceptor = acceptor.clone();
         let settings = settings.clone();
         tokio::spawn(async move {

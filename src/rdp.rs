@@ -33,6 +33,9 @@ pub async fn serve(
     log::info!("RDP honeypot listening on {address}");
     loop {
         let (stream, peer) = listener.accept().await?;
+        let Some(stream) = crate::central::admit(&events, "rdp", stream, peer) else {
+            continue;
+        };
         let acceptor = acceptor.clone();
         let events = events.clone();
         tokio::spawn(async move {
