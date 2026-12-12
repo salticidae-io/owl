@@ -103,8 +103,9 @@ impl EventLogger {
         peer: &str,
         username: Option<&str>,
         detail: Option<&str>,
-        fields: Map<String, Value>,
+        mut fields: Map<String, Value>,
     ) {
+        crate::intel::annotate(detail, &mut fields);
         let sightings = match &self.token_scanner {
             Some(store)
                 if !matches!(

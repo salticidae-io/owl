@@ -99,7 +99,15 @@ CREATE TABLE IF NOT EXISTS owl.events
     seen_in_event LowCardinality(String),
     injection_step Nullable(UInt8),
     injection_challenge LowCardinality(String),
-    agent_report String
+    agent_report String,
+
+    oob_hosts Array(String),
+    oob_domains Array(String),
+    oob_providers Array(LowCardinality(String)),
+    scanner LowCardinality(String),
+    scanner_engagement String,
+    agent_markers Array(LowCardinality(String)),
+    http_bait LowCardinality(String)
 )
 ENGINE = MergeTree
 PARTITION BY toYYYYMM(timestamp)
@@ -198,6 +206,39 @@ WHERE event_type IN (
     'ssh_injection_triggered',
     'injection_token_seen'
 );
+
+-- Upgrade path for out-of-band callback indicators and bait endpoints.
+ALTER TABLE owl.events
+    ADD COLUMN IF NOT EXISTS oob_hosts Array(String),
+    ADD COLUMN IF NOT EXISTS oob_domains Array(String),
+    ADD COLUMN IF NOT EXISTS oob_providers Array(LowCardinality(String)),
+    ADD COLUMN IF NOT EXISTS scanner LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS scanner_engagement String,
+    ADD COLUMN IF NOT EXISTS agent_markers Array(LowCardinality(String)),
+    ADD COLUMN IF NOT EXISTS http_bait LowCardinality(String);
+
+-- Events that named a callback host, a scanner identity or framing markers.
+-- oob_domains with oob_providers = 'interactsh_self_hosted' are callback
+-- servers the operator runs.
+CREATE OR REPLACE VIEW owl.oob_indicators AS
+SELECT
+    timestamp,
+    host,
+    service,
+    event_type,
+    src_ip,
+    user_agent,
+    path,
+    http_bait,
+    oob_hosts,
+    oob_domains,
+    oob_providers,
+    scanner,
+    scanner_engagement,
+    agent_markers,
+    message
+FROM owl.events
+WHERE notEmpty(oob_hosts) OR scanner != '' OR notEmpty(agent_markers);
 
 -- Optional retention policy; uncomment and choose an appropriate duration.
 -- ALTER TABLE owl.events MODIFY TTL timestamp + INTERVAL 90 DAY;

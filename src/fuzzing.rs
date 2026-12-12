@@ -93,6 +93,7 @@ pub fn http(data: &[u8]) {
                 &crate::injection::InjectionConfig::for_tests(),
                 &[0],
             ))),
+            oob_bait: true,
         };
         session(data, |stream| {
             crate::web::handle_connection(stream, peer(), settings, false, None)

@@ -81,6 +81,20 @@ path = "/var/log/vector/owl-injection-hits-%Y-%m-%d.jsonl"
 encoding.codec = "json"
 framing.method = "newline_delimited"
 
+# Events that named an out-of-band callback host, a scanner identity such as
+# ARTEX, or agent framing markers.
+[transforms.owl_oob_indicators]
+type = "filter"
+inputs = ["owl_normalize"]
+condition = 'exists(.oob_hosts) || exists(.scanner) || exists(.agent_markers)'
+
+[sinks.owl_oob_indicators_file]
+type = "file"
+inputs = ["owl_oob_indicators"]
+path = "/var/log/vector/owl-oob-indicators-%Y-%m-%d.jsonl"
+encoding.codec = "json"
+framing.method = "newline_delimited"
+
 # Alternative to the socket source above: replace [sources.owl_socket] with
 # this file source and change the owl_normalize input to ["owl_file"].
 # [sources.owl_file]

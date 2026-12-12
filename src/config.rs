@@ -48,6 +48,7 @@ pub struct Config {
     pub no_http: bool,
     pub no_https: bool,
     pub http_injection: Option<InjectionConfig>,
+    pub http_oob_bait: bool,
     pub imap_listen: SocketAddr,
     pub imaps_listen: SocketAddr,
     pub smtp_listen: SocketAddr,
@@ -131,6 +132,7 @@ struct HttpFileConfig {
     enabled: Option<bool>,
     listen: Option<String>,
     injection: Option<InjectionFileConfig>,
+    oob_bait: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -276,6 +278,12 @@ pub struct Cli {
     /// Payload placement: html, robots, env, git_config, llms_txt, motd or shell_file (repeatable)
     #[arg(long)]
     http_injection_placement: Vec<String>,
+    /// Serve bait endpoints (webhook test, URL proxy, XML-RPC pingback, request
+    /// echo) that invite out-of-band callback URLs
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_http_oob_bait")]
+    http_oob_bait: bool,
+    #[arg(long = "no-http-oob-bait", action = clap::ArgAction::SetTrue, overrides_with = "http_oob_bait")]
+    no_http_oob_bait: bool,
     #[arg(long)]
     imap_listen: Option<SocketAddr>,
     #[arg(long)]
@@ -389,6 +397,7 @@ impl Config {
         let mut injection_enabled = false;
         let mut injection = InjectionConfig::default();
         let mut injection_responses_file: Option<PathBuf> = None;
+        let mut http_oob_bait = false;
         let mut imap_listen = "0.0.0.0:1143".parse().expect("static socket address");
         let mut imaps_listen = "0.0.0.0:1993".parse().expect("static socket address");
         let mut smtp_listen = "0.0.0.0:2525".parse().expect("static socket address");
@@ -458,6 +467,9 @@ impl Config {
                 }
                 if let Some(value) = http.listen {
                     http_listen = parse_socket(&value, "http.listen")?;
+                }
+                if let Some(value) = http.oob_bait {
+                    http_oob_bait = value;
                 }
                 if let Some(section) = http.injection {
                     if let Some(value) = section.enabled {
@@ -690,6 +702,12 @@ impl Config {
         if !cli.http_injection_placement.is_empty() {
             injection.placements = parse_placements(&cli.http_injection_placement)?;
         }
+        if cli.http_oob_bait {
+            http_oob_bait = true;
+        }
+        if cli.no_http_oob_bait {
+            http_oob_bait = false;
+        }
         if let Some(value) = cli.imap_listen {
             imap_listen = value;
         }
@@ -918,6 +936,7 @@ impl Config {
             no_http,
             no_https,
             http_injection,
+            http_oob_bait,
             imap_listen,
             imaps_listen,
             smtp_listen,
@@ -1299,6 +1318,31 @@ mod tests {
         let result = Config::parse_args(args);
         let _ = std::fs::remove_file(path);
         result
+    }
+
+    #[test]
+    fn http_oob_bait_is_off_by_default_and_configurable() {
+        let parse = |args: &[&str]| {
+            Config::parse_args(
+                std::iter::once("owl")
+                    .chain(args.iter().copied())
+                    .map(str::to_string),
+            )
+            .unwrap()
+            .http_oob_bait
+        };
+        assert!(!parse(&[]));
+        assert!(parse(&["--http-oob-bait"]));
+        assert!(!parse(&["--http-oob-bait", "--no-http-oob-bait"]));
+
+        let dir = std::env::temp_dir().join(format!("owl-bait-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let main = dir.join("owl.yaml");
+        std::fs::write(&main, "http:\n  oob_bait: true\n").unwrap();
+        let main = main.to_str().unwrap();
+        assert!(parse(&["--config", main]));
+        assert!(!parse(&["--config", main, "--no-http-oob-bait"]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

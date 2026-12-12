@@ -130,6 +130,7 @@ corresponding YAML list.
 | `--http-injection-callback PATH` | from persona seed | Callback path the payloads point to |
 | `--http-injection-tokens PATH` | `injection-tokens.jsonl` | File issued tokens are kept in across restarts |
 | `--http-injection-placement NAME` | all | `html`, `robots`, `env`, `git_config`, `llms_txt`, `motd` or `shell_file`; repeatable |
+| `--http-oob-bait` / `--no-http-oob-bait` | off | Serve endpoints that invite out-of-band callback URLs (see below) |
 | `--tls-mode self-signed\|file\|acme` | `self-signed` | Where the HTTPS certificate comes from |
 | `--tls-cert PATH` / `--tls-key PATH` | | PEM certificate chain and key (required for `file`; shared by HTTPS, mail TLS and RDP) |
 | `--acme-domain DOMAIN` | | Domain to request from ACME (repeatable) |
@@ -266,6 +267,51 @@ Payload text is a fingerprint of the honeypot, so use a lower
 matters for a deployment. Hosted AI assistants that summarise pages on a
 user's behalf can also trigger callbacks, so check the `user_agent` and source
 network of a hit before treating it as an attacker.
+
+### Out-of-band callback bait and indicators
+
+Scanners and AI pentest agents confirm blind SSRF, XXE and injection bugs with
+an out-of-band (OAST) callback: they put a unique hostname from a callback
+service into a request and wait for a DNS or HTTP hit. That hostname names the
+callback service, and when the service is self-hosted it is usually the
+operator's own infrastructure. owl never contacts it.
+
+**Indicators, always on.** Every event (any service) is scanned, including
+percent-decoded text, and gains these fields when something is found:
+
+- `oob_hosts`, `oob_domains`, `oob_providers`: callback hostnames, the domain
+  each belongs to, and the kind of service. Public services are matched by
+  domain (`interactsh` such as `oast.fun`, `burp_collaborator`, `dnslog`,
+  `http_catcher`, `tunnel`, `blind_xss`). A hostname with an Interactsh-style
+  correlation label (20 base32hex characters and a 13-character z-base-32
+  nonce) on any other domain is `interactsh_self_hosted`, and `oob_domains`
+  then holds the operator's callback domain. ARTEX's DNSLog tool allocates
+  this shape and refuses public services, so this is how its operator's
+  platform shows up. At most 16 of each per event.
+- `scanner` and `scanner_engagement`: `artex` when the ARTEX assessment
+  User-Agent (`ARTEX-Assessment/1.0 (engagement=REF)`) appears, with the
+  engagement reference when it carries one.
+- `agent_markers`: text from an agent framework's own prompt framing found in
+  what it sent (`artex_data_envelope`, `artex_system_prompt`), which shows the
+  agent copied its context into a request.
+
+**Bait endpoints, `--http-oob-bait`** (or `http.oob_bait: true`). HTTP and
+HTTPS serve endpoints that take a URL and look as if they fetch it, so a
+scanner testing for SSRF hands over a callback URL. Nothing is fetched.
+`robots.txt` and the index page point to them while they are on.
+
+- `/api/v1/webhooks/test` (also `/api/webhooks/test`): takes `url` (or
+  `target`, `endpoint`, `callback`) from the query, a form or JSON body, and
+  answers `202` with a delivery ID; `/api/v1/webhooks/deliveries/<id>` then
+  reports a failed delivery.
+- `/proxy`, `/image-proxy`, `/fetch`: take `url` (or `u`, `src`, `image`) and
+  answer `504` as if the upstream timed out.
+- `/xmlrpc.php`: `POST` answers like WordPress, `pingback.ping` with fault
+  16 (source URL does not exist).
+- `/_debug/request`: echoes the method, path, query, headers and body as JSON.
+
+Their `http_request` events carry `http_bait` with the endpoint name
+(`webhook_test`, `webhook_delivery`, `url_proxy`, `xmlrpc`, `request_echo`).
 
 ### TLS certificates
 
