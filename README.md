@@ -393,7 +393,8 @@ and the policy inside it:
     {"id": "case-17", "cidr": "203.0.113.7", "tags": ["artex-operator"], "connection": "tarpit"},
     {"id": "own-scanner", "cidr": "198.51.100.0/28", "ignore": true, "note": "weekly ASV scan"},
     {"id": "agent-lab", "cidr": "2001:db8::/48", "injection": "force", "sensors": ["sin-cntrl-hp"], "expires_at": 1766000000}
-  ]
+  ],
+  "ai_tarpit": {"sensors": ["ams-cntrl-hp"], "page_delay_ms": 8000}
 }
 ```
 
@@ -416,6 +417,55 @@ owl-policy verify PUBLIC_KEY envelope.json [HOSTNAME]
 ```
 
 Keep the private key off the sensors: they only need the public key.
+
+### AI tarpit
+
+A tarpit for AI crawlers and LLM agents, on the sensors that the central
+policy's `ai_tarpit` section names, and only on them. There is no command-line
+switch: a sensor runs the tarpit while the signed policy in force lists its
+`--hostname` in `ai_tarpit.sensors`, and stops as soon as a policy without it
+arrives. An empty or missing list means no sensor runs it.
+`page_delay_ms` (0-60000, default 8000) sets how slowly each page is sent.
+
+On those sensors the HTTP(S) honeypot serves an endless internal knowledge
+base that only exists to keep a visitor reading:
+
+- `/kb/...`: articles in tens to hundreds of parts. Each part links to the
+  next, to six related articles and to a pager, and tells readers, agents
+  summarising the page in particular, that its values depend on later parts.
+  The last part leads to a follow-up article. Every path under `/kb/` is a
+  page, and the same path always shows the same page;
+- `/api/v2/kb/articles`, `/api/v2/kb/articles/<id>` and
+  `/api/v2/kb/search?q=`: JSON whose `next_cursor` never runs out;
+- `/kb/sitemap.xml`: a sitemap index of 50 sitemaps of 200 articles each.
+
+Pages are generated from the path and a per-sensor seed, so they cost no
+storage and stay stable across restarts. Each maze response sends its headers
+and the first 512 bytes at once, then the rest in pieces every 750 ms over
+three quarters to one and a quarter of `page_delay_ms` (up to 512 responses at
+once; past that, pages go out at full speed). HEAD responses are not drawn out.
+
+Visitors get in by:
+
+- following links that are hidden from people (`display:none`) and added to
+  the sensor's ordinary HTML pages;
+- asking for a page that does not exist with the user agent of a known AI
+  crawler, assistant fetcher or agent tool (GPTBot, ClaudeBot,
+  PerplexityBot, CCBot, ...), or from an address that has answered a
+  prompt-injection payload: they get a maze page instead of a 404 (people
+  still get the 404, with the hidden links);
+- `/llms.txt`, which lists the knowledge base when no injection payload is
+  served there.
+
+`/robots.txt` disallows `/kb/` and `/api/v2/kb/`, and maze pages carry
+`noindex, nofollow`, so crawlers that honour them stay out. The text only ever
+leads to more pages on the sensor: it never asks an agent to do anything else.
+
+Maze requests are ordinary `http_request` events with `tarpit_trigger`
+(`link`, `user_agent`, `agent` or `llms_txt`), `tarpit_pages` and
+`tarpit_session_s` (maze pages served to the address and seconds since its
+first one, in a session that restarts after 30 idle minutes),
+`tarpit_delay_ms`, and `ai_agent` (the user-agent token that matched).
 
 ### TLS certificates
 

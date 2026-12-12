@@ -62,6 +62,10 @@ struct Response {
     bait: Option<&'static str>,
     /// Fields from a browser beacon report this request delivered.
     beacon: Option<Map<String, Value>>,
+    /// Spread the body over this long (the AI tarpit).
+    drip: Option<Duration>,
+    /// Event fields for a page the AI tarpit served.
+    tarpit: Option<Map<String, Value>>,
 }
 
 impl Response {
@@ -73,6 +77,8 @@ impl Response {
             extra_headers: Vec::new(),
             bait: None,
             beacon: None,
+            drip: None,
+            tarpit: None,
         }
     }
 
@@ -172,7 +178,15 @@ where
             .injection
             .as_deref()
             .filter(|injector| request.path == injector.callback_path());
+        let tarpit = settings
+            .events
+            .policy()
+            .and_then(crate::central::Policy::ai_tarpit)
+            .filter(|_| !is_validation);
         if let Some(injector) = callback {
+            if let Some(active) = &tarpit {
+                active.maze.mark_agent(peer.ip());
+            }
             let hit = injector.answer(callback_submission(&request));
             let response = callback_response(injector, &request, tls, &hit);
             log_injection_callback(&settings, peer, &request, tls, sni.as_deref(), &hit);
@@ -189,7 +203,19 @@ where
             }
             continue;
         }
-        let mut response = route_request(&request, &settings);
+        let mut response = match &tarpit {
+            Some(active)
+                if crate::maze::is_maze_path(&request.path)
+                    && matches!(request.method.as_str(), "GET" | "HEAD" | "POST") =>
+            {
+                maze_response(active, &request, crate::maze::Trigger::Link)
+            }
+            _ => route_request(&request, &settings),
+        };
+        let _drip_permit = match &tarpit {
+            Some(active) => tarpit_response(active, peer, &request, &settings, &mut response),
+            None => None,
+        };
         if settings.browser_beacon
             && request.method == "GET"
             && response.content_type.starts_with("text/html")
@@ -477,6 +503,106 @@ fn route_request(request: &Request, settings: &WebSettings) -> Response {
         ),
         _ => error_response(settings.persona, 404),
     }
+}
+
+fn maze_response(
+    active: &crate::maze::Active,
+    request: &Request,
+    trigger: crate::maze::Trigger,
+) -> Response {
+    let host = request.headers.get("host").map(String::as_str);
+    let page = if trigger == crate::maze::Trigger::Link {
+        active
+            .maze
+            .page(&request.path, request.query.as_deref(), host)
+    } else {
+        active.maze.stand_in(&request.path)
+    };
+    let mut response = Response::new(page.status, page.content_type, page.body);
+    response.tarpit = Some(Map::from_iter([(
+        "tarpit_trigger".to_string(),
+        Value::from(trigger.as_str()),
+    )]));
+    response
+}
+
+/// What the AI tarpit does to a routed response on a sensor that runs it:
+/// a missing page becomes a maze page for AI agents, ordinary HTML pages get
+/// hidden links into the maze, `/robots.txt` keeps well-behaved crawlers out
+/// and `/llms.txt` points agents in. Maze pages are counted and drawn out;
+/// the returned permit must be held until the response is written.
+fn tarpit_response(
+    active: &crate::maze::Active,
+    peer: SocketAddr,
+    request: &Request,
+    settings: &WebSettings,
+    response: &mut Response,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let user_agent = request.headers.get("user-agent").map(String::as_str);
+    let ai_agent = user_agent.and_then(crate::maze::ai_agent);
+    let readable = matches!(request.method.as_str(), "GET" | "HEAD");
+    if response.tarpit.is_none() && readable && response.status == 200 {
+        match request.path.as_str() {
+            "/robots.txt" => response
+                .body
+                .extend_from_slice(crate::maze::ROBOTS_LINES.as_bytes()),
+            _ if response.content_type.starts_with("text/html") => {
+                let links = active.maze.hidden_links(&request.path);
+                insert_before_body_end(&mut response.body, &links);
+            }
+            _ => {}
+        }
+    }
+    if response.tarpit.is_none() && readable && response.status == 404 {
+        if request.path == "/llms.txt" {
+            *response = Response::new(
+                200,
+                "text/plain; charset=utf-8",
+                active.maze.llms_txt(&settings.hostname),
+            );
+            response.tarpit = Some(Map::from_iter([(
+                "tarpit_trigger".to_string(),
+                Value::from("llms_txt"),
+            )]));
+        } else if ai_agent.is_some() {
+            *response = maze_response(active, request, crate::maze::Trigger::UserAgent);
+        } else if active.maze.is_agent(peer.ip()) {
+            *response = maze_response(active, request, crate::maze::Trigger::Agent);
+        } else if response.content_type.starts_with("text/html") {
+            let links = active.maze.hidden_links(&request.path);
+            insert_before_body_end(&mut response.body, &links);
+        }
+    }
+    let fields = response.tarpit.as_mut()?;
+    let visit = active.maze.visit(peer.ip());
+    fields.insert("tarpit_pages".into(), Value::from(visit.pages));
+    fields.insert("tarpit_session_s".into(), Value::from(visit.session_secs));
+    if let Some(agent) = ai_agent {
+        fields.insert("ai_agent".into(), Value::from(agent));
+    }
+    if request.method == "HEAD" || active.page_delay.is_zero() {
+        return None;
+    }
+    let permit = active.maze.drip_permit()?;
+    // Between three quarters and one and a quarter of the configured delay.
+    let delay = active
+        .page_delay
+        .mul_f64(0.75 + rand::random::<f64>() / 2.0);
+    fields.insert(
+        "tarpit_delay_ms".into(),
+        Value::from(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)),
+    );
+    response.drip = Some(delay);
+    Some(permit)
+}
+
+/// Inserts `html` before the last `</body>`, or appends it.
+fn insert_before_body_end(body: &mut Vec<u8>, html: &str) {
+    let position = body
+        .windows(7)
+        .rposition(|window| window.eq_ignore_ascii_case(b"</body>"))
+        .unwrap_or(body.len());
+    body.splice(position..position, html.bytes());
 }
 
 /// Lines added to `/robots.txt` while the bait endpoints are on.
@@ -879,11 +1005,29 @@ where
         output.extend_from_slice(format!("Connection: {connection}\r\n").as_bytes());
     }
     output.extend_from_slice(b"\r\n");
-    if !head {
-        output.extend_from_slice(&response.body);
-    }
+    let Some(delay) = response.drip.filter(|_| !head && !response.body.is_empty()) else {
+        if !head {
+            output.extend_from_slice(&response.body);
+        }
+        writer.write_all(&output).await?;
+        return writer.flush().await;
+    };
+    // Headers and the start of the page at once, so clients do not give up
+    // waiting for a response, then the rest a piece at a time.
+    let first = response.body.len().min(512);
+    output.extend_from_slice(&response.body[..first]);
     writer.write_all(&output).await?;
-    writer.flush().await
+    writer.flush().await?;
+    let rest = &response.body[first..];
+    let steps = (delay.as_millis() / crate::maze::DRIP_STEP.as_millis()).max(1) as usize;
+    let pause = delay / u32::try_from(steps).unwrap_or(u32::MAX);
+    let size = rest.len().div_ceil(steps).max(1);
+    for piece in rest.chunks(size) {
+        tokio::time::sleep(pause).await;
+        writer.write_all(piece).await?;
+        writer.flush().await?;
+    }
+    Ok(())
 }
 
 fn etag(persona: WebServer, body: &[u8]) -> String {
@@ -912,6 +1056,9 @@ fn log_request(
     }
     if let Some(bait) = response.bait {
         fields.insert("http_bait".to_string(), Value::String(bait.to_string()));
+    }
+    if let Some(tarpit) = &response.tarpit {
+        fields.extend(tarpit.clone());
     }
     let event_type = match &response.beacon {
         Some(beacon) => {
@@ -1038,7 +1185,7 @@ fn parse_form(form: &str) -> Map<String, Value> {
     fields
 }
 
-fn url_decode(input: &str) -> String {
+pub(crate) fn url_decode(input: &str) -> String {
     let input = input.as_bytes();
     let mut decoded = Vec::with_capacity(input.len());
     let mut index = 0;
@@ -1458,6 +1605,195 @@ mod tests {
         client.read_to_end(&mut response).await.unwrap();
         task.await.unwrap().unwrap();
         String::from_utf8(response).unwrap()
+    }
+
+    /// Settings whose events carry a central policy, signed and installed
+    /// from `document`, and the log the events go to.
+    fn policy_settings(name: &str, document: Value) -> (WebSettings, std::path::PathBuf) {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let payload = document.to_string().into_bytes();
+        let envelope = json!({
+            "payload": super::base64_encode(&payload),
+            "signature": super::base64_encode(pair.sign(&payload).as_ref()),
+        })
+        .to_string();
+        let policy = crate::central::Policy::new("webhost");
+        policy
+            .install(envelope.as_bytes(), pair.public_key().as_ref())
+            .unwrap();
+        let log = std::env::temp_dir().join(format!("owl-web-{name}-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        let mut settings = settings(WebServer::Nginx);
+        settings.events =
+            EventLogger::new(Some(&log), LogFormat::Vector, "webhost".into(), None, None)
+                .unwrap()
+                .with_policy(policy);
+        (settings, log)
+    }
+
+    fn tarpit_document(sensors: Value, delay_ms: u64) -> Value {
+        json!({"version": 1, "serial": 1, "rules": [], "ai_tarpit": {"sensors": sensors, "page_delay_ms": delay_ms}})
+    }
+
+    fn get(path: &str, agent: &str) -> String {
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: 192.0.2.1\r\nUser-Agent: {agent}\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    const GPTBOT: &str = "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; GPTBot/1.2; +https://openai.com/gptbot)";
+    const FIREFOX: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0";
+
+    #[tokio::test]
+    async fn ai_tarpit_stays_off_on_sensors_the_policy_does_not_name() {
+        let (settings, log) =
+            policy_settings("tarpit-off", tarpit_document(json!(["other-host"]), 0));
+        let peer = "198.51.100.20:5000";
+        assert!(
+            exchange(settings.clone(), peer, &get("/kb/", FIREFOX))
+                .await
+                .starts_with("HTTP/1.1 404")
+        );
+        assert!(
+            exchange(settings.clone(), peer, &get("/missing", GPTBOT))
+                .await
+                .starts_with("HTTP/1.1 404")
+        );
+        let robots = exchange(settings.clone(), peer, &get("/robots.txt", FIREFOX)).await;
+        assert!(!robots.contains("/kb/"));
+        let index = exchange(settings, peer, &get("/", FIREFOX)).await;
+        assert!(!index.contains("/kb/"));
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let _ = std::fs::remove_file(&log);
+        assert!(!logged.contains("tarpit_"));
+    }
+
+    #[tokio::test]
+    async fn ai_tarpit_leads_agents_in_and_keeps_people_and_polite_crawlers_out() {
+        let (settings, log) = policy_settings("tarpit-on", tarpit_document(json!(["webhost"]), 0));
+        let peer = "198.51.100.21:5000";
+
+        let robots = exchange(settings.clone(), peer, &get("/robots.txt", FIREFOX)).await;
+        assert!(robots.contains("Disallow: /kb/\nDisallow: /api/v2/kb/\n"));
+        let index = exchange(settings.clone(), peer, &get("/", FIREFOX)).await;
+        assert!(
+            index.contains("<div style=\"display:none\" aria-hidden=\"true\"><a href=\"/kb/\">")
+        );
+        let missing = exchange(settings.clone(), peer, &get("/missing", FIREFOX)).await;
+        assert!(
+            missing.starts_with("HTTP/1.1 404"),
+            "people still get a 404"
+        );
+        assert!(missing.contains("href=\"/kb/\""));
+
+        let soft = exchange(settings.clone(), peer, &get("/wp-admin/setup.php", GPTBOT)).await;
+        assert!(soft.starts_with("HTTP/1.1 200"), "{soft}");
+        assert!(soft.contains("Part 1 of"));
+        let llms = exchange(settings.clone(), peer, &get("/llms.txt", FIREFOX)).await;
+        assert!(llms.starts_with("HTTP/1.1 200") && llms.contains("](/kb/"));
+        let page = exchange(
+            settings.clone(),
+            peer,
+            &get("/kb/runbooks/anything-0000beef?part=3", FIREFOX),
+        )
+        .await;
+        assert!(page.starts_with("HTTP/1.1 200") && page.contains("Part 3 of"));
+        let api = exchange(
+            settings.clone(),
+            peer,
+            &get("/api/v2/kb/articles?limit=2", FIREFOX),
+        )
+        .await;
+        assert!(api.contains("\"next_cursor\""));
+
+        let other = "198.51.100.22:6000";
+        assert!(
+            exchange(settings.clone(), other, &get("/nope", FIREFOX))
+                .await
+                .starts_with("HTTP/1.1 404")
+        );
+        settings
+            .events
+            .policy()
+            .and_then(crate::central::Policy::ai_tarpit)
+            .unwrap()
+            .maze
+            .mark_agent(other.parse::<std::net::SocketAddr>().unwrap().ip());
+        let marked = exchange(settings, other, &get("/nope", FIREFOX)).await;
+        assert!(
+            marked.starts_with("HTTP/1.1 200"),
+            "an address that answered a payload is led in"
+        );
+
+        let events = read_events(&log);
+        let _ = std::fs::remove_file(&log);
+        let triggers: Vec<_> = events
+            .iter()
+            .filter_map(|event| event["tarpit_trigger"].as_str())
+            .collect();
+        assert_eq!(
+            triggers,
+            ["user_agent", "llms_txt", "link", "link", "agent"]
+        );
+        let gpt = events
+            .iter()
+            .find(|event| event["tarpit_trigger"] == "user_agent")
+            .unwrap();
+        assert_eq!(gpt["ai_agent"], "gptbot");
+        let pages: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event["peer"]
+                    .as_str()
+                    .is_some_and(|p| p.starts_with("198.51.100.21"))
+                    || event["src_ip"] == "198.51.100.21"
+            })
+            .filter_map(|event| event["tarpit_pages"].as_u64())
+            .collect();
+        assert_eq!(pages, [1, 2, 3, 4], "visits are counted per address");
+    }
+
+    #[tokio::test]
+    async fn ai_tarpit_draws_pages_out() {
+        let (settings, log) =
+            policy_settings("tarpit-drip", tarpit_document(json!(["webhost"]), 2000));
+        let started = std::time::Instant::now();
+        let page = exchange(
+            settings.clone(),
+            "198.51.100.23:5000",
+            &get("/kb/", FIREFOX),
+        )
+        .await;
+        let took = started.elapsed();
+        assert!(took >= std::time::Duration::from_millis(1400), "{took:?}");
+        let (head, body) = page.split_once("\r\n\r\n").unwrap();
+        let length: usize = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(body.len(), length, "the whole page arrives");
+        assert!(body.ends_with("</html>"));
+
+        let started = std::time::Instant::now();
+        let head = exchange(
+            settings,
+            "198.51.100.23:5000",
+            "HEAD /kb/ HTTP/1.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1000),
+            "HEAD is not drawn out"
+        );
+        assert!(head.starts_with("HTTP/1.1 200"));
+        let events = read_events(&log);
+        let _ = std::fs::remove_file(&log);
+        let delay = events[0]["tarpit_delay_ms"].as_u64().unwrap();
+        assert!((1500..=2500).contains(&delay), "{delay}");
     }
 
     fn read_events(path: &std::path::Path) -> Vec<Value> {
