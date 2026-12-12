@@ -7,6 +7,7 @@ mod events;
 mod fs;
 mod imap;
 mod injection;
+mod intel;
 mod mail;
 mod mysql;
 mod netbios;
@@ -228,6 +229,7 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         hostname: config.hostname.clone(),
         challenges,
         injection: injector,
+        oob_bait: config.http_oob_bait,
     };
     let http_settings = web_settings.clone();
     let http_future = async move {

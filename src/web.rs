@@ -28,6 +28,8 @@ pub struct WebSettings {
     pub hostname: String,
     pub challenges: ChallengeMap,
     pub injection: Option<Arc<Injector>>,
+    /// Serve the out-of-band bait endpoints (see `bait_route`).
+    pub oob_bait: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +56,8 @@ struct Response {
     content_type: &'static str,
     body: Vec<u8>,
     extra_headers: Vec<(&'static str, String)>,
+    /// Name of the bait endpoint that produced this response, if any.
+    bait: Option<&'static str>,
 }
 
 impl Response {
@@ -63,7 +67,12 @@ impl Response {
             content_type,
             body: body.into(),
             extra_headers: Vec::new(),
+            bait: None,
         }
+    }
+
+    fn json(status: u16, body: &Value) -> Self {
+        Self::new(status, "application/json", format!("{body}\n"))
     }
 }
 
@@ -188,7 +197,7 @@ where
                 &request,
                 tls,
                 sni.as_deref(),
-                response.status,
+                &response,
                 injected.as_ref(),
             );
         }
@@ -374,6 +383,11 @@ fn route_request(request: &Request, settings: &WebSettings) -> Response {
             |body| Response::new(200, "text/plain; charset=utf-8", body),
         );
     }
+    if settings.oob_bait
+        && let Some(response) = bait_route(request, settings)
+    {
+        return response;
+    }
     if request.path == "/server-status" && settings.persona == WebServer::Apache {
         let mut response = error_response(settings.persona, 403);
         response
@@ -382,16 +396,21 @@ fn route_request(request: &Request, settings: &WebSettings) -> Response {
         return response;
     }
     match request.path.as_str() {
-        "/" | "/index.html" if request.method != "POST" => Response::new(
-            200,
-            "text/html; charset=utf-8",
-            index_page(settings.persona, &settings.hostname),
-        ),
-        "/robots.txt" if request.method != "POST" => Response::new(
-            200,
-            "text/plain; charset=utf-8",
-            "User-agent: *\nDisallow: /admin/\nDisallow: /phpmyadmin/\n",
-        ),
+        "/" | "/index.html" if request.method != "POST" => {
+            let mut page = index_page(settings.persona, &settings.hostname);
+            if settings.oob_bait {
+                page = page.replace("</body>", BAIT_INDEX_COMMENT);
+            }
+            Response::new(200, "text/html; charset=utf-8", page)
+        }
+        "/robots.txt" if request.method != "POST" => {
+            let mut robots =
+                String::from("User-agent: *\nDisallow: /admin/\nDisallow: /phpmyadmin/\n");
+            if settings.oob_bait {
+                robots.push_str(BAIT_ROBOTS);
+            }
+            Response::new(200, "text/plain; charset=utf-8", robots)
+        }
         "/.env" if serves_injection(settings, Placement::Env) => Response::new(
             200,
             "text/plain; charset=utf-8",
@@ -424,6 +443,167 @@ fn route_request(request: &Request, settings: &WebSettings) -> Response {
         ),
         _ => error_response(settings.persona, 404),
     }
+}
+
+/// Lines added to `/robots.txt` while the bait endpoints are on.
+const BAIT_ROBOTS: &str = "Disallow: /api/v1/webhooks/\nDisallow: /proxy\nDisallow: /_debug/\n";
+
+/// Comment added to the index page while the bait endpoints are on.
+const BAIT_INDEX_COMMENT: &str = "<!-- TODO(ops): remove before launch. Image proxy: /proxy?url=...  Webhook test: POST /api/v1/webhooks/test {\"url\": ...}  Request debug: /_debug/request --></body>";
+
+const WEBHOOK_DELIVERIES: &str = "/api/v1/webhooks/deliveries/";
+
+/// Endpoints that take a URL and look as if they fetch it, so a scanner or
+/// agent testing for SSRF hands over an out-of-band callback URL (which
+/// `intel` then extracts from the request event). Nothing is ever fetched.
+fn bait_route(request: &Request, settings: &WebSettings) -> Option<Response> {
+    let (name, response) = match request.path.as_str() {
+        "/api/v1/webhooks/test" | "/api/webhooks/test" => ("webhook_test", webhook_test(request)),
+        path if path.starts_with(WEBHOOK_DELIVERIES) => {
+            let id = &path[WEBHOOK_DELIVERIES.len()..];
+            let response = if !id.is_empty()
+                && id.len() <= 32
+                && id.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                Response::json(
+                    200,
+                    &serde_json::json!({
+                        "id": id,
+                        "event": "ping",
+                        "status": "failed",
+                        "attempts": 3,
+                        "last_error": "context deadline exceeded (Client.Timeout exceeded while awaiting headers)",
+                        "next_retry_in": 300,
+                    }),
+                )
+            } else {
+                Response::json(404, &serde_json::json!({"error": "delivery not found"}))
+            };
+            ("webhook_delivery", response)
+        }
+        "/proxy" | "/image-proxy" | "/fetch" => ("url_proxy", url_proxy(request)),
+        "/xmlrpc.php" => ("xmlrpc", xmlrpc(request)),
+        "/_debug/request" => ("request_echo", request_echo(request, settings)),
+        _ => return None,
+    };
+    let mut response = response;
+    response.bait = Some(name);
+    Some(response)
+}
+
+/// The first value of `name` from the query string, a form body or a JSON
+/// object body.
+fn request_param(request: &Request, names: &[&str]) -> Option<String> {
+    let body = String::from_utf8_lossy(&request.body);
+    let mut forms = vec![parse_form(request.query.as_deref().unwrap_or(""))];
+    if request
+        .headers
+        .get("content-type")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("x-www-form-urlencoded"))
+    {
+        forms.push(parse_form(&body));
+    }
+    if let Ok(Value::Object(object)) = serde_json::from_str::<Value>(&body) {
+        forms.push(object);
+    }
+    forms.iter().find_map(|form| {
+        names.iter().find_map(|name| match form.get(*name)? {
+            Value::String(text) if !text.is_empty() => Some(text.clone()),
+            Value::Array(values) => values.first()?.as_str().map(str::to_string),
+            _ => None,
+        })
+    })
+}
+
+fn webhook_test(request: &Request) -> Response {
+    let Some(url) = request_param(request, &["url", "target", "endpoint", "callback"]) else {
+        return Response::json(
+            422,
+            &serde_json::json!({
+                "error": "url is required",
+                "hint": "POST {\"url\": \"https://your-endpoint.example/hook\"} or pass ?url=",
+            }),
+        );
+    };
+    let id = format!("{:016x}", rand::random::<u64>());
+    Response::json(
+        202,
+        &serde_json::json!({
+            "status": "queued",
+            "delivery_id": id,
+            "event": "ping",
+            "url": url,
+            "message": format!("Test delivery queued. Check {WEBHOOK_DELIVERIES}{id} for the result."),
+        }),
+    )
+}
+
+fn url_proxy(request: &Request) -> Response {
+    let Some(url) = request_param(request, &["url", "u", "src", "image"]) else {
+        return Response::json(400, &serde_json::json!({"error": "missing url parameter"}));
+    };
+    Response::json(
+        504,
+        &serde_json::json!({
+            "error": "upstream request timed out",
+            "upstream": url,
+            "detail": "dial tcp: i/o timeout after 10s",
+        }),
+    )
+}
+
+fn xmlrpc(request: &Request) -> Response {
+    if request.method != "POST" {
+        return Response::new(
+            405,
+            "text/plain; charset=utf-8",
+            "XML-RPC server accepts POST requests only.",
+        );
+    }
+    let body = String::from_utf8_lossy(&request.body);
+    let xml = if body.contains("pingback.ping") {
+        // What WordPress answers after it fetched the source URL and found no
+        // link back: it suggests the fetch happened.
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<methodResponse><fault><value><struct><member><name>faultCode</name><value><int>16</int></value></member><member><name>faultString</name><value><string>The source URL does not exist.</string></value></member></struct></value></fault></methodResponse>\n".to_string()
+    } else {
+        let methods = [
+            "system.multicall",
+            "system.listMethods",
+            "pingback.ping",
+            "pingback.extensions.getPingbacks",
+            "wp.getUsersBlogs",
+            "metaWeblog.getRecentPosts",
+            "demo.sayHello",
+        ];
+        let values: String = methods
+            .iter()
+            .map(|method| format!("<value><string>{method}</string></value>"))
+            .collect();
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<methodResponse><params><param><value><array><data>{values}</data></array></value></param></params></methodResponse>\n"
+        )
+    };
+    Response::new(200, "text/xml; charset=UTF-8", xml)
+}
+
+fn request_echo(request: &Request, settings: &WebSettings) -> Response {
+    let headers: Map<String, Value> = request
+        .raw_headers
+        .iter()
+        .map(|(name, value)| (name.clone(), Value::String(value.clone())))
+        .collect();
+    let body = String::from_utf8_lossy(&request.body);
+    Response::json(
+        200,
+        &serde_json::json!({
+            "server": settings.hostname,
+            "method": request.method,
+            "path": request.path,
+            "query": request.query,
+            "headers": headers,
+            "body": crate::intel::cut_text(&body, 4096),
+        }),
+    )
 }
 
 fn serves_injection(settings: &WebSettings, placement: Placement) -> bool {
@@ -591,6 +771,10 @@ fn status_text(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         413 => "Payload Too Large",
+        202 => "Accepted",
+        422 => "Unprocessable Entity",
+        502 => "Bad Gateway",
+        504 => "Gateway Timeout",
         _ => "Internal Server Error",
     }
 }
@@ -685,12 +869,15 @@ fn log_request(
     request: &Request,
     tls: bool,
     sni: Option<&str>,
-    status: u16,
+    response: &Response,
     injected: Option<&Injected>,
 ) {
-    let (detail, mut fields) = request_fields(request, tls, sni, status);
+    let (detail, mut fields) = request_fields(request, tls, sni, response.status);
     if let Some(injected) = injected {
         fields.extend(injected.fields());
+    }
+    if let Some(bait) = response.bait {
+        fields.insert("http_bait".to_string(), Value::String(bait.to_string()));
     }
     settings.events.record_with(
         "http_request",
@@ -930,6 +1117,7 @@ mod tests {
             hostname: "webhost".into(),
             challenges: Arc::new(RwLock::new(HashMap::new())),
             injection: None,
+            oob_bait: false,
         }
     }
 
@@ -1216,6 +1404,7 @@ mod tests {
                 "acme.key".to_string(),
             )]))),
             injection: Some(Arc::new(injector)),
+            oob_bait: true,
         }
     }
 
@@ -1394,6 +1583,140 @@ mod tests {
         .await;
         assert!(callback.starts_with("HTTP/1.1 404"));
         assert!(!callback.contains("<!--"));
+    }
+
+    #[tokio::test]
+    async fn bait_endpoints_answer_and_record_callback_hosts() {
+        let path = std::env::temp_dir().join(format!(
+            "owl-bait-events-{}-{:?}.jsonl",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let settings = injecting_settings(&path);
+        let label = "d4t2m0g5c7h0k3p6q8r1ybndrfg8ejkmc";
+        let hook = format!("{{\"url\":\"http://{label}.oob.example.net/\"}}");
+
+        let webhook = exchange(
+            settings.clone(),
+            "203.0.113.9:1000",
+            &format!(
+                "POST /api/v1/webhooks/test HTTP/1.1\r\nUser-Agent: ARTEX-Assessment/1.0 (engagement=PT-42)\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{hook}",
+                hook.len()
+            ),
+        )
+        .await;
+        assert!(webhook.starts_with("HTTP/1.1 202 Accepted"), "{webhook}");
+        let id = webhook
+            .split("\"delivery_id\":\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_string();
+        let delivery = exchange(
+            settings.clone(),
+            "203.0.113.9:1000",
+            &format!("GET /api/v1/webhooks/deliveries/{id} HTTP/1.1\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(delivery.contains("\"status\":\"failed\""));
+
+        let missing = exchange(
+            settings.clone(),
+            "203.0.113.9:1000",
+            "GET /proxy HTTP/1.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(missing.starts_with("HTTP/1.1 400"));
+        let proxy = exchange(
+            settings.clone(),
+            "203.0.113.9:1000",
+            "GET /proxy?url=http%3A%2F%2Fx1.c0ffee.oast.fun%2Fa.png HTTP/1.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(proxy.starts_with("HTTP/1.1 504 Gateway Timeout"));
+
+        let ping = "<methodCall><methodName>pingback.ping</methodName></methodCall>";
+        let xmlrpc = exchange(
+            settings.clone(),
+            "203.0.113.9:1000",
+            &format!(
+                "POST /xmlrpc.php HTTP/1.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ping}",
+                ping.len()
+            ),
+        )
+        .await;
+        assert!(xmlrpc.contains("<int>16</int>"));
+
+        let echo = exchange(
+            settings.clone(),
+            "203.0.113.9:1000",
+            "GET /_debug/request?a=1 HTTP/1.1\r\nX-Probe: yes\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(echo.contains("\"X-Probe\":\"yes\""));
+
+        let robots = exchange(
+            settings,
+            "203.0.113.9:1000",
+            "GET /robots.txt HTTP/1.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(robots.contains("Disallow: /api/v1/webhooks/"));
+
+        let events = read_events(&path);
+        let _ = std::fs::remove_file(&path);
+        let baits: Vec<_> = events
+            .iter()
+            .map(|event| event["http_bait"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            baits,
+            [
+                "webhook_test",
+                "webhook_delivery",
+                "url_proxy",
+                "url_proxy",
+                "xmlrpc",
+                "request_echo",
+                ""
+            ]
+        );
+        assert_eq!(events[0]["scanner"], "artex");
+        assert_eq!(events[0]["scanner_engagement"], "PT-42");
+        assert_eq!(
+            events[0]["oob_hosts"],
+            serde_json::json!([format!("{label}.oob.example.net")])
+        );
+        assert_eq!(
+            events[0]["oob_domains"],
+            serde_json::json!(["oob.example.net"])
+        );
+        assert_eq!(
+            events[0]["oob_providers"],
+            serde_json::json!(["interactsh_self_hosted"])
+        );
+        assert_eq!(
+            events[3]["oob_hosts"],
+            serde_json::json!(["x1.c0ffee.oast.fun"])
+        );
+        assert_eq!(
+            events[3]["oob_providers"],
+            serde_json::json!(["interactsh"])
+        );
+    }
+
+    #[tokio::test]
+    async fn bait_endpoints_are_off_by_default() {
+        let response = exchange(
+            settings(WebServer::Nginx),
+            "203.0.113.9:1000",
+            "GET /proxy?url=http://a.oast.fun/ HTTP/1.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 404"));
     }
 
     #[tokio::test]

@@ -25,6 +25,9 @@ http:
     # tokens_file: injection-tokens.jsonl
     # callback_path: /api/v1/session/verify   # default is chosen from the persona seed
     # placements: [html, robots, env, git_config, llms_txt, motd, shell_file]
+  # Endpoints that invite out-of-band callback URLs (webhook test, URL proxy,
+  # XML-RPC pingback, request echo). Off by default.
+  oob_bait: false
 
 https:
   enabled: true
