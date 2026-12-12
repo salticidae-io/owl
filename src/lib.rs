@@ -2,6 +2,7 @@
 //! owl's services as a library, so the binary and the fuzz harnesses
 //! (`fuzz/`, behind the `fuzzing` feature) share one copy of the code.
 
+mod beacon;
 mod config;
 mod events;
 mod fs;
@@ -230,6 +231,7 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         challenges,
         injection: injector,
         oob_bait: config.http_oob_bait,
+        browser_beacon: config.http_browser_beacon,
     };
     let http_settings = web_settings.clone();
     let http_future = async move {

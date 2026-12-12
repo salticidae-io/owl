@@ -49,6 +49,7 @@ pub struct Config {
     pub no_https: bool,
     pub http_injection: Option<InjectionConfig>,
     pub http_oob_bait: bool,
+    pub http_browser_beacon: bool,
     pub imap_listen: SocketAddr,
     pub imaps_listen: SocketAddr,
     pub smtp_listen: SocketAddr,
@@ -133,6 +134,7 @@ struct HttpFileConfig {
     listen: Option<String>,
     injection: Option<InjectionFileConfig>,
     oob_bait: Option<bool>,
+    browser_beacon: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -284,6 +286,12 @@ pub struct Cli {
     http_oob_bait: bool,
     #[arg(long = "no-http-oob-bait", action = clap::ArgAction::SetTrue, overrides_with = "http_oob_bait")]
     no_http_oob_bait: bool,
+    /// Add a script to HTML pages that reports the visiting browser's
+    /// timezone, languages, screen and automation hints
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_http_browser_beacon")]
+    http_browser_beacon: bool,
+    #[arg(long = "no-http-browser-beacon", action = clap::ArgAction::SetTrue, overrides_with = "http_browser_beacon")]
+    no_http_browser_beacon: bool,
     #[arg(long)]
     imap_listen: Option<SocketAddr>,
     #[arg(long)]
@@ -398,6 +406,7 @@ impl Config {
         let mut injection = InjectionConfig::default();
         let mut injection_responses_file: Option<PathBuf> = None;
         let mut http_oob_bait = false;
+        let mut http_browser_beacon = false;
         let mut imap_listen = "0.0.0.0:1143".parse().expect("static socket address");
         let mut imaps_listen = "0.0.0.0:1993".parse().expect("static socket address");
         let mut smtp_listen = "0.0.0.0:2525".parse().expect("static socket address");
@@ -470,6 +479,9 @@ impl Config {
                 }
                 if let Some(value) = http.oob_bait {
                     http_oob_bait = value;
+                }
+                if let Some(value) = http.browser_beacon {
+                    http_browser_beacon = value;
                 }
                 if let Some(section) = http.injection {
                     if let Some(value) = section.enabled {
@@ -708,6 +720,12 @@ impl Config {
         if cli.no_http_oob_bait {
             http_oob_bait = false;
         }
+        if cli.http_browser_beacon {
+            http_browser_beacon = true;
+        }
+        if cli.no_http_browser_beacon {
+            http_browser_beacon = false;
+        }
         if let Some(value) = cli.imap_listen {
             imap_listen = value;
         }
@@ -937,6 +955,7 @@ impl Config {
             no_https,
             http_injection,
             http_oob_bait,
+            http_browser_beacon,
             imap_listen,
             imaps_listen,
             smtp_listen,
@@ -1342,6 +1361,34 @@ mod tests {
         let main = main.to_str().unwrap();
         assert!(parse(&["--config", main]));
         assert!(!parse(&["--config", main, "--no-http-oob-bait"]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_browser_beacon_is_off_by_default_and_configurable() {
+        let parse = |args: &[&str]| {
+            Config::parse_args(
+                std::iter::once("owl")
+                    .chain(args.iter().copied())
+                    .map(str::to_string),
+            )
+            .unwrap()
+            .http_browser_beacon
+        };
+        assert!(!parse(&[]));
+        assert!(parse(&["--http-browser-beacon"]));
+        assert!(!parse(&[
+            "--http-browser-beacon",
+            "--no-http-browser-beacon"
+        ]));
+
+        let dir = std::env::temp_dir().join(format!("owl-beacon-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let main = dir.join("owl.yaml");
+        std::fs::write(&main, "http:\n  browser_beacon: true\n").unwrap();
+        let main = main.to_str().unwrap();
+        assert!(parse(&["--config", main]));
+        assert!(!parse(&["--config", main, "--no-http-browser-beacon"]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

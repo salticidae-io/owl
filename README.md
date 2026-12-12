@@ -131,6 +131,7 @@ corresponding YAML list.
 | `--http-injection-tokens PATH` | `injection-tokens.jsonl` | File issued tokens are kept in across restarts |
 | `--http-injection-placement NAME` | all | `html`, `robots`, `env`, `git_config`, `llms_txt`, `motd` or `shell_file`; repeatable |
 | `--http-oob-bait` / `--no-http-oob-bait` | off | Serve endpoints that invite out-of-band callback URLs (see below) |
+| `--http-browser-beacon` / `--no-http-browser-beacon` | off | Add a script to HTML pages that reports the browser's timezone and other details (see below) |
 | `--tls-mode self-signed\|file\|acme` | `self-signed` | Where the HTTPS certificate comes from |
 | `--tls-cert PATH` / `--tls-key PATH` | | PEM certificate chain and key (required for `file`; shared by HTTPS, mail TLS and RDP) |
 | `--acme-domain DOMAIN` | | Domain to request from ACME (repeatable) |
@@ -312,6 +313,37 @@ scanner testing for SSRF hands over a callback URL. Nothing is fetched.
 
 Their `http_request` events carry `http_bait` with the endpoint name
 (`webhook_test`, `webhook_delivery`, `url_proxy`, `xmlrpc`, `request_echo`).
+
+### Browser beacon
+
+**`--http-browser-beacon`** (or `http.browser_beacon: true`). HTML pages
+served over HTTP and HTTPS (the index page, login pages, error pages) carry
+a small inline script. Scanners that only fetch HTML never run it; a real or
+headless browser, such as one an LLM agent drives, posts a report to
+`/api/rum`, which answers `204`. Each report becomes an
+`http_browser_beacon` event with the request fields plus:
+
+- `browser_timezone` (IANA name from `Intl`), `browser_tz_offset` (minutes
+  behind UTC, as `Date.getTimezoneOffset` gives it), `browser_locale`,
+  `browser_languages`.
+- `browser_platform`, `browser_ua_platform`, `browser_brands`,
+  `browser_mobile`, `browser_user_agent` (the one the script saw).
+- `browser_cores`, `browser_memory_gb`, `browser_touch_points`,
+  `browser_plugins`, `browser_screen`, `browser_color_depth`,
+  `browser_pixel_ratio`, `browser_viewport`.
+- `browser_webgl_vendor`, `browser_webgl_renderer`.
+- `browser_page` (the page that ran the script), `browser_referrer`.
+- `browser_clock_skew_ms`: the browser clock minus owl's when the report
+  arrived (includes network delay).
+- `browser_automation`: hints that a program drives the browser:
+  `webdriver` (`navigator.webdriver`), `headless_ua`, `software_gl`
+  (SwiftShader, llvmpipe), `ua_mismatch` (the script's User-Agent differs
+  from the request header), `no_languages`, `no_plugins` (desktop Chrome
+  with none).
+
+Text is stripped of control characters and cut to a fixed length; values out
+of range are left out. A report whose body is not a JSON object is recorded
+as an ordinary `http_request`.
 
 ### TLS certificates
 

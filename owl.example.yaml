@@ -28,6 +28,9 @@ http:
   # Endpoints that invite out-of-band callback URLs (webhook test, URL proxy,
   # XML-RPC pingback, request echo). Off by default.
   oob_bait: false
+  # Script on HTML pages that reports the browser's timezone, languages,
+  # screen and automation hints (see README).
+  browser_beacon: false
 
 https:
   enabled: true
