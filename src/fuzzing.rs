@@ -94,6 +94,7 @@ pub fn http(data: &[u8]) {
                 &[0],
             ))),
             oob_bait: true,
+            browser_beacon: true,
         };
         session(data, |stream| {
             crate::web::handle_connection(stream, peer(), settings, false, None)

@@ -30,6 +30,8 @@ pub struct WebSettings {
     pub injection: Option<Arc<Injector>>,
     /// Serve the out-of-band bait endpoints (see `bait_route`).
     pub oob_bait: bool,
+    /// Add the browser beacon script to HTML pages and accept its reports.
+    pub browser_beacon: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +60,8 @@ struct Response {
     extra_headers: Vec<(&'static str, String)>,
     /// Name of the bait endpoint that produced this response, if any.
     bait: Option<&'static str>,
+    /// Fields from a browser beacon report this request delivered.
+    beacon: Option<Map<String, Value>>,
 }
 
 impl Response {
@@ -68,6 +72,7 @@ impl Response {
             body: body.into(),
             extra_headers: Vec::new(),
             bait: None,
+            beacon: None,
         }
     }
 
@@ -179,6 +184,12 @@ where
             continue;
         }
         let mut response = route_request(&request, &settings);
+        if settings.browser_beacon
+            && request.method == "GET"
+            && response.content_type.starts_with("text/html")
+        {
+            crate::beacon::add_script(&mut response.body);
+        }
         let injected = if is_validation {
             None
         } else {
@@ -382,6 +393,23 @@ fn route_request(request: &Request, settings: &WebSettings) -> Response {
             || error_response(settings.persona, 404),
             |body| Response::new(200, "text/plain; charset=utf-8", body),
         );
+    }
+    if settings.browser_beacon && request.path == crate::beacon::PATH {
+        if request.method != "POST" {
+            return error_response(settings.persona, 404);
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+            });
+        let mut response = Response::new(204, "text/plain; charset=utf-8", Vec::new());
+        response.beacon = crate::beacon::fields(
+            &request.body,
+            request.headers.get("user-agent").map(String::as_str),
+            now_ms,
+        );
+        return response;
     }
     if settings.oob_bait
         && let Some(response) = bait_route(request, settings)
@@ -879,13 +907,16 @@ fn log_request(
     if let Some(bait) = response.bait {
         fields.insert("http_bait".to_string(), Value::String(bait.to_string()));
     }
-    settings.events.record_with(
-        "http_request",
-        &peer.to_string(),
-        None,
-        Some(&detail),
-        fields,
-    );
+    let event_type = match &response.beacon {
+        Some(beacon) => {
+            fields.extend(beacon.clone());
+            "http_browser_beacon"
+        }
+        None => "http_request",
+    };
+    settings
+        .events
+        .record_with(event_type, &peer.to_string(), None, Some(&detail), fields);
 }
 
 fn request_fields(
@@ -1118,6 +1149,7 @@ mod tests {
             challenges: Arc::new(RwLock::new(HashMap::new())),
             injection: None,
             oob_bait: false,
+            browser_beacon: false,
         }
     }
 
@@ -1405,6 +1437,7 @@ mod tests {
             )]))),
             injection: Some(Arc::new(injector)),
             oob_bait: true,
+            browser_beacon: true,
         }
     }
 
@@ -1717,6 +1750,97 @@ mod tests {
         )
         .await;
         assert!(response.starts_with("HTTP/1.1 404"));
+    }
+
+    #[tokio::test]
+    async fn browser_beacon_is_served_and_its_report_recorded() {
+        let path = std::env::temp_dir().join(format!(
+            "owl-beacon-events-{}-{:?}.jsonl",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let settings = injecting_settings(&path);
+
+        let page = exchange(
+            settings.clone(),
+            "203.0.113.9:1000",
+            "GET / HTTP/1.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(page.contains(crate::beacon::SCRIPT));
+        let missing = exchange(
+            settings.clone(),
+            "203.0.113.9:1000",
+            "GET /nope HTTP/1.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(missing.contains(crate::beacon::SCRIPT));
+        let robots = exchange(
+            settings.clone(),
+            "203.0.113.9:1000",
+            "GET /robots.txt HTTP/1.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(!robots.contains("<script>"));
+
+        let report = r#"{"tz":"Asia/Shanghai","off":-480,"lang":["zh-CN"],"wd":true,"ua":"HeadlessChrome/131"}"#;
+        let posted = exchange(
+            settings.clone(),
+            "203.0.113.9:1000",
+            &format!(
+                "POST /api/rum HTTP/1.1\r\nUser-Agent: HeadlessChrome/131\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{report}",
+                report.len()
+            ),
+        )
+        .await;
+        assert!(posted.starts_with("HTTP/1.1 204"), "{posted}");
+        let fetched = exchange(
+            settings,
+            "203.0.113.9:1000",
+            "GET /api/rum HTTP/1.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(fetched.starts_with("HTTP/1.1 404"));
+
+        let events = read_events(&path);
+        let _ = std::fs::remove_file(&path);
+        let beacon = events
+            .iter()
+            .find(|event| event["event_type"] == "http_browser_beacon")
+            .expect("beacon event");
+        assert_eq!(beacon["browser_timezone"], "Asia/Shanghai");
+        assert_eq!(beacon["browser_tz_offset"], -480);
+        assert_eq!(beacon["browser_languages"], serde_json::json!(["zh-CN"]));
+        assert_eq!(
+            beacon["browser_automation"],
+            serde_json::json!(["webdriver", "headless_ua"])
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["event_type"] == "http_browser_beacon")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_beacon_is_off_by_default() {
+        let page = exchange(
+            settings(WebServer::Nginx),
+            "203.0.113.9:1000",
+            "GET / HTTP/1.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(!page.contains("<script>"));
+        let posted = exchange(
+            settings(WebServer::Nginx),
+            "203.0.113.9:1000",
+            "POST /api/rum HTTP/1.1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .await;
+        assert!(posted.starts_with("HTTP/1.1 404"));
     }
 
     #[tokio::test]

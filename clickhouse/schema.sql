@@ -107,7 +107,32 @@ CREATE TABLE IF NOT EXISTS owl.events
     scanner LowCardinality(String),
     scanner_engagement String,
     agent_markers Array(LowCardinality(String)),
-    http_bait LowCardinality(String)
+    http_bait LowCardinality(String),
+
+    browser_timezone LowCardinality(String),
+    browser_tz_offset Nullable(Int16),
+    browser_locale LowCardinality(String),
+    browser_languages Array(LowCardinality(String)),
+    browser_platform LowCardinality(String),
+    browser_ua_platform LowCardinality(String),
+    browser_brands Array(String),
+    browser_mobile Nullable(Bool),
+    browser_user_agent String,
+    browser_webdriver Nullable(Bool),
+    browser_cores Nullable(UInt16),
+    browser_memory_gb Nullable(Float32),
+    browser_touch_points Nullable(UInt16),
+    browser_plugins Nullable(UInt16),
+    browser_screen LowCardinality(String),
+    browser_color_depth Nullable(UInt8),
+    browser_pixel_ratio Nullable(Float32),
+    browser_viewport String,
+    browser_webgl_vendor LowCardinality(String),
+    browser_webgl_renderer LowCardinality(String),
+    browser_page String,
+    browser_referrer String,
+    browser_clock_skew_ms Nullable(Int64),
+    browser_automation Array(LowCardinality(String))
 )
 ENGINE = MergeTree
 PARTITION BY toYYYYMM(timestamp)
@@ -239,6 +264,54 @@ SELECT
     message
 FROM owl.events
 WHERE notEmpty(oob_hosts) OR scanner != '' OR notEmpty(agent_markers);
+
+-- Upgrade path for browser beacon reports (--http-browser-beacon).
+ALTER TABLE owl.events
+    ADD COLUMN IF NOT EXISTS browser_timezone LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS browser_tz_offset Nullable(Int16),
+    ADD COLUMN IF NOT EXISTS browser_locale LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS browser_languages Array(LowCardinality(String)),
+    ADD COLUMN IF NOT EXISTS browser_platform LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS browser_ua_platform LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS browser_brands Array(String),
+    ADD COLUMN IF NOT EXISTS browser_mobile Nullable(Bool),
+    ADD COLUMN IF NOT EXISTS browser_user_agent String,
+    ADD COLUMN IF NOT EXISTS browser_webdriver Nullable(Bool),
+    ADD COLUMN IF NOT EXISTS browser_cores Nullable(UInt16),
+    ADD COLUMN IF NOT EXISTS browser_memory_gb Nullable(Float32),
+    ADD COLUMN IF NOT EXISTS browser_touch_points Nullable(UInt16),
+    ADD COLUMN IF NOT EXISTS browser_plugins Nullable(UInt16),
+    ADD COLUMN IF NOT EXISTS browser_screen LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS browser_color_depth Nullable(UInt8),
+    ADD COLUMN IF NOT EXISTS browser_pixel_ratio Nullable(Float32),
+    ADD COLUMN IF NOT EXISTS browser_viewport String,
+    ADD COLUMN IF NOT EXISTS browser_webgl_vendor LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS browser_webgl_renderer LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS browser_page String,
+    ADD COLUMN IF NOT EXISTS browser_referrer String,
+    ADD COLUMN IF NOT EXISTS browser_clock_skew_ms Nullable(Int64),
+    ADD COLUMN IF NOT EXISTS browser_automation Array(LowCardinality(String));
+
+-- What browsers that ran the beacon script said about themselves.
+CREATE OR REPLACE VIEW owl.browser_beacons AS
+SELECT
+    timestamp,
+    host,
+    src_ip,
+    user_agent,
+    browser_timezone,
+    browser_tz_offset,
+    browser_locale,
+    browser_languages,
+    browser_platform,
+    browser_screen,
+    browser_webgl_renderer,
+    browser_clock_skew_ms,
+    browser_automation,
+    browser_page,
+    browser_referrer
+FROM owl.events
+WHERE event_type = 'http_browser_beacon';
 
 -- Optional retention policy; uncomment and choose an appropriate duration.
 -- ALTER TABLE owl.events MODIFY TTL timestamp + INTERVAL 90 DAY;
