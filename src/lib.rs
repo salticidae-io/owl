@@ -11,6 +11,7 @@ mod imap;
 mod injection;
 mod intel;
 mod mail;
+mod maze;
 mod mysql;
 mod netbios;
 mod persona;

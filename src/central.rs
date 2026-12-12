@@ -8,6 +8,10 @@
 //! - block or tarpit its TCP connections (and drop its UDP datagrams);
 //! - force or suppress prompt-injection payloads, overriding the rate.
 //!
+//! Besides rules, the document designates the sensors that run the AI tarpit
+//! (see `crate::maze`): it is off on every sensor the document does not name,
+//! and there is no way to turn it on for all of them at once.
+//!
 //! The document is an envelope `{"payload": "<base64>", "signature":
 //! "<base64>"}` whose payload is the JSON policy (see [`Document`]). A
 //! document is only installed when its signature verifies, it parses and
@@ -43,6 +47,11 @@ const TARPIT_HOLD: Duration = Duration::from_secs(600);
 const MAX_TARPITS: usize = 256;
 /// Bytes read (and discarded) from a tarpitted connection before it is closed.
 const MAX_TARPIT_BYTES: u64 = 64 * 1024;
+/// Sensors one `ai_tarpit` section may name.
+const MAX_TARPIT_SENSORS: usize = 256;
+/// Longest a maze page may be drawn out, and the default.
+const MAX_PAGE_DELAY_MS: u64 = 60_000;
+const DEFAULT_PAGE_DELAY_MS: u64 = 8_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,6 +84,20 @@ pub struct Document {
     _issued_at: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     pub rules: Vec<RuleSpec>,
+    /// Sensors that run the AI tarpit; absent or empty means none.
+    #[serde(default)]
+    pub ai_tarpit: Option<AiTarpitSpec>,
+}
+
+/// Where the AI tarpit runs and how slowly it serves.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiTarpitSpec {
+    /// Sensor hostnames, each named explicitly.
+    pub sensors: Vec<String>,
+    /// How long each maze page takes to arrive, in milliseconds (0-60000).
+    #[serde(default)]
+    pub page_delay_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -166,6 +189,8 @@ struct Rule {
 pub struct RuleSet {
     serial: u64,
     rules: Vec<Rule>,
+    /// Set when the document names this sensor for the AI tarpit.
+    ai_tarpit: Option<Duration>,
 }
 
 impl RuleSet {
@@ -215,9 +240,32 @@ impl RuleSet {
             });
         }
         rules.sort_by_key(|rule| std::cmp::Reverse(rule.net.prefix));
+        let ai_tarpit = match document.ai_tarpit {
+            None => None,
+            Some(spec) => {
+                if spec.sensors.len() > MAX_TARPIT_SENSORS
+                    || spec.sensors.iter().any(|sensor| {
+                        sensor.is_empty() || sensor.len() > 253 || !sensor.bytes().all(label_byte)
+                    })
+                {
+                    return Err(format!(
+                        "ai_tarpit: at most {MAX_TARPIT_SENSORS} sensor hostnames of [A-Za-z0-9._:-]"
+                    ));
+                }
+                let delay = spec.page_delay_ms.unwrap_or(DEFAULT_PAGE_DELAY_MS);
+                if delay > MAX_PAGE_DELAY_MS {
+                    return Err(format!(
+                        "ai_tarpit: page_delay_ms must be at most {MAX_PAGE_DELAY_MS}"
+                    ));
+                }
+                (!hostname.is_empty() && spec.sensors.iter().any(|sensor| sensor == hostname))
+                    .then(|| Duration::from_millis(delay))
+            }
+        };
         Ok(Self {
             serial: document.serial,
             rules,
+            ai_tarpit,
         })
     }
 }
@@ -248,6 +296,7 @@ pub struct Policy {
     rules: Arc<RwLock<Arc<RuleSet>>>,
     hostname: Arc<str>,
     tarpits: Arc<Semaphore>,
+    maze: Arc<crate::maze::Maze>,
 }
 
 impl Policy {
@@ -256,7 +305,18 @@ impl Policy {
             rules: Arc::new(RwLock::new(Arc::new(RuleSet::default()))),
             hostname: Arc::from(hostname),
             tarpits: Arc::new(Semaphore::new(MAX_TARPITS)),
+            maze: Arc::new(crate::maze::Maze::new(hostname)),
         }
+    }
+
+    /// The AI tarpit, when the policy in force names this sensor for it.
+    pub fn ai_tarpit(&self) -> Option<crate::maze::Active> {
+        self.current()
+            .ai_tarpit
+            .map(|page_delay| crate::maze::Active {
+                maze: self.maze.clone(),
+                page_delay,
+            })
     }
 
     fn current(&self) -> Arc<RuleSet> {
@@ -702,8 +762,14 @@ pub fn tool(args: &[String]) -> Result<(), String> {
             let policy = Policy::new(rest.first().map_or("", String::as_str));
             let serial = policy.install(&read(envelope)?, &key)?;
             let rules = policy.current().rules.len();
+            let tarpit = policy.ai_tarpit().map_or(String::new(), |active| {
+                format!(
+                    "; AI tarpit on, {} ms per page",
+                    active.page_delay.as_millis()
+                )
+            });
             println!(
-                "ok: serial {}, {rules} rule(s) apply{}",
+                "ok: serial {}, {rules} rule(s) apply{}{tarpit}",
                 serial.unwrap_or(0),
                 rest.first()
                     .map_or(String::new(), |host| format!(" to {host}"))
@@ -1022,6 +1088,60 @@ mod tests {
         assert_eq!(logged.lines().count(), 1);
         assert!(logged.contains("198.51.100.5"));
         assert!(fetch("file:/nonexistent/owl-policy").is_err());
+    }
+
+    #[test]
+    fn ai_tarpit_runs_only_on_named_sensors() {
+        let pair = key_pair();
+        let key = pair.public_key().as_ref().to_vec();
+        let with = |serial: u64, tarpit: Value| {
+            let mut document = document(serial, json!([]));
+            document["ai_tarpit"] = tarpit;
+            sign(&pair, &document)
+        };
+        let named = Policy::new("ams-cntrl-hp");
+        let other = Policy::new("iad-cntrl-hp");
+        let unnamed = Policy::new("");
+        let envelope = with(
+            1,
+            json!({"sensors": ["ams-cntrl-hp"], "page_delay_ms": 2500}),
+        );
+        for policy in [&named, &other, &unnamed] {
+            assert!(policy.ai_tarpit().is_none(), "off before any policy");
+            policy.install(&envelope, &key).unwrap();
+        }
+        assert_eq!(
+            named.ai_tarpit().unwrap().page_delay,
+            Duration::from_millis(2500)
+        );
+        assert!(other.ai_tarpit().is_none());
+        assert!(unnamed.ai_tarpit().is_none());
+
+        named
+            .install(&with(2, json!({"sensors": ["ams-cntrl-hp"]})), &key)
+            .unwrap();
+        assert_eq!(
+            named.ai_tarpit().unwrap().page_delay,
+            Duration::from_millis(DEFAULT_PAGE_DELAY_MS)
+        );
+        named
+            .install(&with(3, json!({"sensors": []})), &key)
+            .unwrap();
+        assert!(named.ai_tarpit().is_none(), "an empty list names no one");
+        named
+            .install(&sign(&pair, &document(4, json!([]))), &key)
+            .unwrap();
+        assert!(named.ai_tarpit().is_none());
+
+        for bad in [
+            json!({"sensors": ["ams-cntrl-hp"], "page_delay_ms": 60_001}),
+            json!({"sensors": ["has space"]}),
+            json!({"sensors": ["*"]}),
+            json!({"sensors": ["ams-cntrl-hp"], "everywhere": true}),
+            json!({"page_delay_ms": 10}),
+        ] {
+            assert!(named.install(&with(9, bad.clone()), &key).is_err(), "{bad}");
+        }
     }
 
     #[test]

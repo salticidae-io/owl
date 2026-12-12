@@ -113,6 +113,12 @@ CREATE TABLE IF NOT EXISTS owl.events
     ip_rules Array(String),
     ip_action LowCardinality(String),
 
+    tarpit_trigger LowCardinality(String),
+    tarpit_pages Nullable(UInt32),
+    tarpit_session_s Nullable(UInt32),
+    tarpit_delay_ms Nullable(UInt32),
+    ai_agent LowCardinality(String),
+
     browser_timezone LowCardinality(String),
     browser_tz_offset Nullable(Int16),
     browser_locale LowCardinality(String),
@@ -274,6 +280,31 @@ ALTER TABLE owl.events
     ADD COLUMN IF NOT EXISTS ip_tags Array(LowCardinality(String)),
     ADD COLUMN IF NOT EXISTS ip_rules Array(String),
     ADD COLUMN IF NOT EXISTS ip_action LowCardinality(String);
+
+-- Upgrade path for the AI tarpit (central policy ai_tarpit).
+ALTER TABLE owl.events
+    ADD COLUMN IF NOT EXISTS tarpit_trigger LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS tarpit_pages Nullable(UInt32),
+    ADD COLUMN IF NOT EXISTS tarpit_session_s Nullable(UInt32),
+    ADD COLUMN IF NOT EXISTS tarpit_delay_ms Nullable(UInt32),
+    ADD COLUMN IF NOT EXISTS ai_agent LowCardinality(String);
+
+-- How long the AI tarpit kept each address busy.
+CREATE OR REPLACE VIEW owl.ai_tarpit_sessions AS
+SELECT
+    host,
+    src_ip,
+    any(user_agent) AS user_agent,
+    any(ai_agent) AS ai_agent,
+    groupUniqArray(tarpit_trigger) AS triggers,
+    count() AS pages,
+    max(tarpit_session_s) AS longest_session_s,
+    sum(tarpit_delay_ms) / 1000 AS seconds_waited,
+    min(timestamp) AS first_seen,
+    max(timestamp) AS last_seen
+FROM owl.events
+WHERE tarpit_trigger != ''
+GROUP BY host, src_ip;
 
 -- Upgrade path for browser beacon reports (--http-browser-beacon).
 ALTER TABLE owl.events

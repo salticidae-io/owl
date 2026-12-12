@@ -96,10 +96,45 @@ pub fn http(data: &[u8]) {
             oob_bait: true,
             browser_beacon: true,
         };
+        let mut tarpit = settings.clone();
+        tarpit.events = events().with_policy(tarpit_policy().clone());
         session(data, |stream| {
             crate::web::handle_connection(stream, peer(), settings, false, None)
         });
+        session(data, |stream| {
+            crate::web::handle_connection(stream, peer(), tarpit, false, None)
+        });
     }
+}
+
+/// A central policy that runs the AI tarpit on this sensor, without delay so
+/// fuzzing stays fast.
+fn tarpit_policy() -> &'static crate::central::Policy {
+    static POLICY: OnceLock<crate::central::Policy> = OnceLock::new();
+    POLICY.get_or_init(|| {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+            .expect("key generation");
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("key");
+        let payload = serde_json::json!({
+            "version": 1,
+            "serial": 1,
+            "ai_tarpit": {"sensors": [HOSTNAME], "page_delay_ms": 0},
+        })
+        .to_string()
+        .into_bytes();
+        let envelope = serde_json::json!({
+            "payload": crate::web::base64_encode(&payload),
+            "signature": crate::web::base64_encode(pair.sign(&payload).as_ref()),
+        })
+        .to_string();
+        let policy = crate::central::Policy::new(HOSTNAME);
+        policy
+            .install(envelope.as_bytes(), pair.public_key().as_ref())
+            .expect("tarpit policy installs");
+        assert!(policy.ai_tarpit().is_some());
+        policy
+    })
 }
 
 /// The MariaDB wire protocol: handshake response, auth switch, then commands

@@ -44,3 +44,16 @@
 "\"tz\":"
 "\"wd\":true"
 "\"scr\":["
+
+# AI tarpit (central policy ai_tarpit)
+"/kb/"
+"/api/v2/kb/articles"
+"/api/v2/kb/search?q="
+"?part="
+"cursor="
+"limit="
+"/kb/sitemap.xml"
+"/kb/sitemap-1.xml"
+"/llms.txt"
+"GPTBot"
+"ClaudeBot"
