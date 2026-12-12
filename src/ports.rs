@@ -241,6 +241,9 @@ async fn serve_tcp(
     let connections = std::sync::Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS));
     loop {
         let (stream, peer) = listener.accept().await?;
+        let Some(stream) = crate::central::admit(&events, "port", stream, peer) else {
+            continue;
+        };
         let Ok(permit) = connections.clone().try_acquire_owned() else {
             log::debug!("dropping random-port connection from {peer}: connection limit reached");
             drop(stream);
@@ -333,6 +336,9 @@ async fn serve_udp(socket: UdpSocket, entry: ServiceEntry, events: EventLogger) 
     let mut buffer = [0u8; MAX_CAPTURE_BYTES + 1];
     loop {
         let (length, peer) = socket.recv_from(&mut buffer).await?;
+        if !events.admits_datagram(peer) {
+            continue;
+        }
         let captured_length = length.min(MAX_CAPTURE_BYTES);
         let captured = &buffer[..captured_length];
         let truncated = length > MAX_CAPTURE_BYTES;

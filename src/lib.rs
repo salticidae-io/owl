@@ -3,6 +3,7 @@
 //! (`fuzz/`, behind the `fuzzing` feature) share one copy of the code.
 
 mod beacon;
+mod central;
 mod config;
 mod events;
 mod fs;
@@ -32,7 +33,6 @@ use config::TlsMode;
 use events::EventLogger;
 use persona::Persona;
 use russh::keys::{Algorithm, PrivateKey, PublicKeyBase64, decode_secret_key};
-use russh::server::Server as _;
 use std::borrow::Cow;
 use std::error::Error;
 use std::fs as std_fs;
@@ -120,6 +120,10 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     }
     let random_port_seed = ring::digest::digest(&ring::digest::SHA256, &random_port_seed);
     let random_port_listeners = ports::bind_random(&config, random_port_seed.as_ref()).await?;
+    let policy = config
+        .central
+        .as_ref()
+        .map(|_| central::Policy::new(&config.hostname));
     let injector = config.http_injection.as_ref().map(|injection| {
         let mut seed = b"http-injection".to_vec();
         if let Some(persona_seed) = &config.persona_seed {
@@ -128,7 +132,11 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
             seed.extend_from_slice(&host_key.public_key_bytes());
         }
         let seed = ring::digest::digest(&ring::digest::SHA256, &seed);
-        Arc::new(injection::Injector::new(injection, seed.as_ref()))
+        let injector = injection::Injector::new(injection, seed.as_ref());
+        Arc::new(match &policy {
+            Some(policy) => injector.with_policy(policy.clone()),
+            None => injector,
+        })
     });
     if let Some(injector) = &injector {
         log::info!(
@@ -164,6 +172,9 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     if let Some(injector) = &injector {
         events = events.with_token_scanner(injector.store());
     }
+    if let Some(policy) = &policy {
+        events = events.with_policy(policy.clone());
+    }
     let ssh_config = russh::server::Config {
         server_id: russh::SshId::Standard(Cow::Owned(persona.ssh_banner.clone())),
         auth_rejection_time: Duration::from_millis(100),
@@ -181,7 +192,7 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     );
     let ssh_future = async move {
         log::info!("SSH honeypot listening on {ssh_listen}");
-        ssh_server.run_on_socket(ssh_config, &ssh_listener).await?;
+        ssh::serve(&mut ssh_server, ssh_config, ssh_listener).await?;
         Ok::<(), Box<dyn Error>>(())
     };
 
@@ -318,6 +329,9 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     let [smtp_future, submission_future, smtps_future] = smtp_futures;
 
     privs::drop_privileges(&config)?;
+    if let (Some(policy), Some(central)) = (&policy, &config.central) {
+        central::start(policy, central);
+    }
     if let Some(acme_task) = acme_task {
         acme_task.start();
     }
@@ -357,4 +371,10 @@ fn load_or_create_host_key(path: &std::path::Path) -> Result<PrivateKey, Box<dyn
     }
     log::info!("generated SSH host key at {}", path.display());
     Ok(key)
+}
+
+/// The `owl-policy` operator tool: key generation, signing, verification.
+#[doc(hidden)]
+pub fn policy_tool(args: &[String]) -> Result<(), String> {
+    central::tool(args)
 }

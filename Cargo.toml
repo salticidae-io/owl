@@ -41,6 +41,7 @@ conf-files = ["/etc/default/owl"]
 maintainer-scripts = "debian/"
 assets = [
     ["target/release/owl", "usr/bin/owl", "755"],
+    ["target/release/owl-policy", "usr/bin/owl-policy", "755"],
     ["README.md", "usr/share/doc/owl/README.md", "644"],
     ["debian/owl.service", "usr/lib/systemd/system/owl.service", "644"],
     ["debian/owl.default", "etc/default/owl", "644"],

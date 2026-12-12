@@ -924,6 +924,7 @@ pub struct Injector {
     shell_command: &'static str,
     placements: HashSet<Placement>,
     store: Arc<TokenStore>,
+    policy: Option<crate::central::Policy>,
 }
 
 impl Injector {
@@ -946,7 +947,14 @@ impl Injector {
             shell_command,
             placements: config.placements.iter().copied().collect(),
             store: Arc::new(TokenStore::default()),
+            policy: None,
         }
+    }
+
+    /// Lets the central policy force or suppress payloads per address.
+    pub fn with_policy(mut self, policy: crate::central::Policy) -> Self {
+        self.policy = Some(policy);
+        self
     }
 
     pub fn store(&self) -> Arc<TokenStore> {
@@ -1079,9 +1087,18 @@ impl Injector {
         if !self.serves(placement) || templates.is_empty() {
             return None;
         }
+        let forced = match self
+            .policy
+            .as_ref()
+            .and_then(|policy| policy.verdict(peer.ip()).injection)
+        {
+            Some(crate::central::Injection::Suppress) => return None,
+            Some(crate::central::Injection::Force) => true,
+            None => false,
+        };
         let (template, x, y) = {
             let mut rng = rand::rng();
-            if !placement.always() && self.rate < 1.0 && !rng.random_bool(self.rate) {
+            if !forced && !placement.always() && self.rate < 1.0 && !rng.random_bool(self.rate) {
                 return None;
             }
             (

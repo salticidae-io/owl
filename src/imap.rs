@@ -67,6 +67,10 @@ async fn serve(
 ) -> io::Result<()> {
     loop {
         let (stream, peer) = listener.accept().await?;
+        let service = if implicit_tls { "imaps" } else { "imap" };
+        let Some(stream) = crate::central::admit(&settings.events, service, stream, peer) else {
+            continue;
+        };
         let settings = settings.clone();
         let acceptor = acceptor.clone();
         tokio::spawn(async move {

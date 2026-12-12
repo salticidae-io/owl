@@ -103,6 +103,13 @@ logging:
     batch_size: 100
     flush_interval_ms: 1000
 
+# Per-address rules polled from a central, signed policy document (see README).
+# central:
+#   url: https://objects.example.net/owl/policy.json   # or file:/etc/owl/policy.json
+#   public_key: BASE64_ED25519_PUBLIC_KEY               # from owl-policy keygen
+#   interval_secs: 60
+#   cache: central/policy.json
+
 privileges:
   # On root launches the normal default is nobody.
   # user: nobody

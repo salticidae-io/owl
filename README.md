@@ -151,6 +151,10 @@ corresponding YAML list.
 | `--vector-http-url URL` | | POST Vector NDJSON events to an `http://` or `https://` endpoint |
 | `--vector-http-header 'Name: value'` | | Add a request header; repeatable and replaces YAML headers when supplied |
 | `--vector-http-batch-size N` | `100` | Flush an HTTP batch after this many events |
+| `--central-url URL` | | Signed central policy to poll: `https://`, `http://` or `file:PATH` (see below) |
+| `--central-public-key KEY` | | Base64 Ed25519 public key the policy must be signed with |
+| `--central-interval SECS` | `60` | Seconds between policy fetches (10 to 86400) |
+| `--central-cache PATH` | `central/policy.json` | Where the last good policy is kept and loaded at startup |
 
 NetBIOS and RDP listeners, persona controls, and their defaults are listed
 above. RDP also enables the shared TLS configuration, even when HTTPS is off.
@@ -345,6 +349,74 @@ Text is stripped of control characters and cut to a fixed length; values out
 of range are left out. A report whose body is not a JSON object is recorded
 as an ordinary `http_request`.
 
+### Central policy
+
+**`--central-url URL --central-public-key KEY`** (or the `central:` YAML
+section). owl polls a policy document that holds per-address rules, so a
+central place (the security dashboard) can act on an address across every
+sensor without touching their configuration. A rule matches an address or
+CIDR (IPv4 or IPv6) and can:
+
+- **tag** it: every event from the address carries `ip_tags` (the union of
+  the matching rules' tags) and `ip_rules` (their IDs, most specific first);
+- **ignore** it: its events are dropped instead of logged (your own scanners
+  and monitoring);
+- **block** or **tarpit** its connections (`connection: block | tarpit`).
+  A block closes TCP connections at once; a tarpit holds them open for up to
+  10 minutes, reading and discarding up to 64 KiB, and never answers (at most
+  256 at a time; beyond that they are blocked). Either drops its UDP
+  datagrams. Each TCP connection logs `connection_blocked` or
+  `connection_tarpitted` (with `service`, `ip_action`, and for a tarpit
+  `duration_ms` and `bytes_received`);
+- **force** or **suppress** prompt-injection payloads (`injection: force |
+  suppress`), overriding `--http-injection-rate` (placements that are off
+  stay off).
+
+When several rules match, tags add up, `ignore` from any rule applies, and
+for `connection` and `injection` the most specific prefix that sets one wins.
+
+The document is signed with Ed25519, so access to where it is stored is not
+enough to change what sensors do. The served file is an envelope:
+
+```json
+{"payload": "<base64 of the policy JSON>", "signature": "<base64 Ed25519 signature of those bytes>"}
+```
+
+and the policy inside it:
+
+```json
+{
+  "version": 1,
+  "serial": 42,
+  "issued_at": 1765500000,
+  "rules": [
+    {"id": "case-17", "cidr": "203.0.113.7", "tags": ["artex-operator"], "connection": "tarpit"},
+    {"id": "own-scanner", "cidr": "198.51.100.0/28", "ignore": true, "note": "weekly ASV scan"},
+    {"id": "agent-lab", "cidr": "2001:db8::/48", "injection": "force", "sensors": ["sin-cntrl-hp"], "expires_at": 1766000000}
+  ]
+}
+```
+
+`serial` must grow with every change: owl refuses a lower serial than the one
+in force, so an old signed document cannot be replayed to undo a rule. A rule
+needs an `id` and `cidr` (`id` and tags are 1-64 of `A-Za-z0-9._:-`, at most 8
+tags) and at least one of tags or an action; `sensors` limits it to those
+`--hostname`s and `expires_at` (Unix seconds) ends it. Unknown fields, a bad
+rule, a bad signature or an unknown version reject the whole document and the
+last good one stays in force. The last good envelope is written to
+`--central-cache` (the package creates `/var/lib/owl/central` for it) and
+loaded at startup. A failed fetch is logged once until it changes.
+
+`owl-policy` (installed with the package) makes keys and signs documents:
+
+```sh
+owl-policy keygen signing.key          # writes the private key (0600), prints the public key
+owl-policy sign signing.key policy.json > envelope.json
+owl-policy verify PUBLIC_KEY envelope.json [HOSTNAME]
+```
+
+Keep the private key off the sensors: they only need the public key.
+
 ### TLS certificates
 
 - **self-signed**: generated at startup for the hostname and any configured identifiers.
@@ -523,7 +595,8 @@ sudo systemctl enable --now owl
 The service starts as root to bind listeners and open its files, then drops to
 the system's `nobody` account by default. The package creates `/var/lib/owl` for
 root-owned keys and logs, and gives `nobody` access to `/var/lib/owl/acme` for
-certificate issuance and renewal. Purging the package removes `/var/lib/owl`.
+certificate issuance and renewal and `/var/lib/owl/central` for the central
+policy cache. Purging the package removes `/var/lib/owl`.
 The unit also restricts system calls to systemd's `@system-service` set plus
 `chroot` (native architecture only); other calls fail with `EPERM`. To relax the
 filter, add a drop-in with `sudo systemctl edit owl` (an empty

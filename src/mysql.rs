@@ -49,6 +49,9 @@ pub async fn serve(listener: TcpListener, events: EventLogger, hostname: String)
     let attempts = Arc::new(Mutex::new(HashMap::new()));
     loop {
         let (stream, peer) = listener.accept().await?;
+        let Some(stream) = crate::central::admit(&events, "mysql", stream, peer) else {
+            continue;
+        };
         let events = events.clone();
         let hostname = hostname.clone();
         let attempts = attempts.clone();

@@ -4,6 +4,7 @@ set -e
 if [ "$1" = configure ]; then
     install -d -o root -g root -m 0755 /var/lib/owl
     install -d -o nobody -g nogroup -m 0700 /var/lib/owl/acme
+    install -d -o nobody -g nogroup -m 0700 /var/lib/owl/central
 fi
 
 exit 0
