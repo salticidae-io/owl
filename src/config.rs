@@ -90,6 +90,17 @@ pub struct Config {
     pub capture_downloads: bool,
     pub capture_dir: PathBuf,
     pub capture_max_bytes: usize,
+    pub docker_listen: SocketAddr,
+    pub no_docker: bool,
+    pub redis_listen: SocketAddr,
+    pub no_redis: bool,
+    pub jupyter_listen: SocketAddr,
+    pub no_jupyter: bool,
+    pub ray_listen: SocketAddr,
+    pub no_ray: bool,
+    pub telnet_listen: SocketAddr,
+    pub no_telnet: bool,
+    pub record_sessions: Option<PathBuf>,
     pub random_ports: usize,
     pub random_ports_file: PathBuf,
     pub random_ports_address: IpAddr,
@@ -132,6 +143,12 @@ struct FileConfig {
     persona: Option<PersonaFileConfig>,
     gpu: Option<GpuFileConfig>,
     capture: Option<CaptureFileConfig>,
+    docker: Option<ServiceFileConfig>,
+    redis: Option<ServiceFileConfig>,
+    jupyter: Option<ServiceFileConfig>,
+    ray: Option<ServiceFileConfig>,
+    telnet: Option<ServiceFileConfig>,
+    recording: Option<RecordingFileConfig>,
     random_ports: Option<RandomPortsFileConfig>,
     tls: Option<TlsFileConfig>,
     acme: Option<AcmeFileConfig>,
@@ -258,6 +275,12 @@ struct CaptureFileConfig {
     enabled: Option<bool>,
     dir: Option<PathBuf>,
     max_bytes: Option<usize>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordingFileConfig {
+    dir: Option<PathBuf>,
 }
 
 #[derive(Default, Deserialize)]
@@ -422,6 +445,38 @@ pub struct Cli {
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=1_073_741_824))]
     capture_max_bytes: Option<u64>,
     #[arg(long)]
+    docker_listen: Option<SocketAddr>,
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_docker")]
+    docker: bool,
+    #[arg(long = "no-docker", action = clap::ArgAction::SetTrue, overrides_with = "docker")]
+    no_docker: bool,
+    #[arg(long)]
+    redis_listen: Option<SocketAddr>,
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_redis")]
+    redis: bool,
+    #[arg(long = "no-redis", action = clap::ArgAction::SetTrue, overrides_with = "redis")]
+    no_redis: bool,
+    #[arg(long)]
+    jupyter_listen: Option<SocketAddr>,
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_jupyter")]
+    jupyter: bool,
+    #[arg(long = "no-jupyter", action = clap::ArgAction::SetTrue, overrides_with = "jupyter")]
+    no_jupyter: bool,
+    #[arg(long)]
+    ray_listen: Option<SocketAddr>,
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_ray")]
+    ray: bool,
+    #[arg(long = "no-ray", action = clap::ArgAction::SetTrue, overrides_with = "ray")]
+    no_ray: bool,
+    #[arg(long)]
+    telnet_listen: Option<SocketAddr>,
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_telnet")]
+    telnet: bool,
+    #[arg(long = "no-telnet", action = clap::ArgAction::SetTrue, overrides_with = "telnet")]
+    no_telnet: bool,
+    #[arg(long = "record-sessions", value_name = "DIR")]
+    record_sessions: Option<PathBuf>,
+    #[arg(long)]
     random_ports: Option<usize>,
     #[arg(long)]
     random_ports_file: Option<PathBuf>,
@@ -521,6 +576,17 @@ impl Config {
         let mut capture_downloads = false;
         let mut capture_dir = PathBuf::from("/var/lib/owl/downloads");
         let mut capture_max_bytes = 16 * 1024 * 1024usize;
+        let mut docker_listen = "0.0.0.0:2375".parse().expect("static socket address");
+        let mut no_docker = true;
+        let mut redis_listen = "0.0.0.0:6379".parse().expect("static socket address");
+        let mut no_redis = true;
+        let mut jupyter_listen = "0.0.0.0:8888".parse().expect("static socket address");
+        let mut no_jupyter = true;
+        let mut ray_listen = "0.0.0.0:8265".parse().expect("static socket address");
+        let mut no_ray = true;
+        let mut telnet_listen = "0.0.0.0:23".parse().expect("static socket address");
+        let mut no_telnet = true;
+        let mut record_sessions = None;
         let mut random_ports = 0;
         let mut random_ports_file = PathBuf::from("/etc/services");
         let mut random_ports_address = "0.0.0.0".parse().expect("static IP address");
@@ -687,6 +753,38 @@ impl Config {
                     };
                 }
                 capture_max_bytes = capture.max_bytes.unwrap_or(capture_max_bytes);
+            }
+            for (section, name, disabled, listen) in [
+                (file.docker, "docker", &mut no_docker, &mut docker_listen),
+                (file.redis, "redis", &mut no_redis, &mut redis_listen),
+                (
+                    file.jupyter,
+                    "jupyter",
+                    &mut no_jupyter,
+                    &mut jupyter_listen,
+                ),
+                (file.ray, "ray", &mut no_ray, &mut ray_listen),
+                (file.telnet, "telnet", &mut no_telnet, &mut telnet_listen),
+            ] {
+                if let Some(section) = section {
+                    if let Some(value) = section.enabled {
+                        *disabled = !value;
+                    }
+                    if let Some(value) = section.listen {
+                        *listen = parse_socket(&value, &format!("{name}.listen"))?;
+                    }
+                }
+            }
+            if let Some(recording) = file.recording
+                && let Some(directory) = recording.dir
+            {
+                record_sessions = Some(if directory.is_absolute() {
+                    directory
+                } else {
+                    path.parent()
+                        .unwrap_or_else(|| std::path::Path::new(""))
+                        .join(directory)
+                });
             }
             if let Some(random) = file.random_ports {
                 if let Some(value) = random.count {
@@ -959,6 +1057,54 @@ impl Config {
             capture_max_bytes = usize::try_from(value)
                 .map_err(|_| "capture max_bytes exceeds this platform's size limit".to_string())?;
         }
+        for (listen_arg, enabled_arg, disabled_arg, listen, disabled) in [
+            (
+                cli.docker_listen,
+                cli.docker,
+                cli.no_docker,
+                &mut docker_listen,
+                &mut no_docker,
+            ),
+            (
+                cli.redis_listen,
+                cli.redis,
+                cli.no_redis,
+                &mut redis_listen,
+                &mut no_redis,
+            ),
+            (
+                cli.jupyter_listen,
+                cli.jupyter,
+                cli.no_jupyter,
+                &mut jupyter_listen,
+                &mut no_jupyter,
+            ),
+            (
+                cli.ray_listen,
+                cli.ray,
+                cli.no_ray,
+                &mut ray_listen,
+                &mut no_ray,
+            ),
+            (
+                cli.telnet_listen,
+                cli.telnet,
+                cli.no_telnet,
+                &mut telnet_listen,
+                &mut no_telnet,
+            ),
+        ] {
+            if let Some(value) = listen_arg {
+                *listen = value;
+            }
+            if enabled_arg {
+                *disabled = false;
+            }
+            if disabled_arg {
+                *disabled = true;
+            }
+        }
+        record_sessions = cli.record_sessions.or(record_sessions);
         if let Some(value) = cli.random_ports {
             random_ports = value;
         }
@@ -1178,6 +1324,17 @@ impl Config {
             capture_downloads,
             capture_dir,
             capture_max_bytes,
+            docker_listen,
+            no_docker,
+            redis_listen,
+            no_redis,
+            jupyter_listen,
+            no_jupyter,
+            ray_listen,
+            no_ray,
+            telnet_listen,
+            no_telnet,
+            record_sessions,
             random_ports,
             random_ports_file,
             random_ports_address,
@@ -1233,6 +1390,11 @@ impl Config {
         add(!self.no_netbios, self.netbios_listen, Proto::Tcp);
         add(!self.no_netbios_ns, self.netbios_ns_listen, Proto::Udp);
         add(!self.no_rdp, self.rdp_listen, Proto::Tcp);
+        add(!self.no_docker, self.docker_listen, Proto::Tcp);
+        add(!self.no_redis, self.redis_listen, Proto::Tcp);
+        add(!self.no_jupyter, self.jupyter_listen, Proto::Tcp);
+        add(!self.no_ray, self.ray_listen, Proto::Tcp);
+        add(!self.no_telnet, self.telnet_listen, Proto::Tcp);
         if let Some(address) = self.health_listen {
             ports.push((address.port(), Proto::Tcp));
         }
@@ -2003,6 +2165,50 @@ mod tests {
         assert!(
             Config::parse_args(["owl", "--capture-max-bytes", "0"].map(str::to_string)).is_err()
         );
+    }
+
+    #[test]
+    fn new_honeypots_are_opt_in_and_recording_can_be_configured() {
+        let defaults = Config::parse_args(["owl".to_string()]).unwrap();
+        assert!(defaults.no_docker);
+        assert_eq!(defaults.docker_listen, "0.0.0.0:2375".parse().unwrap());
+        assert!(defaults.no_redis);
+        assert!(defaults.no_jupyter);
+        assert!(defaults.no_ray);
+        assert!(defaults.no_telnet);
+        assert_eq!(defaults.record_sessions, None);
+
+        let cli = Config::parse_args(
+            [
+                "owl",
+                "--docker",
+                "--docker-listen",
+                "127.0.0.1:12375",
+                "--record-sessions",
+                "/tmp/owl-casts",
+            ]
+            .map(str::to_string),
+        )
+        .unwrap();
+        assert!(!cli.no_docker);
+        assert_eq!(cli.docker_listen, "127.0.0.1:12375".parse().unwrap());
+        assert_eq!(cli.record_sessions, Some(PathBuf::from("/tmp/owl-casts")));
+
+        let yaml = parse_yaml(
+            "docker:\n  enabled: true\n  listen: 127.0.0.1:12375\nredis:\n  enabled: true\nrecording:\n  dir: casts\n",
+            &[],
+        )
+        .unwrap();
+        assert!(!yaml.no_docker);
+        assert_eq!(yaml.docker_listen, "127.0.0.1:12375".parse().unwrap());
+        assert!(!yaml.no_redis);
+        assert_eq!(
+            yaml.record_sessions,
+            Some(std::env::temp_dir().join("casts"))
+        );
+
+        let overridden = parse_yaml("docker:\n  enabled: true\n", &["--no-docker"]).unwrap();
+        assert!(overridden.no_docker);
     }
 
     #[test]

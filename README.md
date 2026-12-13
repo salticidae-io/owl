@@ -21,6 +21,25 @@ per-deployment persona is stable across restarts but can vary across deployments
 | NetBIOS name service | `1137/udp` | NBNS name and node-status responses |
 | RDP | `3389` | X.224 negotiation over TLS, with client metadata and CredSSP/NTLM message-type logging |
 
+### Optional protocol emulations
+
+Docker API (`2375`), Redis (`6379`), Jupyter (`8888`), Ray Jobs (`8265`) and
+Telnet (`23`) are available but disabled by default. Their listeners can be
+enabled individually with `--docker`, `--redis`, `--jupyter`, `--ray` and
+`--telnet`; each has a matching `--no-*` switch and `--*-listen` address. These
+services only return canned responses and record requests: Docker containers,
+Ray jobs and Redis replication or module loads are never executed, started or
+connected to.
+
+SSH accepts SFTP v3 and SCP uploads into the per-session fake filesystem and
+records each completed upload as `ssh_upload` with a SHA-256 digest. SSH
+`direct-tcpip` and remote-forward requests are recorded as
+`ssh_port_forward`/`ssh_remote_forward` and refused without opening connections.
+Optional `--record-sessions DIR` writes interactive SSH channels as asciinema v2
+`.cast` files (capped at 32 MiB each); the directory is created lazily after
+startup. Telnet accepts any credentials and exposes the same fake shell; its
+attempts use `telnet_*` event names.
+
 IMAP, IMAPS, SMTP, submission, SMTPS, and RDP use the same certificate as
 HTTPS. Mail and NetBIOS listeners use high ports by default for unprivileged
 container deployments; forward the standard ports (25, 137/udp, 139, 143, 465,
@@ -150,6 +169,12 @@ corresponding YAML list.
 | `--capture-downloads` / `--no-capture-downloads` | off | Fetch and store payloads requested by fake SSH `wget`/`curl` commands; blocked for non-public addresses |
 | `--capture-dir PATH` | `/var/lib/owl/downloads` | Directory for SHA-256-named captured payloads |
 | `--capture-max-bytes N` | `16777216` | Maximum captured response body size (`1`–`1073741824` bytes) |
+| `--docker` / `--no-docker`, `--docker-listen ADDR:PORT` | off, `0.0.0.0:2375` | Enable the inert Docker API honeypot |
+| `--redis` / `--no-redis`, `--redis-listen ADDR:PORT` | off, `0.0.0.0:6379` | Enable the inert Redis honeypot |
+| `--jupyter` / `--no-jupyter`, `--jupyter-listen ADDR:PORT` | off, `0.0.0.0:8888` | Enable the Jupyter API honeypot |
+| `--ray` / `--no-ray`, `--ray-listen ADDR:PORT` | off, `0.0.0.0:8265` | Enable the Ray Jobs API honeypot; submitted jobs are logged, not run |
+| `--telnet` / `--no-telnet`, `--telnet-listen ADDR:PORT` | off, `0.0.0.0:23` | Enable the Telnet fake shell (binding port 23 requires privileges) |
+| `--record-sessions DIR` | off | Write SSH terminal input/output as asciinema v2 recordings, capped at 32 MiB each |
 | `--random-ports N` | `0` (disabled) | Bind up to N extra TCP/UDP ports selected from the services file |
 | `--random-ports-file PATH` | `/etc/services` | Service list used to choose random listener ports |
 | `--random-ports-address IP` | `0.0.0.0` | Local address for the extra listeners |
@@ -549,6 +574,8 @@ Each event is a single JSON line (`ssh_connect`, SSH auth attempts and
 `ssh_download` for each URL requested through `wget` or `curl`,
 `ssh_exec_attempt` for simulated executable launches,
 `ssh_download_capture` for opt-in real payload captures,
+`ssh_upload` for SFTP/scp uploads, `ssh_port_forward` and `ssh_remote_forward`
+for requested SSH tunnels,
 `ssh_disconnect`, `mysql_connect`, MariaDB auth attempts and queries,
 `mysql_disconnect`, `http_request`, `netbios_ns_query`, `netbios_session`,
 `netbios_smb_negotiate`, `rdp_connect`, `rdp_client_info`, `rdp_credssp`,
@@ -572,7 +599,11 @@ In Vector format, `ssh_download` events include `url`, `download_tool`,
 `cwd` and `channel`. `ssh_download_capture` events include `url`,
 `capture_status`, `sha256`, `size_bytes`, `stored_path`, `error`, `command`,
 `cwd` and `channel`; a capture is marked `failed` or `skipped` when blocked or
-when a safety limit is reached.
+when a safety limit is reached. Upload events include `path`, `size_bytes`,
+`sha256`, `method` and `channel`; forwarding events include the requested
+target and originator. The optional protocol emulations emit `docker_request`,
+`docker_container_create`, `redis_command`, `jupyter_request`, `ray_request`,
+`ray_job_submit` and `telnet_*` events.
 Non-empty HTTP request bodies are logged in full; URL-encoded forms
 also include decoded fields, and binary bodies are represented as base64. All
 request headers are logged in order with their original casing, including
