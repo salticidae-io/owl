@@ -87,6 +87,9 @@ pub struct Config {
     pub fake_gpu: bool,
     pub gpu_model: Option<String>,
     pub gpu_count: u8,
+    pub capture_downloads: bool,
+    pub capture_dir: PathBuf,
+    pub capture_max_bytes: usize,
     pub random_ports: usize,
     pub random_ports_file: PathBuf,
     pub random_ports_address: IpAddr,
@@ -128,6 +131,7 @@ struct FileConfig {
     health: Option<HealthFileConfig>,
     persona: Option<PersonaFileConfig>,
     gpu: Option<GpuFileConfig>,
+    capture: Option<CaptureFileConfig>,
     random_ports: Option<RandomPortsFileConfig>,
     tls: Option<TlsFileConfig>,
     acme: Option<AcmeFileConfig>,
@@ -246,6 +250,14 @@ struct GpuFileConfig {
     enabled: Option<bool>,
     model: Option<String>,
     count: Option<u8>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaptureFileConfig {
+    enabled: Option<bool>,
+    dir: Option<PathBuf>,
+    max_bytes: Option<usize>,
 }
 
 #[derive(Default, Deserialize)]
@@ -401,6 +413,14 @@ pub struct Cli {
     gpu_model: Option<String>,
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=8))]
     gpu_count: Option<u8>,
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_capture_downloads")]
+    capture_downloads: bool,
+    #[arg(long = "no-capture-downloads", action = clap::ArgAction::SetTrue, overrides_with = "capture_downloads")]
+    no_capture_downloads: bool,
+    #[arg(long)]
+    capture_dir: Option<PathBuf>,
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=1_073_741_824))]
+    capture_max_bytes: Option<u64>,
     #[arg(long)]
     random_ports: Option<usize>,
     #[arg(long)]
@@ -498,6 +518,9 @@ impl Config {
         let mut fake_gpu = false;
         let mut gpu_model = None;
         let mut gpu_count = 1;
+        let mut capture_downloads = false;
+        let mut capture_dir = PathBuf::from("/var/lib/owl/downloads");
+        let mut capture_max_bytes = 16 * 1024 * 1024usize;
         let mut random_ports = 0;
         let mut random_ports_file = PathBuf::from("/etc/services");
         let mut random_ports_address = "0.0.0.0".parse().expect("static IP address");
@@ -649,6 +672,21 @@ impl Config {
                 }
                 gpu_model = gpu.model.or(gpu_model);
                 gpu_count = gpu.count.unwrap_or(gpu_count);
+            }
+            if let Some(capture) = file.capture {
+                if let Some(value) = capture.enabled {
+                    capture_downloads = value;
+                }
+                if let Some(value) = capture.dir {
+                    capture_dir = if value.is_absolute() {
+                        value
+                    } else {
+                        path.parent()
+                            .unwrap_or_else(|| std::path::Path::new(""))
+                            .join(value)
+                    };
+                }
+                capture_max_bytes = capture.max_bytes.unwrap_or(capture_max_bytes);
             }
             if let Some(random) = file.random_ports {
                 if let Some(value) = random.count {
@@ -910,6 +948,17 @@ impl Config {
         }
         gpu_model = cli.gpu_model.or(gpu_model);
         gpu_count = cli.gpu_count.unwrap_or(gpu_count);
+        if cli.capture_downloads {
+            capture_downloads = true;
+        }
+        if cli.no_capture_downloads {
+            capture_downloads = false;
+        }
+        capture_dir = cli.capture_dir.unwrap_or(capture_dir);
+        if let Some(value) = cli.capture_max_bytes {
+            capture_max_bytes = usize::try_from(value)
+                .map_err(|_| "capture max_bytes exceeds this platform's size limit".to_string())?;
+        }
         if let Some(value) = cli.random_ports {
             random_ports = value;
         }
@@ -1083,6 +1132,9 @@ impl Config {
                 crate::gpu::supported_models().join(", ")
             ));
         }
+        if !(1..=1_073_741_824).contains(&capture_max_bytes) {
+            return Err("capture max_bytes must be between 1 and 1073741824".into());
+        }
 
         Ok(Self {
             ssh_listen,
@@ -1123,6 +1175,9 @@ impl Config {
             fake_gpu,
             gpu_model,
             gpu_count,
+            capture_downloads,
+            capture_dir,
+            capture_max_bytes,
             random_ports,
             random_ports_file,
             random_ports_address,
@@ -1902,6 +1957,52 @@ mod tests {
         );
         assert!(Config::parse_args(["owl", "--gpu-count", "9"].map(str::to_string)).is_err());
         assert!(parse_yaml("gpu:\n  count: 0\n", &[]).is_err());
+    }
+
+    #[test]
+    fn download_capture_is_opt_in_and_cli_overrides_yaml() {
+        let defaults = Config::parse_args(["owl".to_string()]).unwrap();
+        assert!(!defaults.capture_downloads);
+        assert_eq!(
+            defaults.capture_dir,
+            PathBuf::from("/var/lib/owl/downloads")
+        );
+        assert_eq!(defaults.capture_max_bytes, 16 * 1024 * 1024);
+
+        let enabled = Config::parse_args(
+            [
+                "owl",
+                "--capture-downloads",
+                "--capture-dir",
+                "/tmp/payloads",
+                "--capture-max-bytes",
+                "1024",
+            ]
+            .map(str::to_string),
+        )
+        .unwrap();
+        assert!(enabled.capture_downloads);
+        assert_eq!(enabled.capture_dir, PathBuf::from("/tmp/payloads"));
+        assert_eq!(enabled.capture_max_bytes, 1024);
+
+        let yaml = parse_yaml(
+            "capture:\n  enabled: true\n  dir: downloads\n  max_bytes: 4096\n",
+            &[],
+        )
+        .unwrap();
+        assert!(yaml.capture_downloads);
+        assert_eq!(yaml.capture_dir, std::env::temp_dir().join("downloads"));
+        assert_eq!(yaml.capture_max_bytes, 4096);
+        let overridden = parse_yaml(
+            "capture:\n  enabled: true\n  max_bytes: 4096\n",
+            &["--no-capture-downloads", "--capture-max-bytes", "2048"],
+        )
+        .unwrap();
+        assert!(!overridden.capture_downloads);
+        assert_eq!(overridden.capture_max_bytes, 2048);
+        assert!(
+            Config::parse_args(["owl", "--capture-max-bytes", "0"].map(str::to_string)).is_err()
+        );
     }
 
     #[test]

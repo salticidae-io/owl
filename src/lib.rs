@@ -3,8 +3,10 @@
 //! (`fuzz/`, behind the `fuzzing` feature) share one copy of the code.
 
 mod beacon;
+mod capture;
 mod central;
 mod config;
+mod download;
 mod events;
 mod fs;
 mod gpu;
@@ -46,6 +48,17 @@ use tokio::net::UdpSocket;
 
 /// Binds every enabled listener, drops privileges and serves until a listener fails.
 pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
+    if config.capture_downloads {
+        capture::install(capture::CaptureSettings {
+            directory: config.capture_dir.clone(),
+            max_bytes: config.capture_max_bytes,
+        });
+        log::warn!(
+            "SSH download capture enabled; payloads are stored in {} (max {} bytes)",
+            config.capture_dir.display(),
+            config.capture_max_bytes
+        );
+    }
     tls::log_acme_preflight(&config);
     if config.tls_mode == TlsMode::Acme {
         let (uid, gid) = privs::target_ids(&config)?;
