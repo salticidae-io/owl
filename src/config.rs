@@ -77,6 +77,8 @@ pub struct Config {
     pub netbios_listen: SocketAddr,
     pub netbios_ns_listen: SocketAddr,
     pub rdp_listen: SocketAddr,
+    /// Silent TCP port for load-balancer health checks (see `health`).
+    pub health_listen: Option<SocketAddr>,
     pub no_netbios: bool,
     pub no_netbios_ns: bool,
     pub no_rdp: bool,
@@ -123,6 +125,7 @@ struct FileConfig {
     netbios: Option<ServiceFileConfig>,
     netbios_ns: Option<ServiceFileConfig>,
     rdp: Option<ServiceFileConfig>,
+    health: Option<HealthFileConfig>,
     persona: Option<PersonaFileConfig>,
     gpu: Option<GpuFileConfig>,
     random_ports: Option<RandomPortsFileConfig>,
@@ -153,6 +156,12 @@ struct SshFileConfig {
 #[serde(deny_unknown_fields)]
 struct ServiceFileConfig {
     enabled: Option<bool>,
+    listen: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HealthFileConfig {
     listen: Option<String>,
 }
 
@@ -365,6 +374,9 @@ pub struct Cli {
     netbios_ns_listen: Option<SocketAddr>,
     #[arg(long)]
     rdp_listen: Option<SocketAddr>,
+    /// Silent TCP port for load-balancer health checks; logs nothing (off by default)
+    #[arg(long)]
+    health_listen: Option<SocketAddr>,
     #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_netbios")]
     netbios: bool,
     #[arg(long = "no-netbios", action = clap::ArgAction::SetTrue, overrides_with = "netbios")]
@@ -477,6 +489,7 @@ impl Config {
         let mut netbios_listen = "0.0.0.0:1139".parse().expect("static socket address");
         let mut netbios_ns_listen = "0.0.0.0:1137".parse().expect("static socket address");
         let mut rdp_listen = "0.0.0.0:3389".parse().expect("static socket address");
+        let mut health_listen = None;
         let mut no_netbios = false;
         let mut no_netbios_ns = false;
         let mut no_rdp = false;
@@ -618,6 +631,11 @@ impl Config {
                         *listen = parse_socket(&value, &format!("{name}.listen"))?;
                     }
                 }
+            }
+            if let Some(health) = file.health
+                && let Some(value) = health.listen
+            {
+                health_listen = Some(parse_socket(&value, "health.listen")?);
             }
             if let Some(persona) = file.persona {
                 persona_seed = persona.seed.or(persona_seed);
@@ -857,6 +875,9 @@ impl Config {
         if let Some(value) = cli.rdp_listen {
             rdp_listen = value;
         }
+        if let Some(value) = cli.health_listen {
+            health_listen = Some(value);
+        }
         if cli.netbios {
             no_netbios = false;
         }
@@ -1093,6 +1114,7 @@ impl Config {
             netbios_listen,
             netbios_ns_listen,
             rdp_listen,
+            health_listen,
             no_netbios,
             no_netbios_ns,
             no_rdp,
@@ -1156,6 +1178,9 @@ impl Config {
         add(!self.no_netbios, self.netbios_listen, Proto::Tcp);
         add(!self.no_netbios_ns, self.netbios_ns_listen, Proto::Udp);
         add(!self.no_rdp, self.rdp_listen, Proto::Tcp);
+        if let Some(address) = self.health_listen {
+            ports.push((address.port(), Proto::Tcp));
+        }
         ports
     }
 }
@@ -1295,6 +1320,38 @@ mod tests {
             Config::parse_args(["owl", "--random-ports", "1025"].map(str::to_string))
                 .unwrap_err()
                 .contains("no greater than 1024")
+        );
+    }
+
+    #[test]
+    fn health_listener_is_off_by_default_and_configurable() {
+        let config = Config::parse_args(["owl"].map(str::to_string)).unwrap();
+        assert_eq!(config.health_listen, None);
+
+        let config =
+            Config::parse_args(["owl", "--health-listen", "0.0.0.0:9000"].map(str::to_string))
+                .unwrap();
+        assert_eq!(config.health_listen, Some("0.0.0.0:9000".parse().unwrap()));
+        assert!(config.reserved_ports().contains(&(9000, Proto::Tcp)));
+
+        let config = parse_yaml("health:\n  listen: 127.0.0.1:9001\n", &[]).unwrap();
+        assert_eq!(
+            config.health_listen,
+            Some("127.0.0.1:9001".parse().unwrap())
+        );
+        let config = parse_yaml(
+            "health:\n  listen: 127.0.0.1:9001\n",
+            &["--health-listen", "127.0.0.1:9002"],
+        )
+        .unwrap();
+        assert_eq!(
+            config.health_listen,
+            Some("127.0.0.1:9002".parse().unwrap())
+        );
+        assert!(
+            parse_yaml("health:\n  listen: nope\n", &[])
+                .unwrap_err()
+                .contains("health.listen must be a socket address")
         );
     }
 
