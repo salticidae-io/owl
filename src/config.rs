@@ -82,6 +82,9 @@ pub struct Config {
     pub no_rdp: bool,
     pub persona_seed: Option<String>,
     pub persona_randomize: bool,
+    pub fake_gpu: bool,
+    pub gpu_model: Option<String>,
+    pub gpu_count: u8,
     pub random_ports: usize,
     pub random_ports_file: PathBuf,
     pub random_ports_address: IpAddr,
@@ -121,6 +124,7 @@ struct FileConfig {
     netbios_ns: Option<ServiceFileConfig>,
     rdp: Option<ServiceFileConfig>,
     persona: Option<PersonaFileConfig>,
+    gpu: Option<GpuFileConfig>,
     random_ports: Option<RandomPortsFileConfig>,
     tls: Option<TlsFileConfig>,
     acme: Option<AcmeFileConfig>,
@@ -225,6 +229,14 @@ struct PrivilegesFileConfig {
 struct PersonaFileConfig {
     seed: Option<String>,
     randomize: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GpuFileConfig {
+    enabled: Option<bool>,
+    model: Option<String>,
+    count: Option<u8>,
 }
 
 #[derive(Default, Deserialize)]
@@ -369,6 +381,14 @@ pub struct Cli {
     persona_seed: Option<String>,
     #[arg(long = "no-persona-random", action = clap::ArgAction::SetTrue)]
     no_persona_random: bool,
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_fake_gpu")]
+    fake_gpu: bool,
+    #[arg(long = "no-fake-gpu", action = clap::ArgAction::SetTrue, overrides_with = "fake_gpu")]
+    no_fake_gpu: bool,
+    #[arg(long)]
+    gpu_model: Option<String>,
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=8))]
+    gpu_count: Option<u8>,
     #[arg(long)]
     random_ports: Option<usize>,
     #[arg(long)]
@@ -462,6 +482,9 @@ impl Config {
         let mut no_rdp = false;
         let mut persona_seed = None;
         let mut persona_randomize = true;
+        let mut fake_gpu = false;
+        let mut gpu_model = None;
+        let mut gpu_count = 1;
         let mut random_ports = 0;
         let mut random_ports_file = PathBuf::from("/etc/services");
         let mut random_ports_address = "0.0.0.0".parse().expect("static IP address");
@@ -601,6 +624,13 @@ impl Config {
                 if let Some(value) = persona.randomize {
                     persona_randomize = value;
                 }
+            }
+            if let Some(gpu) = file.gpu {
+                if let Some(value) = gpu.enabled {
+                    fake_gpu = value;
+                }
+                gpu_model = gpu.model.or(gpu_model);
+                gpu_count = gpu.count.unwrap_or(gpu_count);
             }
             if let Some(random) = file.random_ports {
                 if let Some(value) = random.count {
@@ -851,6 +881,14 @@ impl Config {
         if cli.no_persona_random {
             persona_randomize = false;
         }
+        if cli.fake_gpu {
+            fake_gpu = true;
+        }
+        if cli.no_fake_gpu {
+            fake_gpu = false;
+        }
+        gpu_model = cli.gpu_model.or(gpu_model);
+        gpu_count = cli.gpu_count.unwrap_or(gpu_count);
         if let Some(value) = cli.random_ports {
             random_ports = value;
         }
@@ -1013,6 +1051,17 @@ impl Config {
                 "--random-ports must be no greater than {MAX_RANDOM_PORTS}"
             ));
         }
+        if !(1..=8).contains(&gpu_count) {
+            return Err("GPU count must be between 1 and 8".into());
+        }
+        if let Some(model) = gpu_model.as_deref()
+            && !crate::gpu::is_supported_model(model)
+        {
+            return Err(format!(
+                "unsupported GPU model '{model}'; supported models: {}",
+                crate::gpu::supported_models().join(", ")
+            ));
+        }
 
         Ok(Self {
             ssh_listen,
@@ -1049,6 +1098,9 @@ impl Config {
             no_rdp,
             persona_seed,
             persona_randomize,
+            fake_gpu,
+            gpu_model,
+            gpu_count,
             random_ports,
             random_ports_file,
             random_ports_address,
@@ -1745,6 +1797,54 @@ mod tests {
         assert!(!config.persona_randomize);
         assert!(config.no_netbios && !config.no_netbios_ns && config.no_rdp);
         assert!(!config.needs_tls());
+    }
+
+    #[test]
+    fn fake_gpu_cli_yaml_and_model_validation() {
+        let defaults = Config::parse_args(["owl".to_string()]).unwrap();
+        assert!(!defaults.fake_gpu);
+        assert_eq!(defaults.gpu_count, 1);
+        assert_eq!(defaults.gpu_model, None);
+
+        let config = Config::parse_args(
+            [
+                "owl",
+                "--fake-gpu",
+                "--gpu-model",
+                "rtx 4090",
+                "--gpu-count",
+                "2",
+            ]
+            .map(str::to_string),
+        )
+        .unwrap();
+        assert!(config.fake_gpu);
+        assert_eq!(config.gpu_model.as_deref(), Some("rtx 4090"));
+        assert_eq!(config.gpu_count, 2);
+
+        let config =
+            Config::parse_args(["owl", "--fake-gpu", "--no-fake-gpu"].map(str::to_string)).unwrap();
+        assert!(!config.fake_gpu);
+        let config =
+            Config::parse_args(["owl", "--no-fake-gpu", "--fake-gpu"].map(str::to_string)).unwrap();
+        assert!(config.fake_gpu);
+
+        let config = parse_yaml(
+            "gpu:\n  enabled: true\n  model: A100 80GB\n  count: 4\n",
+            &["--gpu-count", "3", "--no-fake-gpu"],
+        )
+        .unwrap();
+        assert!(!config.fake_gpu);
+        assert_eq!(config.gpu_model.as_deref(), Some("A100 80GB"));
+        assert_eq!(config.gpu_count, 3);
+
+        assert!(
+            Config::parse_args(["owl", "--gpu-model", "mystery card"].map(str::to_string))
+                .unwrap_err()
+                .contains("unsupported GPU model")
+        );
+        assert!(Config::parse_args(["owl", "--gpu-count", "9"].map(str::to_string)).is_err());
+        assert!(parse_yaml("gpu:\n  count: 0\n", &[]).is_err());
     }
 
     #[test]

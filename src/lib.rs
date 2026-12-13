@@ -7,6 +7,7 @@ mod central;
 mod config;
 mod events;
 mod fs;
+mod gpu;
 mod imap;
 mod injection;
 mod intel;
@@ -113,6 +114,34 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         persona.rdp_product,
         persona.rdp_version
     );
+    let gpu_seed = config.persona_seed.as_ref().map_or_else(
+        || host_key.public_key_bytes(),
+        |seed| seed.as_bytes().to_vec(),
+    );
+    let fake_gpu = if config.fake_gpu {
+        Some(
+            gpu::FakeGpu::from_seed(config.gpu_model.as_deref(), config.gpu_count, &gpu_seed)
+                .map_err(std::io::Error::other)?,
+        )
+    } else {
+        None
+    };
+    if !gpu::install(fake_gpu) {
+        return Err(std::io::Error::other(
+            "GPU profile was already initialized before owl startup",
+        )
+        .into());
+    }
+    if let Some(gpu) = gpu::get() {
+        log::info!(
+            "fake GPU enabled: {} x{} ({} MiB each, driver {}, CUDA {})",
+            gpu.profile.name,
+            gpu.count,
+            gpu.profile.memory_mib,
+            gpu.profile.driver_version,
+            gpu.profile.cuda_version
+        );
+    }
     let mut random_port_seed = b"random-ports".to_vec();
     if let Some(seed) = &config.persona_seed {
         random_port_seed.extend_from_slice(seed.as_bytes());

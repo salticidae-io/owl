@@ -1,4 +1,5 @@
 use crate::config::WebServer;
+use crate::gpu::FakeGpu;
 use crate::persona::{self, Persona};
 use std::collections::BTreeMap;
 
@@ -217,6 +218,72 @@ impl FakeFs {
             .insert("/bin/sh".into(), Entry::Symlink("/bin/bash".into()));
         fs
     }
+
+    pub fn add_gpu(&mut self, gpu: &FakeGpu) {
+        for path in [
+            "/proc/driver",
+            "/proc/driver/nvidia",
+            "/proc/driver/nvidia/gpus",
+            "/dev/nvidia-caps",
+            "/usr/local",
+            "/usr/local/cuda",
+            "/usr/local/cuda/bin",
+        ] {
+            self.entries.insert(path.to_string(), Entry::Directory);
+        }
+        self.entries.insert(
+            "/proc/driver/nvidia/version".into(),
+            Entry::File(gpu.proc_version()),
+        );
+        for (index, bus_id) in gpu.bus_ids.iter().enumerate() {
+            let directory = format!("/proc/driver/nvidia/gpus/{bus_id}");
+            self.entries.insert(directory.clone(), Entry::Directory);
+            self.entries.insert(
+                format!("{directory}/information"),
+                Entry::File(gpu.information(index)),
+            );
+        }
+        for index in 0..gpu.count {
+            self.entries.insert(
+                format!("/dev/nvidia{index}"),
+                Entry::File("NVIDIA GPU device\n".into()),
+            );
+        }
+        for path in ["/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools"] {
+            self.entries.insert(
+                path.to_string(),
+                Entry::File("NVIDIA control device\n".into()),
+            );
+        }
+        self.entries.insert(
+            "/usr/bin/nvidia-smi".into(),
+            Entry::File("NVIDIA System Management Interface\n".into()),
+        );
+        self.entries.insert(
+            "/usr/local/cuda/bin/nvcc".into(),
+            Entry::File("NVIDIA CUDA compiler\n".into()),
+        );
+        self.entries.insert("/proc/921".into(), Entry::Directory);
+        self.entries.insert(
+            "/proc/921/cmdline".into(),
+            Entry::File("/usr/bin/nvidia-persistenced --user root --no-persistence-mode\0".into()),
+        );
+
+        let mut cpuinfo = String::new();
+        for processor in 0..64 {
+            cpuinfo.push_str(&format!(
+                "processor\t: {processor}\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Xeon(R) Platinum 8488C\ncpu cores\t: 64\n\n"
+            ));
+        }
+        self.entries
+            .insert("/proc/cpuinfo".into(), Entry::File(cpuinfo));
+        self.entries.insert(
+            "/proc/meminfo".into(),
+            Entry::File(
+                "MemTotal:       536870912 kB\nMemFree:        395000000 kB\nMemAvailable:   470000000 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n".into(),
+            ),
+        );
+    }
 }
 
 impl FakeFs {
@@ -358,6 +425,7 @@ fn parent(path: &str) -> &str {
 mod tests {
     use super::{Entry, FakeFs};
     use crate::config::WebServer;
+    use crate::gpu::FakeGpu;
 
     #[test]
     fn resolves_relative_home_and_parent_paths() {
@@ -392,5 +460,32 @@ mod tests {
         assert!(nginx.read("/etc/apache2/apache2.conf").is_none());
         assert!(apache.read("/etc/apache2/apache2.conf").is_some());
         assert!(apache.read("/etc/nginx/nginx.conf").is_none());
+    }
+
+    #[test]
+    fn gpu_devices_and_proc_details_are_seeded_into_the_fake_filesystem() {
+        let gpu = FakeGpu::from_seed(Some("RTX 4090"), 2, b"test seed").unwrap();
+        let mut fs = FakeFs::default();
+        fs.add_gpu(&gpu);
+        assert!(
+            fs.read("/proc/driver/nvidia/version")
+                .unwrap()
+                .contains("550.90.07")
+        );
+        assert!(
+            fs.read(&format!(
+                "/proc/driver/nvidia/gpus/{}/information",
+                gpu.bus_ids[0]
+            ))
+            .unwrap()
+            .contains(&gpu.uuids[0])
+        );
+        assert!(matches!(fs.entry("/dev/nvidia1"), Some(Entry::File(_))));
+        assert!(
+            fs.read("/proc/cpuinfo")
+                .unwrap()
+                .contains("processor\t: 63")
+        );
+        assert!(fs.read("/proc/meminfo").unwrap().contains("536870912 kB"));
     }
 }

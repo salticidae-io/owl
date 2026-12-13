@@ -1,5 +1,6 @@
 use crate::config::WebServer;
 use crate::fs::{Entry, FakeFs};
+use crate::gpu::{self, FakeGpu};
 use crate::injection::{self, Injected, Injector, Placement, Submission};
 use crate::persona;
 use crate::procs;
@@ -58,6 +59,7 @@ pub struct Shell {
     username: String,
     hostname: String,
     web_server: WebServer,
+    gpu: Option<FakeGpu>,
     home: String,
     env: Vec<(String, String)>,
     history: Vec<String>,
@@ -83,6 +85,10 @@ impl Shell {
         };
         let current_persona = persona::get();
         let mut fs = FakeFs::for_web_server_with_persona(web_server, current_persona);
+        let gpu = gpu::get().cloned();
+        if let Some(gpu) = &gpu {
+            fs.add_gpu(gpu);
+        }
         let _ = fs.write("/etc/hostname", format!("{hostname}\n"));
         if username != "root" && username != "ubuntu" {
             let _ = fs.mkdir(&home);
@@ -93,6 +99,7 @@ impl Shell {
             username: username.clone(),
             hostname,
             web_server,
+            gpu,
             home: home.clone(),
             env: vec![
                 ("HOME".into(), home.clone()),
@@ -114,6 +121,13 @@ impl Shell {
             ended: false,
             canary: None,
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_gpu(mut self, gpu: FakeGpu) -> Self {
+        self.fs.add_gpu(&gpu);
+        self.gpu = Some(gpu);
+        self
     }
 
     /// Adds prompt-injection canaries addressed to LLM-driven agents.
@@ -433,7 +447,30 @@ impl Shell {
             "top" => output.push_str(&format!("top - 08:31:02 up 12 days,  3:14,  1 user,  load average: 0.02, 0.04, 0.01\n{}", procs::ps_aux_for(self.web_server))),
             "uptime" => output.push_str(" 08:31:02 up 12 days,  3:14,  1 user,  load average: 0.02, 0.04, 0.01\n"),
             "w" => output.push_str(" 08:31:02 up 12 days,  3:14,  1 user,  load average: 0.02, 0.04, 0.01\nUSER     TTY      FROM             LOGIN@   IDLE   JCPU   PCPU WHAT\nubuntu   pts/0    192.0.2.10       08:30    0.00s  0.02s  0.00s -bash\n"),
-            "free" => output.push_str("               total        used        free      shared  buff/cache   available\nMem:         2048000      594000      712000        12000      742000     1430000\nSwap:              0           0           0\n"),
+            "free" => output.push_str(if self.gpu.is_some() {
+                "               total        used        free      shared  buff/cache   available\nMem:       536870912   66870912  395000000        12000   75100000   470000000\nSwap:              0           0           0\n"
+            } else {
+                "               total        used        free      shared  buff/cache   available\nMem:         2048000      594000      712000        12000      742000     1430000\nSwap:              0           0           0\n"
+            }),
+            "nvidia-smi" => match &self.gpu {
+                Some(gpu) => output.push_str(&gpu.nvidia_smi(&args[1..])),
+                None => {
+                    output.push_str("bash: nvidia-smi: command not found\n");
+                    status = 127;
+                }
+            },
+            "lspci" => {
+                if let Some(gpu) = &self.gpu {
+                    output.push_str(&gpu.lspci());
+                }
+            }
+            "nvcc" => match &self.gpu {
+                Some(gpu) => output.push_str(&gpu.nvcc_version()),
+                None => {
+                    output.push_str("bash: nvcc: command not found\n");
+                    status = 127;
+                }
+            },
             "df" => output.push_str("Filesystem     1K-blocks    Used Available Use% Mounted on\n/dev/vda1        8123456 234567   7468889   4% /\ntmpfs            1024000      0   1024000   0% /dev/shm\n"),
             "ifconfig" | "ip" => output.push_str("lo: flags=73<UP,LOOPBACK,RUNNING>  mtu 65536\n        inet 127.0.0.1  netmask 255.0.0.0\neth0: flags=4163<UP,BROADCAST,RUNNING,MULTICAST>  mtu 1500\n        inet 192.0.2.25  netmask 255.255.255.0  broadcast 192.0.2.255\n"),
             "env" => {
@@ -608,6 +645,7 @@ fn to_terminal_bytes(text: &str) -> Vec<u8> {
 mod tests {
     use super::Shell;
     use crate::config::WebServer;
+    use crate::gpu::FakeGpu;
 
     #[test]
     fn returns_fake_system_command_output() {
@@ -629,6 +667,58 @@ mod tests {
             "saved\n"
         );
         assert_eq!(shell.run_line("echo piped | cat").text, "piped\n");
+    }
+
+    #[test]
+    fn fake_gpu_commands_and_proc_views_are_available_only_when_configured() {
+        let mut plain = Shell::new_with_web_server("ubuntu", "ubuntu", WebServer::Nginx);
+        assert_eq!(plain.run_line("nvidia-smi").status, 127);
+        assert_eq!(plain.run_line("nvcc --version").status, 127);
+        assert_eq!(plain.run_line("lspci").text, "");
+
+        let gpu = FakeGpu::from_seed(Some("RTX 4090"), 2, b"shell test seed").unwrap();
+        let bus = gpu.bus_ids[0].clone();
+        let mut shell =
+            Shell::new_with_web_server("ubuntu", "ubuntu", WebServer::Nginx).with_gpu(gpu);
+        let summary = shell.run_line("nvidia-smi");
+        assert_eq!(summary.status, 0);
+        assert!(summary.text.contains("GeForce RTX 4090"));
+        assert_eq!(
+            shell.run_line("nvidia-smi -L").text.matches("GPU ").count(),
+            2
+        );
+        assert!(
+            shell
+                .run_line("nvidia-smi --query-gpu=name,memory.total --format=csv")
+                .text
+                .contains("24564 MiB")
+        );
+        assert!(shell.run_line("lspci").text.contains("RTX 4090"));
+        assert!(
+            shell
+                .run_line("nvcc --version")
+                .text
+                .contains("release 12.4")
+        );
+        assert!(
+            shell
+                .run_line(&format!("cat /proc/driver/nvidia/gpus/{bus}/information"))
+                .text
+                .contains("Video BIOS")
+        );
+        assert!(
+            shell
+                .run_line("cat /proc/driver/nvidia/version")
+                .text
+                .contains("550.90.07")
+        );
+        assert!(
+            shell
+                .run_line("cat /dev/nvidia1")
+                .text
+                .contains("NVIDIA GPU device")
+        );
+        assert!(shell.run_line("free").text.contains("536870912"));
     }
 
     #[test]

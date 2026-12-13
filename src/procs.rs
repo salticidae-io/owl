@@ -10,6 +10,10 @@ pub struct Process {
 }
 
 pub fn processes_for(web_server: WebServer) -> Vec<Process> {
+    processes_for_gpu(web_server, crate::gpu::get().is_some())
+}
+
+fn processes_for_gpu(web_server: WebServer, gpu_enabled: bool) -> Vec<Process> {
     let mut processes = vec![
         Process {
             pid: 1,
@@ -85,6 +89,15 @@ pub fn processes_for(web_server: WebServer) -> Vec<Process> {
             WebServer::Apache => "/usr/sbin/apache2 -k start",
         },
     });
+    if gpu_enabled {
+        processes.push(Process {
+            pid: 921,
+            user: "root",
+            cpu: "0.0",
+            mem: "0.1",
+            command: "/usr/bin/nvidia-persistenced --user root --no-persistence-mode",
+        });
+    }
     processes
 }
 
@@ -133,7 +146,7 @@ pub fn ps_ef_for(web_server: WebServer) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{processes_for, ps_aux_for, ps_ef_for};
+    use super::{processes_for, processes_for_gpu, ps_aux_for, ps_ef_for};
     use crate::config::WebServer;
 
     #[test]
@@ -170,5 +183,19 @@ mod tests {
                 .iter()
                 .any(|process| process.command == "/usr/sbin/apache2 -k start")
         );
+    }
+
+    #[test]
+    fn nvidia_persistence_process_only_appears_with_fake_gpu() {
+        let without_gpu = processes_for_gpu(WebServer::Nginx, false);
+        assert!(
+            !without_gpu
+                .iter()
+                .any(|process| process.command.contains("nvidia-persistenced"))
+        );
+
+        let with_gpu = processes_for_gpu(WebServer::Nginx, true);
+        assert!(with_gpu.iter().any(|process| process.command
+            == "/usr/bin/nvidia-persistenced --user root --no-persistence-mode"));
     }
 }

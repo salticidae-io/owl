@@ -47,6 +47,15 @@ server configs, ...) and a process table. Supported commands include `ls`, `cd`,
 `wget`/`curl` (fake), `sudo`, `clear` and `exit`, as well as `;`, `&&`, `|`
 and `>` redirection. Changes only exist for that session.
 
+Use `--fake-gpu` (or `gpu.enabled: true` in YAML) to add a seeded NVIDIA GPU
+profile to the fake `/proc/driver/nvidia` and `/dev` views, plus `nvidia-smi`,
+`lspci` and `nvcc --version` output. `--gpu-model` selects an RTX 4090, RTX 3090,
+A100 80GB, H100 PCIe, L40S or RTX A6000 profile; `--gpu-count` accepts 1–8
+devices. With no model selected, owl chooses one deterministically from the
+deployment seed. This is an in-memory simulation: it does not create host device
+nodes or execute miners. Attempts to run commands in the fake SSH shell remain
+captured by `ssh_command` events.
+
 ### Fake mailbox
 
 After an IMAP login the client sees `INBOX`, `Drafts`, `Sent`, `Junk` and
@@ -118,6 +127,9 @@ corresponding YAML list.
 | `--netbios` / `--no-netbios`, `--netbios-ns` / `--no-netbios-ns`, `--rdp` / `--no-rdp` | | Enable or disable NetBIOS, NBNS and RDP listeners |
 | `--persona-seed STRING` | SSH host-key based | Stable per-deployment persona seed |
 | `--no-persona-random` | | Use the original Ubuntu 24.04 identity instead of a seeded profile |
+| `--fake-gpu` / `--no-fake-gpu` | off | Add or remove an NVIDIA GPU profile from the fake SSH system |
+| `--gpu-model NAME` | seeded selection | GPU model: RTX 4090, RTX 3090, A100 80GB, H100 PCIe, L40S or RTX A6000 |
+| `--gpu-count N` | `1` | Number of fake GPUs (`1`–`8`) |
 | `--random-ports N` | `0` (disabled) | Bind up to N extra TCP/UDP ports selected from the services file |
 | `--random-ports-file PATH` | `/etc/services` | Service list used to choose random listener ports |
 | `--random-ports-address IP` | `0.0.0.0` | Local address for the extra listeners |

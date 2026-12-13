@@ -996,7 +996,7 @@ mod tests {
         let (stream, peer) = listener.accept().await.unwrap();
         assert!(admit(&events, "rdp", stream, peer).is_none());
         // A rule without a connection action lets the connection through.
-        let tagged = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+        let tagged = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tagged_address = tagged.local_addr().unwrap();
         let _caller = TcpStream::connect(tagged_address).await.unwrap();
         let (stream, _) = tagged.accept().await.unwrap();
