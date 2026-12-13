@@ -317,6 +317,16 @@ fn service_for(kind: &str, fields: &Map<String, Value>) -> String {
         "imap"
     } else if kind.starts_with("smtp_") {
         "smtp"
+    } else if kind.starts_with("telnet_") {
+        "telnet"
+    } else if kind.starts_with("docker_") {
+        "docker"
+    } else if kind.starts_with("redis_") {
+        "redis"
+    } else if kind.starts_with("jupyter_") {
+        "jupyter"
+    } else if kind.starts_with("ray_") {
+        "ray"
     } else {
         "ssh"
     };
@@ -830,6 +840,36 @@ mod tests {
             ))
             .unwrap();
             assert_eq!(event["service"], expected);
+        }
+    }
+
+    #[test]
+    fn optional_honeypots_are_labelled_by_prefix() {
+        for (kind, expected) in [
+            ("telnet_auth", "telnet"),
+            ("telnet_command", "telnet"),
+            ("telnet_download", "telnet"),
+            ("docker_request", "docker"),
+            ("docker_container_create", "docker"),
+            ("redis_command", "redis"),
+            ("jupyter_request", "jupyter"),
+            ("ray_request", "ray"),
+            ("ray_job_submit", "ray"),
+            ("ssh_upload", "ssh"),
+            ("ssh_port_forward", "ssh"),
+            ("auth_password", "ssh"),
+        ] {
+            let event: Value = serde_json::from_slice(&super::vector_event_line(
+                0,
+                kind,
+                "127.0.0.1:2375",
+                None,
+                None,
+                Map::new(),
+                "sensor",
+            ))
+            .unwrap();
+            assert_eq!(event["service"], expected, "{kind}");
         }
     }
 
