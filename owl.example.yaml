@@ -73,6 +73,12 @@ persona:
   # seed: site-alpha
   randomize: true
 
+# Optional NVIDIA GPU bait in the SSH shell; no physical GPU or miner is run.
+gpu:
+  enabled: false
+  # model: RTX 4090       # RTX 4090, RTX 3090, A100 80GB, H100 PCIe, L40S, RTX A6000
+  # count: 1              # 1 to 8 devices
+
 random_ports:
   # count: 8
   # services_file: /etc/services
