@@ -69,7 +69,6 @@ async fn handle_client(
         .with_peer_address(peer.ip());
     let greeting = shell.greeting();
     stream.write_all(greeting.as_bytes()).await?;
-    stream.write_all(shell.prompt().as_bytes()).await?;
     loop {
         let Some(line) = read_line(&mut stream).await? else {
             break;
