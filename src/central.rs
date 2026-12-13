@@ -687,11 +687,14 @@ pub(crate) fn read_http_response(stream: impl Read, limit: usize) -> io::Result<
             if size == 0 {
                 break;
             }
-            if body.len() + size > limit {
+            let Some(next_len) = body.len().checked_add(size) else {
+                return Err(too_large());
+            };
+            if next_len > limit {
                 return Err(too_large());
             }
             let start = body.len();
-            body.resize(start + size, 0);
+            body.resize(next_len, 0);
             reader.read_exact(&mut body[start..])?;
             line.clear();
             reader.read_line(&mut line)?;

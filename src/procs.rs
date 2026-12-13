@@ -144,6 +144,53 @@ pub fn ps_ef_for(web_server: WebServer) -> String {
     output
 }
 
+pub fn ps_aux_for_session(web_server: WebServer, extras: &[(u32, String)]) -> String {
+    let mut output = ps_aux_for(web_server);
+    for (pid, command) in extras {
+        output.push_str(&format!(
+            "{:<10} {:>5} {:>4} {:>4} {:>6} {:>5} {:<8} S    09:00   0:00 {}\n",
+            "ubuntu", pid, "0.0", "0.1", 12000, 2048, "pts/0", command
+        ));
+    }
+    output
+}
+
+pub fn ps_ef_for_session(web_server: WebServer, extras: &[(u32, String)]) -> String {
+    let mut output = ps_ef_for(web_server);
+    for (pid, command) in extras {
+        output.push_str(&format!(
+            "{:<10} {:>5} {:>7}  0 09:00 ?        00:00:00 {}\n",
+            "ubuntu", pid, 813, command
+        ));
+    }
+    output
+}
+
+pub fn top_for_session(
+    web_server: WebServer,
+    extras: &[(u32, String)],
+    uptime: u64,
+    memory_mib: u64,
+) -> String {
+    let minutes = uptime / 60;
+    let hours = minutes / 60;
+    let days = hours / 24;
+    let time = crate::shell::clock_time();
+    format!(
+        "top - {time} up {days} days, {:>2}:{:02},  1 user,  load average: 0.02, 0.04, 0.01\nTasks:  {} total,   1 running,  {} sleeping,   0 stopped,   0 zombie\n%Cpu(s):  1.2 us,  0.5 sy,  0.0 ni, 98.1 id,  0.1 wa,  0.0 hi,  0.1 si,  0.0 st\nMiB Mem :  {:>8}.0 total,   {:>6}.0 free,   {:>6}.0 used,   {:>6}.0 buff/cache\nMiB Swap:     0.0 total,     0.0 free,     0.0 used.  {:>6}.0 avail Mem\n{}",
+        hours % 24,
+        minutes % 60,
+        processes_for(web_server).len() + extras.len(),
+        processes_for(web_server).len().saturating_sub(1) + extras.len(),
+        memory_mib,
+        memory_mib / 3,
+        memory_mib / 3,
+        memory_mib / 3,
+        memory_mib.saturating_mul(2) / 3,
+        ps_aux_for_session(web_server, extras)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{processes_for, processes_for_gpu, ps_aux_for, ps_ef_for};

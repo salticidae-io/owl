@@ -79,6 +79,12 @@ gpu:
   # model: RTX 4090       # RTX 4090, RTX 3090, A100 80GB, H100 PCIe, L40S, RTX A6000
   # count: 1              # 1 to 8 devices
 
+# Optional real payload capture after a fake wget/curl request. Off by default.
+capture:
+  enabled: false
+  dir: /var/lib/owl/downloads
+  max_bytes: 16777216
+
 random_ports:
   # count: 8
   # services_file: /etc/services

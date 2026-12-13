@@ -43,9 +43,15 @@ After an SSH login the attacker gets a shell with an in-memory filesystem
 (`/etc/passwd`, `/proc/cpuinfo`, `/home/<user>`, `/var/log`, MariaDB and web
 server configs, ...) and a process table. Supported commands include `ls`, `cd`,
 `pwd`, `cat`, `echo`, `whoami`, `id`, `uname`, `hostname`, `ps`, `uptime`, `w`,
-`free`, `df`, `ifconfig`/`ip`, `env`, `history`, `mkdir`, `touch`, `rm`,
-`wget`/`curl` (fake), `sudo`, `clear` and `exit`, as well as `;`, `&&`, `|`
-and `>` redirection. Changes only exist for that session.
+`free`, `df`, `ifconfig`/`ip`, `nproc`, `lscpu`, `which`, `command -v`, `arch`,
+`chmod`, `cp`, `mv`, `tar`, `base64`, `kill`, `pkill`, `killall`, `pgrep`,
+`crontab`, `systemctl`, `nohup`, `sh`, `bash`, `python3`, `perl`, `env`, `history`,
+`mkdir`, `touch`, `rm`,
+`wget`/`curl` (simulated without network access; downloaded files stay in the
+session's fake filesystem), `sudo`, `clear` and `exit`, as well as `;`, `&&`,
+`||`, `|`, `&`, `>`, `>>` and `2>` redirection. Shell scripts are interpreted
+inside the fake shell; other executable launches are recorded as attempts and
+shown as session-only fake processes. Changes only exist for that session.
 
 Use `--fake-gpu` (or `gpu.enabled: true` in YAML) to add a seeded NVIDIA GPU
 profile to the fake `/proc/driver/nvidia` and `/dev` views, plus `nvidia-smi`,
@@ -54,7 +60,17 @@ A100 80GB, H100 PCIe, L40S or RTX A6000 profile; `--gpu-count` accepts 1–8
 devices. With no model selected, owl chooses one deterministically from the
 deployment seed. This is an in-memory simulation: it does not create host device
 nodes or execute miners. Attempts to run commands in the fake SSH shell remain
-captured by `ssh_command` events.
+captured by `ssh_exec_attempt` events, and simulated processes appear in `ps`,
+`top` and `pgrep` for the remainder of that session.
+
+Optional `--capture-downloads` captures the actual HTTP(S) payload after a
+fake `wget`/`curl` request. It is off by default. Captures refuse private and
+reserved addresses, do not follow redirects, have a 30-second deadline and a
+configurable size cap, and are stored by SHA-256 with mode `0640`; owl never
+executes these stored files. TLS certificates are not chain-validated, because
+malware hosts often use invalid certificates. Set `--capture-dir` to a directory
+writable by owl (the default is `/var/lib/owl/downloads`) and optionally set
+`--capture-max-bytes` (default 16 MiB).
 
 ### Fake mailbox
 
@@ -130,6 +146,9 @@ corresponding YAML list.
 | `--fake-gpu` / `--no-fake-gpu` | off | Add or remove an NVIDIA GPU profile from the fake SSH system |
 | `--gpu-model NAME` | seeded selection | GPU model: RTX 4090, RTX 3090, A100 80GB, H100 PCIe, L40S or RTX A6000 |
 | `--gpu-count N` | `1` | Number of fake GPUs (`1`–`8`) |
+| `--capture-downloads` / `--no-capture-downloads` | off | Fetch and store payloads requested by fake SSH `wget`/`curl` commands; blocked for non-public addresses |
+| `--capture-dir PATH` | `/var/lib/owl/downloads` | Directory for SHA-256-named captured payloads |
+| `--capture-max-bytes N` | `16777216` | Maximum captured response body size (`1`–`1073741824` bytes) |
 | `--random-ports N` | `0` (disabled) | Bind up to N extra TCP/UDP ports selected from the services file |
 | `--random-ports-file PATH` | `/etc/services` | Service list used to choose random listener ports |
 | `--random-ports-address IP` | `0.0.0.0` | Local address for the extra listeners |
@@ -501,6 +520,9 @@ owl --tls-mode acme --acme-domain honeypot.example.com --acme-email ops@example.
 
 Each event is a single JSON line (`ssh_connect`, SSH auth attempts and
 `ssh_command` events for SSH exec requests and interactive shell lines,
+`ssh_download` for each URL requested through `wget` or `curl`,
+`ssh_exec_attempt` for simulated executable launches,
+`ssh_download_capture` for opt-in real payload captures,
 `ssh_disconnect`, `mysql_connect`, MariaDB auth attempts and queries,
 `mysql_disconnect`, `http_request`, `netbios_ns_query`, `netbios_session`,
 `netbios_smb_negotiate`, `rdp_connect`, `rdp_client_info`, `rdp_credssp`,
@@ -518,6 +540,13 @@ second by default. It retries failed requests with backoff and uses system root
 certificates for HTTPS. If the bounded output queue fills during an outage,
 events are dropped with a warning. HTTP sink events always use the Vector
 schema; the local file/stderr schema is still selected by `--log-format`.
+In Vector format, `ssh_download` events include `url`, `download_tool`,
+`output_path`, `url_host`, `user_agent`, `command`, `cwd` and `channel`.
+`ssh_exec_attempt` events include `path`, `args`, `download_url`, `command`,
+`cwd` and `channel`. `ssh_download_capture` events include `url`,
+`capture_status`, `sha256`, `size_bytes`, `stored_path`, `error`, `command`,
+`cwd` and `channel`; a capture is marked `failed` or `skipped` when blocked or
+when a safety limit is reached.
 Non-empty HTTP request bodies are logged in full; URL-encoded forms
 also include decoded fields, and binary bodies are represented as base64. All
 request headers are logged in order with their original casing, including
