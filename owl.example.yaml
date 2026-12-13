@@ -68,6 +68,10 @@ rdp:
   enabled: true
   listen: 0.0.0.0:3389
 
+# Silent TCP port for load-balancer health checks; logs nothing. Off unless set.
+# health:
+#   listen: 0.0.0.0:9000
+
 persona:
   # Omit seed to derive a stable identity from the SSH host key.
   # seed: site-alpha

@@ -125,6 +125,7 @@ corresponding YAML list.
 | `--netbios-ns-listen ADDR:PORT` | `0.0.0.0:1137` | NetBIOS name service over UDP |
 | `--rdp-listen ADDR:PORT` | `0.0.0.0:3389` | RDP negotiation listener; uses the configured TLS certificate |
 | `--netbios` / `--no-netbios`, `--netbios-ns` / `--no-netbios-ns`, `--rdp` / `--no-rdp` | | Enable or disable NetBIOS, NBNS and RDP listeners |
+| `--health-listen ADDR:PORT` | off | Silent TCP port for load-balancer health checks: accepts and closes connections without logging (see below) |
 | `--persona-seed STRING` | SSH host-key based | Stable per-deployment persona seed |
 | `--no-persona-random` | | Use the original Ubuntu 24.04 identity instead of a seeded profile |
 | `--fake-gpu` / `--no-fake-gpu` | off | Add or remove an NVIDIA GPU profile from the fake SSH system |
@@ -170,6 +171,31 @@ corresponding YAML list.
 
 NetBIOS and RDP listeners, persona controls, and their defaults are listed
 above. RDP also enables the shared TLS configuration, even when HTTPS is off.
+
+### Load-balancer health checks
+
+A load balancer in front of owl needs a port to probe. Don't point it at a
+honeypot port: every probe is then logged as a connection from the balancer's
+own address. An AWS NLB, for example, probes every target group, so it
+generates a steady stream of SSH connect/disconnect events from a private
+address.
+
+`--health-listen ADDR:PORT` (YAML `health.listen`) opens a TCP port that
+accepts each connection and closes it at once. It logs no event, ignores the
+central policy and is left out of `--random-ports` selection. It is off by
+default. It suits TCP health checks only: it does not answer HTTP.
+
+Probe it directly and don't publish it. A port that answers but never speaks
+would mark the host as unusual to a scanner. With the AWS Load Balancer
+Controller and `ip` targets, for example:
+
+```yaml
+service.beta.kubernetes.io/aws-load-balancer-healthcheck-port: "9000"
+service.beta.kubernetes.io/aws-load-balancer-healthcheck-protocol: TCP
+```
+
+with owl started with `--health-listen 0.0.0.0:9000` and port 9000 left out of
+the Service's `ports`.
 
 ### Prompt-injection canaries
 

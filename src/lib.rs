@@ -8,6 +8,7 @@ mod config;
 mod events;
 mod fs;
 mod gpu;
+mod health;
 mod imap;
 mod injection;
 mod intel;
@@ -85,6 +86,10 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         Some(UdpSocket::bind(config.netbios_ns_listen).await?)
     };
     let rdp_listener = bind_optional(config.no_rdp, config.rdp_listen).await?;
+    let health_listener = match config.health_listen {
+        Some(address) => Some(TcpListener::bind(address).await?),
+        None => None,
+    };
 
     let host_key = load_or_create_host_key(&config.host_key)?;
     let persona = if config.persona_randomize {
@@ -310,6 +315,16 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         Ok::<(), Box<dyn Error>>(())
     };
 
+    let health_future = async move {
+        if let Some(listener) = health_listener {
+            log::info!("health-check listener on {}", listener.local_addr()?);
+            health::serve(listener).await?;
+        } else {
+            std::future::pending::<()>().await;
+        }
+        Ok::<(), Box<dyn Error>>(())
+    };
+
     let random_ports_events = events.clone();
     let random_ports_future = async move {
         ports::serve_all(random_port_listeners, random_ports_events).await?;
@@ -378,6 +393,7 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         netbios_future,
         netbios_ns_future,
         rdp_future,
+        health_future,
         random_ports_future
     )?;
     Ok(())
