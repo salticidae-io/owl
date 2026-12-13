@@ -14,6 +14,10 @@ address = "0.0.0.0:9001"
 method = "POST"
 path = "/events"
 strict_path = true
+# By default the source stores the request's URL path in each event's `path`
+# field when the event has none, which gives every non-HTTP event
+# path = "/events" (or "/"). Only owl's HTTP events carry a real path.
+path_key = ""
 decoding.codec = "json"
 framing.method = "newline_delimited"
 
