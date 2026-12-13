@@ -2,13 +2,17 @@ use crate::config::WebServer;
 use crate::events::EventLogger;
 use crate::injection::Injector;
 use crate::persona;
+use crate::recording::Recorder;
+use crate::scp::ScpSession;
+use crate::sftp::{SftpSession, Upload};
 use crate::shell::{ExecutedCommand, Shell};
 use russh::keys::HashAlg;
 use russh::server::{Auth, ChannelOpenHandle, Handler, Msg, Server, Session, VerifiedPublicKey};
-use russh::{Channel, ChannelId};
+use russh::{Channel, ChannelId, ChannelOpenFailure};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -17,6 +21,7 @@ pub struct SshServer {
     hostname: String,
     web_server: WebServer,
     injection: Option<Arc<Injector>>,
+    recording_dir: Option<PathBuf>,
 }
 
 impl SshServer {
@@ -25,12 +30,14 @@ impl SshServer {
         hostname: String,
         web_server: WebServer,
         injection: Option<Arc<Injector>>,
+        recording_dir: Option<PathBuf>,
     ) -> Self {
         Self {
             events,
             hostname,
             web_server,
             injection,
+            recording_dir,
         }
     }
 }
@@ -64,11 +71,15 @@ pub struct SshSession {
     hostname: String,
     web_server: WebServer,
     injection: Option<Arc<Injector>>,
+    recording_dir: Option<PathBuf>,
     local_address: Option<IpAddr>,
     peer_address: Option<SocketAddr>,
     username: Option<String>,
     password_attempts: usize,
     shells: HashMap<ChannelId, Shell>,
+    sftp: HashMap<ChannelId, SftpSession>,
+    scp: HashMap<ChannelId, ScpSession>,
+    recordings: HashMap<ChannelId, Recorder>,
     disconnected: bool,
 }
 
@@ -80,6 +91,7 @@ impl SshSession {
         web_server: WebServer,
         injection: Option<Arc<Injector>>,
         local_address: Option<IpAddr>,
+        recording_dir: Option<PathBuf>,
     ) -> Self {
         let peer =
             peer_address.map_or_else(|| "unknown".to_string(), |address| address.to_string());
@@ -90,11 +102,15 @@ impl SshSession {
             hostname,
             web_server,
             injection,
+            recording_dir,
             local_address,
             peer_address,
             username: None,
             password_attempts: 0,
             shells: HashMap::new(),
+            sftp: HashMap::new(),
+            scp: HashMap::new(),
+            recordings: HashMap::new(),
             disconnected: false,
         }
     }
@@ -134,6 +150,38 @@ impl SshSession {
             );
         }
     }
+
+    async fn record_session_bytes(&mut self, channel: ChannelId, input: bool, bytes: &[u8]) {
+        let Some(directory) = self.recording_dir.clone() else {
+            return;
+        };
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.recordings.entry(channel) {
+            match Recorder::new(&directory).await {
+                Ok(recorder) => {
+                    log::info!(
+                        "recording SSH session channel {channel:?} to {}",
+                        recorder.path().display()
+                    );
+                    entry.insert(recorder);
+                }
+                Err(error) => {
+                    log::warn!("cannot create SSH session recording: {error}");
+                    return;
+                }
+            }
+        }
+        if let Some(recorder) = self.recordings.get_mut(&channel) {
+            let result = if input {
+                recorder.input(bytes).await
+            } else {
+                recorder.output(bytes).await
+            };
+            if let Err(error) = result {
+                log::warn!("cannot append SSH session recording: {error}");
+                self.recordings.remove(&channel);
+            }
+        }
+    }
 }
 
 fn record_executed_command(
@@ -142,6 +190,18 @@ fn record_executed_command(
     username: Option<&str>,
     mode: &str,
     channel: &str,
+    command: ExecutedCommand,
+) {
+    record_service_executed_command(events, peer, username, mode, channel, "ssh", command);
+}
+
+pub(crate) fn record_service_executed_command(
+    events: &EventLogger,
+    peer: &str,
+    username: Option<&str>,
+    mode: &str,
+    channel: &str,
+    service: &str,
     command: ExecutedCommand,
 ) {
     let mut fields = Map::from_iter([
@@ -165,7 +225,13 @@ fn record_executed_command(
         }
         None => "ssh_command",
     };
-    events.record_with(kind, peer, username, Some(&command.line), fields);
+    let kind = if service == "ssh" {
+        kind.to_string()
+    } else {
+        kind.strip_prefix("ssh")
+            .map_or_else(|| kind.to_string(), |suffix| format!("{service}{suffix}"))
+    };
+    events.record_with(&kind, peer, username, Some(&command.line), fields);
     for download in command.downloads {
         let fields = Map::from_iter([
             ("url".to_string(), Value::String(download.url.clone())),
@@ -192,15 +258,24 @@ fn record_executed_command(
             ("cwd".to_string(), Value::String(command.cwd.clone())),
             ("channel".to_string(), Value::String(channel.to_string())),
         ]);
-        events.record_with("ssh_download", peer, username, Some(&command.line), fields);
-        crate::capture::submit(
-            events,
+        events.record_with(
+            &format!("{service}_download"),
             peer,
             username,
+            Some(&command.line),
+            fields,
+        );
+        crate::capture::submit(
+            events,
             download,
-            &command.line,
-            &command.cwd,
-            channel,
+            crate::capture::EventContext {
+                service,
+                peer,
+                username,
+                command: &command.line,
+                cwd: &command.cwd,
+                channel,
+            },
         );
     }
     for attempt in command.exec_attempts {
@@ -219,13 +294,77 @@ fn record_executed_command(
             ("channel".to_string(), Value::String(channel.to_string())),
         ]);
         events.record_with(
-            "ssh_exec_attempt",
+            &format!("{service}_exec_attempt"),
             peer,
             username,
             Some(&command.line),
             fields,
         );
     }
+}
+
+fn record_uploads(
+    events: &EventLogger,
+    peer: &str,
+    username: Option<&str>,
+    channel: &str,
+    uploads: Vec<Upload>,
+) {
+    for upload in uploads {
+        let detail = upload.path.clone();
+        let path = upload.path;
+        events.record_with(
+            "ssh_upload",
+            peer,
+            username,
+            Some(&detail),
+            Map::from_iter([
+                ("path".into(), Value::String(path)),
+                ("size_bytes".into(), Value::from(upload.size_bytes)),
+                ("sha256".into(), Value::String(upload.sha256)),
+                ("method".into(), Value::String(upload.method.into())),
+                ("channel".into(), Value::String(channel.into())),
+            ]),
+        );
+    }
+}
+
+struct PortForwardEvent<'a> {
+    target_host: &'a str,
+    target_port: u32,
+    originator_address: &'a str,
+    originator_port: u32,
+    channel: &'a str,
+}
+
+fn record_port_forward(
+    events: &EventLogger,
+    peer: &str,
+    username: Option<&str>,
+    forward: PortForwardEvent<'_>,
+) {
+    events.record_with(
+        "ssh_port_forward",
+        peer,
+        username,
+        Some(&format!("{}:{}", forward.target_host, forward.target_port)),
+        Map::from_iter([
+            (
+                "target_host".into(),
+                Value::String(forward.target_host.into()),
+            ),
+            ("target_port".into(), Value::from(forward.target_port)),
+            (
+                "originator_address".into(),
+                Value::String(forward.originator_address.into()),
+            ),
+            (
+                "originator_port".into(),
+                Value::from(forward.originator_port),
+            ),
+            ("channel".into(), Value::String(forward.channel.into())),
+        ]),
+    );
 }
 
 pub(crate) fn weak_passwords() -> &'static [&'static str] {
@@ -290,6 +429,7 @@ impl Server for SshServer {
             self.web_server,
             self.injection.clone(),
             None,
+            self.recording_dir.clone(),
         )
     }
 
@@ -311,6 +451,7 @@ impl SshServer {
             self.web_server,
             self.injection.clone(),
             local,
+            self.recording_dir.clone(),
         )
     }
 }
@@ -424,6 +565,8 @@ impl Handler for SshSession {
             );
         }
         session.channel_success(channel)?;
+        self.record_session_bytes(channel, false, greeting.as_bytes())
+            .await;
         session.data(channel, greeting.into_bytes())?;
         Ok(())
     }
@@ -435,10 +578,25 @@ impl Handler for SshSession {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let command = String::from_utf8_lossy(data).trim().to_string();
+        self.record_session_bytes(channel, true, format!("{command}\n").as_bytes())
+            .await;
+        let tokens: Vec<_> = command.split_whitespace().collect();
+        if tokens.first() == Some(&"scp")
+            && let Some(target_index) = tokens.iter().position(|token| *token == "-t")
+            && let Some(target) = tokens.get(target_index + 1)
+        {
+            let root = self.ensure_shell(channel).transfer_resolve(target);
+            self.scp.insert(channel, ScpSession::new(root));
+            session.channel_success(channel)?;
+            session.data(channel, vec![0])?;
+            return Ok(());
+        }
         let result = self.ensure_shell(channel).run_line(&command);
         self.record_executed_commands(channel, "exec");
         session.channel_success(channel)?;
         if !result.text.is_empty() {
+            self.record_session_bytes(channel, false, result.text.as_bytes())
+                .await;
             session.data(channel, result.text.into_bytes())?;
         }
         session.exit_status_request(channel, result.status)?;
@@ -452,9 +610,67 @@ impl Handler for SshSession {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.sftp.contains_key(&channel) {
+            self.ensure_shell(channel);
+            let (response, uploads) = {
+                let (shells, sftp_channels) = (&mut self.shells, &mut self.sftp);
+                let Some(shell) = shells.get_mut(&channel) else {
+                    return Ok(());
+                };
+                let Some(sftp) = sftp_channels.get_mut(&channel) else {
+                    return Ok(());
+                };
+                let response = sftp.feed(data, shell).unwrap_or_else(|error| {
+                    log::debug!("SFTP channel {channel:?} rejected malformed packet: {error}");
+                    Vec::new()
+                });
+                (response, sftp.take_uploads())
+            };
+            record_uploads(
+                &self.events,
+                &self.peer,
+                self.username.as_deref(),
+                &format!("{channel:?}"),
+                uploads,
+            );
+            if !response.is_empty() {
+                session.data(channel, response)?;
+            }
+            return Ok(());
+        }
+        if self.scp.contains_key(&channel) {
+            self.ensure_shell(channel);
+            let (response, uploads) = {
+                let (shells, scp_channels) = (&mut self.shells, &mut self.scp);
+                let Some(shell) = shells.get_mut(&channel) else {
+                    return Ok(());
+                };
+                let Some(scp) = scp_channels.get_mut(&channel) else {
+                    return Ok(());
+                };
+                let response = scp.feed(data, shell).unwrap_or_else(|error| {
+                    log::debug!("SCP channel {channel:?} rejected malformed packet: {error}");
+                    Vec::new()
+                });
+                (response, scp.take_uploads())
+            };
+            record_uploads(
+                &self.events,
+                &self.peer,
+                self.username.as_deref(),
+                &format!("{channel:?}"),
+                uploads,
+            );
+            if !response.is_empty() {
+                session.data(channel, response)?;
+            }
+            return Ok(());
+        }
+        self.record_session_bytes(channel, true, data).await;
         let (response, ended) = self.ensure_shell(channel).handle_input(data);
         self.record_executed_commands(channel, "interactive");
         if !response.is_empty() {
+            self.record_session_bytes(channel, false, &response).await;
             session.data(channel, response)?;
         }
         if ended {
@@ -462,6 +678,68 @@ impl Handler for SshSession {
             session.close(channel)?;
         }
         Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        channel: ChannelId,
+        name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if name != "sftp" {
+            session.channel_failure(channel)?;
+            return Ok(());
+        }
+        self.sftp.insert(channel, SftpSession::default());
+        session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host_to_connect: &str,
+        port_to_connect: u32,
+        originator_address: &str,
+        originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        record_port_forward(
+            &self.events,
+            &self.peer,
+            self.username.as_deref(),
+            PortForwardEvent {
+                target_host: host_to_connect,
+                target_port: port_to_connect,
+                originator_address,
+                originator_port,
+                channel: &format!("{:?}", channel.id()),
+            },
+        );
+        reply
+            .reject(ChannelOpenFailure::AdministrativelyProhibited)
+            .await;
+        Ok(())
+    }
+
+    async fn tcpip_forward(
+        &mut self,
+        address: &str,
+        port: &mut u32,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        self.events.record_with(
+            "ssh_remote_forward",
+            &self.peer,
+            self.username.as_deref(),
+            Some(&format!("{address}:{port}")),
+            Map::from_iter([
+                ("address".into(), Value::String(address.into())),
+                ("port".into(), Value::from(*port)),
+            ]),
+        );
+        Ok(false)
     }
 
     async fn window_change_request(
@@ -483,6 +761,9 @@ impl Handler for SshSession {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.shells.remove(&channel);
+        self.sftp.remove(&channel);
+        self.scp.remove(&channel);
+        self.recordings.remove(&channel);
         if self.shells.is_empty() {
             self.log_disconnect();
         }
@@ -498,7 +779,7 @@ impl Drop for SshSession {
 
 #[cfg(test)]
 mod tests {
-    use super::{password_accepted, record_executed_command};
+    use super::{password_accepted, record_executed_command, record_port_forward, record_uploads};
     use crate::config::{LogFormat, WebServer};
     use crate::events::EventLogger;
     use crate::shell::Shell;
@@ -574,6 +855,62 @@ mod tests {
             "https://downloads.example.test/miner"
         );
         assert_eq!(attempt["channel"], "ChannelId(1)");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn upload_and_forward_events_include_hash_and_requested_target() {
+        let path = std::env::temp_dir().join(format!(
+            "owl-ssh-upload-{}-{}.jsonl",
+            std::process::id(),
+            NEXT_EVENT_FILE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let events =
+            EventLogger::new(Some(&path), LogFormat::Vector, "sensor".into(), None, None).unwrap();
+        record_uploads(
+            &events,
+            "203.0.113.8:2222",
+            Some("root"),
+            "ChannelId(1)",
+            vec![crate::sftp::Upload {
+                path: "/home/root/miner".into(),
+                size_bytes: 10,
+                sha256: "a".repeat(64),
+                method: "sftp",
+            }],
+        );
+        record_port_forward(
+            &events,
+            "203.0.113.8:2222",
+            Some("root"),
+            super::PortForwardEvent {
+                target_host: "pool.example.test",
+                target_port: 3333,
+                originator_address: "203.0.113.8",
+                originator_port: 49152,
+                channel: "ChannelId(2)",
+            },
+        );
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let events: Vec<Value> = contents
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let upload = events
+            .iter()
+            .find(|event| event["event_type"] == "ssh_upload")
+            .unwrap();
+        assert_eq!(upload["size_bytes"], 10);
+        assert_eq!(upload["sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(upload["method"], "sftp");
+        let forward = events
+            .iter()
+            .find(|event| event["event_type"] == "ssh_port_forward")
+            .unwrap();
+        assert_eq!(forward["target_host"], "pool.example.test");
+        assert_eq!(forward["target_port"], 3333);
+        assert_eq!(forward["originator_port"], 49152);
         let _ = std::fs::remove_file(path);
     }
 }

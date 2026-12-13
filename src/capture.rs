@@ -40,12 +40,13 @@ struct CaptureResult {
 }
 
 #[derive(Clone, Copy)]
-struct EventContext<'a> {
-    peer: &'a str,
-    username: Option<&'a str>,
-    command: &'a str,
-    cwd: &'a str,
-    channel: &'a str,
+pub(crate) struct EventContext<'a> {
+    pub service: &'a str,
+    pub peer: &'a str,
+    pub username: Option<&'a str>,
+    pub command: &'a str,
+    pub cwd: &'a str,
+    pub channel: &'a str,
 }
 
 #[derive(Debug)]
@@ -73,24 +74,9 @@ pub(crate) fn install(settings: CaptureSettings) {
     let _ = SETTINGS.set(settings);
 }
 
-pub(crate) fn submit(
-    events: &EventLogger,
-    peer: &str,
-    username: Option<&str>,
-    download: Download,
-    command: &str,
-    cwd: &str,
-    channel: &str,
-) {
+pub(crate) fn submit(events: &EventLogger, download: Download, context: EventContext<'_>) {
     let Some(settings) = SETTINGS.get().cloned() else {
         return;
-    };
-    let context = EventContext {
-        peer,
-        username,
-        command,
-        cwd,
-        channel,
     };
     let seen = SEEN_URLS.get_or_init(|| Mutex::new(HashSet::new()));
     let admission = seen.lock().map(|mut urls| {
@@ -145,13 +131,14 @@ pub(crate) fn submit(
     }
 
     let worker_events = events.clone();
-    let worker_peer = peer.to_string();
-    let worker_username = username.map(str::to_string);
+    let worker_service = context.service.to_string();
+    let worker_peer = context.peer.to_string();
+    let worker_username = context.username.map(str::to_string);
     let worker_url = download.url.clone();
     let worker_user_agent = download.user_agent.clone();
-    let worker_command = command.to_string();
-    let worker_cwd = cwd.to_string();
-    let worker_channel = channel.to_string();
+    let worker_command = context.command.to_string();
+    let worker_cwd = context.cwd.to_string();
+    let worker_channel = context.channel.to_string();
     let spawn = std::thread::Builder::new()
         .name("owl-download-capture".into())
         .spawn(move || {
@@ -167,6 +154,7 @@ pub(crate) fn submit(
             record_result(
                 &worker_events,
                 EventContext {
+                    service: &worker_service,
                     peer: &worker_peer,
                     username: worker_username.as_deref(),
                     command: &worker_command,
@@ -224,7 +212,7 @@ fn record_result(
         ("channel".into(), Value::String(context.channel.into())),
     ]);
     events.record_with(
-        "ssh_download_capture",
+        &format!("{}_download_capture", context.service),
         context.peer,
         context.username,
         Some(url),

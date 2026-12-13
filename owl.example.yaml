@@ -89,6 +89,31 @@ capture:
   dir: /var/lib/owl/downloads
   max_bytes: 16777216
 
+# Additional inert honeypots; all are disabled by default.
+docker:
+  enabled: false
+  listen: 0.0.0.0:2375
+
+redis:
+  enabled: false
+  listen: 0.0.0.0:6379
+
+jupyter:
+  enabled: false
+  listen: 0.0.0.0:8888
+
+ray:
+  enabled: false
+  listen: 0.0.0.0:8265
+
+telnet:
+  enabled: false
+  listen: 0.0.0.0:23
+
+# Optional SSH asciinema v2 recordings, capped at 32 MiB per session.
+# recording:
+#   dir: /var/lib/owl/recordings
+
 random_ports:
   # count: 8
   # services_file: /etc/services

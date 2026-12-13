@@ -447,6 +447,43 @@ impl Shell {
         std::mem::take(&mut self.executed)
     }
 
+    pub(crate) fn transfer_resolve(&self, path: &str) -> String {
+        self.resolve(path)
+    }
+
+    pub(crate) fn transfer_entry(&self, path: &str) -> Option<Entry> {
+        self.fs.entry(path).cloned()
+    }
+
+    pub(crate) fn transfer_read(&self, path: &str) -> Option<String> {
+        self.fs.read(path).map(str::to_string)
+    }
+
+    pub(crate) fn transfer_list(&self, path: &str) -> Option<Vec<(String, Entry)>> {
+        self.fs.list(path)
+    }
+
+    pub(crate) fn transfer_write(&mut self, path: &str, bytes: &[u8]) -> Result<(), &'static str> {
+        self.fs
+            .write(path, String::from_utf8_lossy(bytes).into_owned())
+    }
+
+    pub(crate) fn transfer_mkdir(&mut self, path: &str) -> Result<(), &'static str> {
+        self.fs.mkdir(path)
+    }
+
+    pub(crate) fn transfer_remove(&mut self, path: &str) -> Result<(), &'static str> {
+        self.fs.remove(path, false)
+    }
+
+    pub(crate) fn transfer_rename(
+        &mut self,
+        source: &str,
+        destination: &str,
+    ) -> Result<(), &'static str> {
+        self.fs.rename(source, destination)
+    }
+
     pub fn handle_input(&mut self, data: &[u8]) -> (Vec<u8>, bool) {
         let mut response = Vec::new();
         for &byte in data {

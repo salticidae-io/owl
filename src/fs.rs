@@ -410,6 +410,37 @@ impl FakeFs {
         self.entries.remove(path);
         Ok(())
     }
+
+    pub fn rename(&mut self, source: &str, destination: &str) -> Result<(), &'static str> {
+        if source == "/" || destination == "/" {
+            return Err("Operation not permitted");
+        }
+        if !self.entries.contains_key(source) {
+            return Err("No such file or directory");
+        }
+        if self.entries.contains_key(destination) {
+            return Err("File exists");
+        }
+        if !matches!(
+            self.entries.get(parent(destination)),
+            Some(Entry::Directory)
+        ) {
+            return Err("No such file or directory");
+        }
+        let prefix = format!("{source}/");
+        let moved: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(path, _)| **path == source || path.starts_with(&prefix))
+            .map(|(path, entry)| (path.clone(), entry.clone()))
+            .collect();
+        for (old_path, entry) in moved {
+            self.entries.remove(&old_path);
+            let suffix = old_path.strip_prefix(source).unwrap_or_default();
+            self.entries.insert(format!("{destination}{suffix}"), entry);
+        }
+        Ok(())
+    }
 }
 
 fn parent(path: &str) -> &str {

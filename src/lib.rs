@@ -6,6 +6,7 @@ mod beacon;
 mod capture;
 mod central;
 mod config;
+mod docker;
 mod download;
 mod events;
 mod fs;
@@ -14,6 +15,7 @@ mod health;
 mod imap;
 mod injection;
 mod intel;
+mod jupyter;
 mod mail;
 mod maze;
 mod mysql;
@@ -23,9 +25,14 @@ mod ports;
 mod privs;
 mod procs;
 mod rdp;
+mod recording;
+mod redis;
+mod scp;
+mod sftp;
 mod shell;
 mod smtp;
 mod ssh;
+mod telnet;
 mod tls;
 mod web;
 
@@ -99,6 +106,11 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         Some(UdpSocket::bind(config.netbios_ns_listen).await?)
     };
     let rdp_listener = bind_optional(config.no_rdp, config.rdp_listen).await?;
+    let docker_listener = bind_optional(config.no_docker, config.docker_listen).await?;
+    let redis_listener = bind_optional(config.no_redis, config.redis_listen).await?;
+    let jupyter_listener = bind_optional(config.no_jupyter, config.jupyter_listen).await?;
+    let ray_listener = bind_optional(config.no_ray, config.ray_listen).await?;
+    let telnet_listener = bind_optional(config.no_telnet, config.telnet_listen).await?;
     let health_listener = match config.health_listen {
         Some(address) => Some(TcpListener::bind(address).await?),
         None => None,
@@ -237,6 +249,7 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         config.hostname.clone(),
         config.web_server,
         injector.clone(),
+        config.record_sessions.clone(),
     );
     let ssh_future = async move {
         log::info!("SSH honeypot listening on {ssh_listen}");
@@ -249,6 +262,54 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     let mysql_future = async move {
         if let Some(listener) = mysql_listener {
             mysql::serve(listener, mysql_events, mysql_hostname).await?;
+        } else {
+            std::future::pending::<()>().await;
+        }
+        Ok::<(), Box<dyn Error>>(())
+    };
+
+    let docker_events = events.clone();
+    let docker_future = async move {
+        if let Some(listener) = docker_listener {
+            docker::serve(listener, docker_events).await?;
+        } else {
+            std::future::pending::<()>().await;
+        }
+        Ok::<(), Box<dyn Error>>(())
+    };
+    let redis_events = events.clone();
+    let redis_future = async move {
+        if let Some(listener) = redis_listener {
+            redis::serve(listener, redis_events).await?;
+        } else {
+            std::future::pending::<()>().await;
+        }
+        Ok::<(), Box<dyn Error>>(())
+    };
+    let jupyter_events = events.clone();
+    let jupyter_future = async move {
+        if let Some(listener) = jupyter_listener {
+            jupyter::serve_jupyter(listener, jupyter_events).await?;
+        } else {
+            std::future::pending::<()>().await;
+        }
+        Ok::<(), Box<dyn Error>>(())
+    };
+    let ray_events = events.clone();
+    let ray_future = async move {
+        if let Some(listener) = ray_listener {
+            jupyter::serve_ray(listener, ray_events).await?;
+        } else {
+            std::future::pending::<()>().await;
+        }
+        Ok::<(), Box<dyn Error>>(())
+    };
+    let telnet_events = events.clone();
+    let telnet_hostname = config.hostname.clone();
+    let telnet_web_server = config.web_server;
+    let telnet_future = async move {
+        if let Some(listener) = telnet_listener {
+            telnet::serve(listener, telnet_events, telnet_hostname, telnet_web_server).await?;
         } else {
             std::future::pending::<()>().await;
         }
@@ -396,6 +457,11 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     tokio::try_join!(
         ssh_future,
         mysql_future,
+        docker_future,
+        redis_future,
+        jupyter_future,
+        ray_future,
+        telnet_future,
         http_future,
         https_future,
         imap_future,
