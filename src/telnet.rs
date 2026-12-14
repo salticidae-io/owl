@@ -1,6 +1,6 @@
 use crate::config::WebServer;
 use crate::events::EventLogger;
-use crate::shell::Shell;
+use crate::shell::{Shell, ShellExtras};
 use serde_json::{Map, Value};
 use std::io;
 use std::net::SocketAddr;
@@ -10,12 +10,15 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
 const MAX_LINE: usize = 8192;
+/// Longest the output of one line is held back.
+const MAX_SHELL_DELAY: Duration = Duration::from_secs(25);
 
 pub async fn serve(
     listener: TcpListener,
     events: EventLogger,
     hostname: String,
     web_server: WebServer,
+    extras: ShellExtras,
 ) -> io::Result<()> {
     let address = listener.local_addr()?;
     log::info!("Telnet honeypot listening on {address}");
@@ -26,8 +29,11 @@ pub async fn serve(
         };
         let events = events.clone();
         let hostname = hostname.clone();
+        let extras = extras.clone();
         tokio::spawn(async move {
-            if let Err(error) = handle_client(stream, peer, events, hostname, web_server).await {
+            if let Err(error) =
+                handle_client(stream, peer, events, hostname, web_server, extras).await
+            {
                 log::debug!("Telnet client {peer} disconnected: {error}");
             }
         });
@@ -40,6 +46,7 @@ async fn handle_client(
     events: EventLogger,
     hostname: String,
     web_server: WebServer,
+    extras: ShellExtras,
 ) -> io::Result<()> {
     let peer_text = peer.ip().to_string();
     events.record("telnet_connect", &peer_text, None, None);
@@ -66,7 +73,9 @@ async fn handle_client(
         ]),
     );
     let mut shell = Shell::new_with_web_server(username.clone(), hostname, web_server)
-        .with_peer_address(peer.ip());
+        .with_peer_address(peer.ip())
+        .with_extras(extras);
+    shell.set_interactive(true);
     let greeting = shell.greeting();
     stream.write_all(greeting.as_bytes()).await?;
     loop {
@@ -74,11 +83,11 @@ async fn handle_client(
             break;
         };
         let line = line.trim_end().to_string();
-        if line.is_empty() {
-            stream.write_all(shell.prompt().as_bytes()).await?;
-            continue;
-        }
         let result = shell.run_line(&line);
+        let delay = shell.take_delay();
+        if !delay.is_zero() && !cfg!(any(test, feature = "fuzzing")) {
+            tokio::time::sleep(delay.min(MAX_SHELL_DELAY)).await;
+        }
         for command in shell.take_executed() {
             crate::ssh::record_service_executed_command(
                 &events,
@@ -203,9 +212,16 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (stream, peer) = listener.accept().await.unwrap();
-            handle_client(stream, peer, events, "sensor".into(), WebServer::Nginx)
-                .await
-                .unwrap();
+            handle_client(
+                stream,
+                peer,
+                events,
+                "sensor".into(),
+                WebServer::Nginx,
+                crate::shell::ShellExtras::default(),
+            )
+            .await
+            .unwrap();
         });
         let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
         let banner = read_until(&mut client, b"login: ").await;
