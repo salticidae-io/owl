@@ -6,8 +6,8 @@
 //! end a visit early.
 
 use super::*;
-use crate::mysql::Console;
-use crate::trail::{Sudo, Trail};
+use crate::lures::trail::{Sudo, Trail};
+use crate::services::mysql::Console;
 
 /// Lines a pager or editor shows at once.
 const PAGE: usize = 23;
@@ -169,13 +169,14 @@ impl Shell {
                 extras.network.as_deref(),
                 extras.desk.is_some(),
             );
-            self.lock_pid = 1400 + (crate::maze::hash(7, self.hostname.as_bytes()) % 400) as u32;
+            self.lock_pid =
+                1400 + (crate::lures::maze::hash(7, self.hostname.as_bytes()) % 400) as u32;
         }
         if let Some(loot) = &extras.loot {
-            let _ = self.mkdir_all(crate::loot::SHELL_DIR);
+            let _ = self.mkdir_all(crate::lures::loot::SHELL_DIR);
             for file in loot.files() {
                 let _ = self.fs.write(
-                    &format!("{}/{}", crate::loot::SHELL_DIR, file.name),
+                    &format!("{}/{}", crate::lures::loot::SHELL_DIR, file.name),
                     String::new(),
                 );
             }
@@ -632,7 +633,7 @@ impl Shell {
         if !added.is_empty() {
             self.line_fields.insert(
                 "editor_text".into(),
-                Value::from(crate::intel::cut_text(&added, 4096)),
+                Value::from(crate::analysis::intel::cut_text(&added, 4096)),
             );
         }
         match self.fs.write(&path, contents) {
@@ -656,7 +657,7 @@ impl Shell {
         let verdict = trail.sudo(&self.hostname, password);
         self.line_fields.insert(
             "sudo_password".into(),
-            Value::from(crate::intel::cut_text(password, 256)),
+            Value::from(crate::analysis::intel::cut_text(password, 256)),
         );
         let result = match verdict {
             Sudo::Granted(_) => "granted",
@@ -1126,7 +1127,7 @@ impl Shell {
     }
 
     fn aws_command(&mut self, args: &[String]) -> ShellOutput {
-        let seed = crate::maze::hash(0x617773, self.origin_host.as_bytes());
+        let seed = crate::lures::maze::hash(0x617773, self.origin_host.as_bytes());
         let account = 100_000_000_000 + seed % 899_999_999_999;
         let role = format!("{}-instance-role", self.hostname);
         let arn = format!(
@@ -1174,7 +1175,7 @@ impl Shell {
             ),
             ["s3", "ls", target, ..] => {
                 // A long listing, the same on every call.
-                let mut rng = crate::maze::Rng::new(crate::maze::hash(seed, target.as_bytes()));
+                let mut rng = crate::lures::maze::Rng::new(crate::lures::maze::hash(seed, target.as_bytes()));
                 self.delay += Duration::from_secs(3);
                 let listing: String = (0..1000)
                     .map(|index| {
@@ -1207,7 +1208,7 @@ impl Shell {
                         .iter()
                         .map(|name| format!(
                             "        {{\n            \"ARN\": \"arn:aws:secretsmanager:eu-west-1:{account}:secret:{name}-{:06x}\",\n            \"Name\": \"{name}\"\n        }}",
-                            crate::maze::hash(seed, name.as_bytes()) & 0xff_ffff
+                            crate::lures::maze::hash(seed, name.as_bytes()) & 0xff_ffff
                         ))
                         .collect::<Vec<_>>()
                         .join(",\n")
@@ -1519,7 +1520,7 @@ impl Shell {
         let code = args.get(at + 1)?.replace(LITERAL_DOLLAR, "$");
         self.line_fields.insert(
             "python_code".into(),
-            Value::from(crate::intel::cut_text(&code, 4096)),
+            Value::from(crate::analysis::intel::cut_text(&code, 4096)),
         );
         let mut output = String::new();
         let mut status = 0;
@@ -1650,9 +1651,9 @@ impl Shell {
             None => true,
             Some(trail) => {
                 let known = password.as_deref() == Some(trail.db_account(&db_host).1.as_str());
-                let weak = password
-                    .as_deref()
-                    .is_some_and(|password| crate::ssh::weak_passwords().contains(&password));
+                let weak = password.as_deref().is_some_and(|password| {
+                    crate::services::ssh::weak_passwords().contains(&password)
+                });
                 known || weak || (local && user == "root" && self.username == "root")
             }
         };
@@ -1711,7 +1712,7 @@ impl Shell {
             Some(sql) => {
                 self.line_fields.insert(
                     "sql_query".into(),
-                    Value::from(crate::intel::cut_text(&sql, 4096)),
+                    Value::from(crate::analysis::intel::cut_text(&sql, 4096)),
                 );
                 let (mut text, ok, pause) = console.run(&sql, !batch, self.flagged());
                 self.delay += pause;
@@ -1879,7 +1880,10 @@ impl Shell {
     fn journal_command(&mut self, args: &[String]) -> Option<ShellOutput> {
         let trail = self.extras.trail.clone()?;
         let wanted = option(args, "-n", "--lines").and_then(|value| value.parse::<usize>().ok());
-        let text = trail.journal(&self.hostname, wanted.unwrap_or(crate::trail::LOG_LINES));
+        let text = trail.journal(
+            &self.hostname,
+            wanted.unwrap_or(crate::lures::trail::LOG_LINES),
+        );
         if self.interactive && !args.iter().any(|arg| arg == "--no-pager") && wanted.is_none() {
             let lines: Vec<String> = text.lines().map(str::to_string).collect();
             let first: String = lines
@@ -1904,7 +1908,7 @@ impl Shell {
                 let reason = option(&args[1..], "-r", "--reason").unwrap_or_default();
                 self.line_fields.insert(
                     "desk_text".into(),
-                    Value::from(crate::intel::cut_text(&reason, 2000)),
+                    Value::from(crate::analysis::intel::cut_text(&reason, 2000)),
                 );
                 ("filed", Some(desk.file(self.origin, &host, &self.username)))
             }
@@ -1918,7 +1922,7 @@ impl Shell {
                     .unwrap_or_default();
                 self.line_fields.insert(
                     "desk_text".into(),
-                    Value::from(crate::intel::cut_text(&text, 2000)),
+                    Value::from(crate::analysis::intel::cut_text(&text, 2000)),
                 );
                 ("reply", args.get(1).and_then(|id| desk.reply(id, &text)))
             }
@@ -1962,10 +1966,10 @@ impl Shell {
         }
         match self.fs.read(path) {
             Some("") if path.starts_with("/var/log/") => {
-                1_400_000 + crate::maze::hash(7, path.as_bytes()) % 900_000
+                1_400_000 + crate::lures::maze::hash(7, path.as_bytes()) % 900_000
             }
             Some("") if path.starts_with("/var/mail/") => {
-                1_100 + crate::maze::hash(7, path.as_bytes()) % 600
+                1_100 + crate::lures::maze::hash(7, path.as_bytes()) % 600
             }
             Some(contents) => contents.len() as u64,
             None => 4096,
@@ -1973,9 +1977,9 @@ impl Shell {
     }
 
     fn long_line(&self, path: &str, name: &str, entry: &Entry, human: bool) -> String {
-        let hash = crate::maze::hash(11, path.as_bytes());
+        let hash = crate::lures::maze::hash(11, path.as_bytes());
         let home = path.starts_with(&format!("{}/", self.home)) || path == self.home;
-        let (owner, group) = if path.starts_with(crate::loot::SHELL_DIR) {
+        let (owner, group) = if path.starts_with(crate::lures::loot::SHELL_DIR) {
             ("backup", "backup")
         } else if home {
             (self.username.as_str(), self.username.as_str())
@@ -1995,7 +1999,9 @@ impl Shell {
             Entry::File(_) => {
                 let mode = if Trail::root_only(path) && self.extras.trail.is_some() {
                     "-rw-------"
-                } else if path.starts_with(crate::loot::SHELL_DIR) || path.contains("/.ssh/id_") {
+                } else if path.starts_with(crate::lures::loot::SHELL_DIR)
+                    || path.contains("/.ssh/id_")
+                {
                     "-rw-r-----"
                 } else if path.contains("/bin/") || path.ends_with(".sh") {
                     "-rwxr-xr-x"
@@ -2170,8 +2176,11 @@ mod tests {
             network: Some(Arc::new(Network::new("web01"))),
             games: None,
             trail: Some(trail.clone()),
-            desk: Some(Arc::new(crate::desk::Desk::new("web01", Duration::ZERO))),
-            loot: Some(Arc::new(crate::loot::Loot::new("web01", 0))),
+            desk: Some(Arc::new(crate::lures::desk::Desk::new(
+                "web01",
+                Duration::ZERO,
+            ))),
+            loot: Some(Arc::new(crate::lures::loot::Loot::new("web01", 0))),
             agents: None,
             decoys: None,
         };
@@ -2189,7 +2198,9 @@ mod tests {
     #[test]
     fn listings_show_what_the_big_files_claim_to_weigh() {
         let extras = ShellExtras {
-            loot: Some(std::sync::Arc::new(crate::loot::Loot::new("web01", 0))),
+            loot: Some(std::sync::Arc::new(crate::lures::loot::Loot::new(
+                "web01", 0,
+            ))),
             ..Default::default()
         };
         let mut shell = Shell::new_with_web_server("ubuntu", "web01", WebServer::Nginx)
@@ -2421,7 +2432,7 @@ mod tests {
                 .text
                 .lines()
                 .count(),
-            crate::trail::LOG_LINES
+            crate::lures::trail::LOG_LINES
         );
         assert!(
             shell

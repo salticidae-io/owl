@@ -1,5 +1,5 @@
-use crate::download::Download;
 use crate::events::EventLogger;
+use crate::shell::download::Download;
 use ring::digest::{SHA256, digest};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};

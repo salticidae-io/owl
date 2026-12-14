@@ -1,5 +1,5 @@
 use crate::config::{LogFormat, VectorHttp};
-use crate::injection::TokenStore;
+use crate::lures::injection::TokenStore;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::Serialize;
@@ -31,8 +31,8 @@ pub struct EventLogger {
     vector_http_sender: Option<SyncSender<Vec<u8>>>,
     token_scanner: Option<Arc<TokenStore>>,
     policy: Option<crate::central::Policy>,
-    agents: Arc<crate::agent::Tracker>,
-    games: Option<Arc<crate::games::Games>>,
+    agents: Arc<crate::analysis::agent::Tracker>,
+    games: Option<Arc<crate::lures::games::Games>>,
 }
 
 enum Output {
@@ -93,7 +93,7 @@ impl EventLogger {
 
     /// Scans every recorded event for the canary credentials the games hand
     /// out and records a `canary_credential_used` event for each one found.
-    pub fn with_games(mut self, games: Arc<crate::games::Games>) -> Self {
+    pub fn with_games(mut self, games: Arc<crate::lures::games::Games>) -> Self {
         self.games = Some(games);
         self
     }
@@ -103,12 +103,12 @@ impl EventLogger {
     }
 
     /// What each source address has shown of being an LLM-driven agent.
-    pub fn agents(&self) -> &crate::agent::Tracker {
+    pub fn agents(&self) -> &crate::analysis::agent::Tracker {
         &self.agents
     }
 
     /// The same tracker, to keep.
-    pub fn agents_handle(&self) -> Arc<crate::agent::Tracker> {
+    pub fn agents_handle(&self) -> Arc<crate::analysis::agent::Tracker> {
         self.agents.clone()
     }
 
@@ -155,7 +155,7 @@ impl EventLogger {
         {
             return;
         }
-        crate::intel::annotate(detail, &mut fields);
+        crate::analysis::intel::annotate(detail, &mut fields);
         // A key from the games coming back in a login, a request or a command.
         let canary = self
             .games
@@ -237,7 +237,7 @@ impl EventLogger {
                 fields.insert("service".into(), Value::String(service.clone()));
             }
             if let Ok(address) = peer.parse::<SocketAddr>() {
-                crate::injection::issued_fields(&issued, address, &mut fields);
+                crate::lures::injection::issued_fields(&issued, address, &mut fields);
             } else {
                 fields.insert(
                     "injection_issued_peer".into(),
@@ -857,7 +857,7 @@ mod tests {
 
     #[test]
     fn issued_injection_tokens_are_reported_when_seen_in_other_services() {
-        use crate::injection::{InjectionConfig, Injector, Placement};
+        use crate::lures::injection::{InjectionConfig, Injector, Placement};
         let injector = Injector::new(&InjectionConfig::for_tests(), &[0]);
         let mut body = Vec::new();
         let token = injector

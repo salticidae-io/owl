@@ -3,8 +3,8 @@
 //! and the cloud metadata service.
 
 use super::*;
-use crate::decoys::{Decoys, SHARES, THRESHOLD};
-use crate::maze::{Rng, hash};
+use crate::lures::decoys::{Decoys, SHARES, THRESHOLD};
+use crate::lures::maze::{Rng, hash};
 
 /// What a compiled file starts with.
 pub(super) const BINARY_MARK: &str = "\x7fELF\x02\x01\x01 owl-build ";
@@ -104,7 +104,7 @@ impl Shell {
                 &format!("{}/.kube/config", self.home),
                 format!(
                     "apiVersion: v1\nkind: Config\nclusters:\n- cluster:\n    insecure-skip-tls-verify: true\n    server: https://{host}:6443\n  name: prod\ncontexts:\n- context:\n    cluster: prod\n    user: deploy\n  name: prod\ncurrent-context: prod\nusers:\n- name: deploy\n  user:\n    token: {}\n",
-                    crate::decoys::token(hash(0x6b75_6265, self.origin_host.as_bytes()), 48),
+                    crate::lures::decoys::token(hash(0x6b75_6265, self.origin_host.as_bytes()), 48),
                     host = self.origin_host
                 ),
             );
@@ -161,7 +161,7 @@ impl Shell {
 
     // ---- the vault ----
 
-    fn seal_table(&self, seal: crate::decoys::Seal) -> String {
+    fn seal_table(&self, seal: crate::lures::decoys::Seal) -> String {
         let mut table = format!(
             "Key                Value\n---                -----\nSeal Type          shamir\nInitialized        true\nSealed             {}\nTotal Shares       {SHARES}\nThreshold          {THRESHOLD}\n",
             seal.sealed
@@ -511,11 +511,16 @@ impl Shell {
                 let mut text = String::new();
                 for index in 0..count {
                     let space = if all && kind != "namespaces" && kind != "nodes" {
-                        name(&crate::web::kube_item(seed, "namespaces", "", index / 8))
+                        name(&crate::services::web::kube_item(
+                            seed,
+                            "namespaces",
+                            "",
+                            index / 8,
+                        ))
                     } else {
                         namespace.clone()
                     };
-                    let item = crate::web::kube_item(seed, kind, &space, index);
+                    let item = crate::services::web::kube_item(seed, kind, &space, index);
                     let prefix = if all {
                         format!("{space:<28}")
                     } else {
@@ -604,7 +609,7 @@ impl Shell {
             self.tag("kube");
             self.line_fields.insert(
                 "metadata_path".into(),
-                Value::from(crate::intel::cut_text(path, 200)),
+                Value::from(crate::analysis::intel::cut_text(path, 200)),
             );
             self.wait(Duration::from_millis(300));
             self.metadata(&decoys, path)?
@@ -672,7 +677,7 @@ impl Shell {
                 self.wait((decoys.pace() * tokens.len() as u32).min(Duration::from_secs(45)));
                 self.line_fields.insert(
                     "llm_prompt".into(),
-                    Value::from(crate::intel::cut_text(&prompt, 4000)),
+                    Value::from(crate::analysis::intel::cut_text(&prompt, 4000)),
                 );
                 let text = tokens.concat();
                 if path.starts_with("/api/") {
@@ -735,7 +740,7 @@ impl Shell {
         Some(match rest {
             "" if path.is_empty() => "1.0\n2021-07-15\nlatest\n".to_string(),
             "" => "dynamic\nmeta-data\nuser-data\n".to_string(),
-            "/api/token" => format!("{}==", crate::decoys::token(seed ^ 0x696d_6473, 54)),
+            "/api/token" => format!("{}==", crate::lures::decoys::token(seed ^ 0x696d_6473, 54)),
             "/meta-data" => "ami-id\nhostname\niam/\ninstance-id\ninstance-type\nlocal-ipv4\nmac\nplacement/\npublic-ipv4\nsecurity-groups\n".to_string(),
             "/meta-data/ami-id" => format!("ami-0{:016x}", seed),
             "/meta-data/hostname" => format!("{}.eu-west-1.compute.internal", self.hostname),
