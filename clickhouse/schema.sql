@@ -119,6 +119,31 @@ CREATE TABLE IF NOT EXISTS owl.events
     tarpit_delay_ms Nullable(UInt32),
     ai_agent LowCardinality(String),
 
+    url String,
+    url_host String,
+    download_tool LowCardinality(String),
+    output_path String,
+    capture_status LowCardinality(String),
+    stored_path String,
+    error String,
+    size_bytes Nullable(UInt64),
+    sha256 String,
+    download_url String,
+
+    target_host String,
+    target_port UInt16,
+    originator_address String,
+    originator_port UInt16,
+    address String,
+
+    image String,
+    cmd String,
+    env String,
+    entrypoint String,
+    submission_id String,
+    runtime_env String,
+    args Array(String),
+
     agent_score Nullable(UInt8),
     agent_signals Array(LowCardinality(String)),
     command_input LowCardinality(String),
@@ -379,6 +404,36 @@ SELECT
     browser_referrer
 FROM owl.events
 WHERE event_type = 'http_browser_beacon';
+
+-- Upgrade path for shell downloads, launches and captures (*_download, ssh_exec_attempt, *_download_capture), SSH uploads
+-- and tunnels (ssh_upload, ssh_port_forward, ssh_remote_forward) and the optional honeypots'
+-- details (docker_container_create, ray_job_submit, redis_command). cmd, env and runtime_env take
+-- whatever JSON the client sent (a string, an array or an object) as its JSON text: ClickHouse reads
+-- arrays and objects into String columns that way (input_format_json_read_arrays_as_strings and
+-- input_format_json_read_objects_as_strings, both on by default).
+ALTER TABLE owl.events
+    ADD COLUMN IF NOT EXISTS url String,
+    ADD COLUMN IF NOT EXISTS url_host String,
+    ADD COLUMN IF NOT EXISTS download_tool LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS output_path String,
+    ADD COLUMN IF NOT EXISTS capture_status LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS stored_path String,
+    ADD COLUMN IF NOT EXISTS error String,
+    ADD COLUMN IF NOT EXISTS size_bytes Nullable(UInt64),
+    ADD COLUMN IF NOT EXISTS sha256 String,
+    ADD COLUMN IF NOT EXISTS download_url String,
+    ADD COLUMN IF NOT EXISTS target_host String,
+    ADD COLUMN IF NOT EXISTS target_port UInt16,
+    ADD COLUMN IF NOT EXISTS originator_address String,
+    ADD COLUMN IF NOT EXISTS originator_port UInt16,
+    ADD COLUMN IF NOT EXISTS address String,
+    ADD COLUMN IF NOT EXISTS image String,
+    ADD COLUMN IF NOT EXISTS cmd String,
+    ADD COLUMN IF NOT EXISTS env String,
+    ADD COLUMN IF NOT EXISTS entrypoint String,
+    ADD COLUMN IF NOT EXISTS submission_id String,
+    ADD COLUMN IF NOT EXISTS runtime_env String,
+    ADD COLUMN IF NOT EXISTS args Array(String);
 
 -- Optional retention policy; uncomment and choose an appropriate duration.
 -- ALTER TABLE owl.events MODIFY TTL timestamp + INTERVAL 90 DAY;
