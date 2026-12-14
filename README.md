@@ -27,9 +27,11 @@ Docker API (`2375`), Redis (`6379`), Jupyter (`8888`), Ray Jobs (`8265`) and
 Telnet (`23`) are available but disabled by default. Their listeners can be
 enabled individually with `--docker`, `--redis`, `--jupyter`, `--ray` and
 `--telnet`; each has a matching `--no-*` switch and `--*-listen` address. These
-services only return canned responses and record requests: Docker containers,
+services return simulated responses and record requests: Docker containers,
 Ray jobs and Redis replication or module loads are never executed, started or
-connected to.
+connected to. Docker release details and host resources follow the selected
+persona and fake-GPU setting; Redis `INFO` reports persona-specific system data
+and a per-process run ID.
 
 What they accept keeps a client waiting. A submitted Ray job is `PENDING` for
 a few seconds and then `RUNNING` for good: its status, its entry in the job
@@ -80,8 +82,11 @@ for the KEX, host-key, cipher, MAC and compression algorithms supported by
 
 After an SSH login the attacker gets a shell with an in-memory filesystem
 (`/etc/passwd`, `/proc/cpuinfo`, `/home/<user>`, `/var/log`, MariaDB and web
-server configs, ...) and a process table. Supported commands include `ls`, `cd`,
-`pwd`, `cat`, `echo`, `whoami`, `id`, `uname`, `hostname`, `ps`, `uptime`, `w`,
+server configs, ...) and a process table. Common binary reads such as
+`cat /bin/echo` return an ELF-shaped file for the fake x86-64 host; `/proc/self/exe`
+resolves to the same fake Bash image. `busybox` handles supported applets and
+reports unknown ones as `applet not found`. Supported commands include `ls`, `cd`,
+`pwd`, `cat`, `echo` (including `-e`), `printf`, `whoami`, `id`, `uname`, `hostname`, `ps`, `uptime`, `w`,
 `free`, `df`, `ifconfig`/`ip`, `nproc`, `lscpu`, `which`, `command -v`, `arch`,
 `chmod`, `cp`, `mv`, `tar`, `base64`, `grep`, `head`, `tail`, `wc`, `kill`,
 `pkill`, `killall`, `pgrep`,

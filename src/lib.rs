@@ -165,6 +165,11 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
             gpu.profile.cuda_version
         );
     }
+    let docker_host = docker::DockerHost::new(
+        config.hostname.clone(),
+        gpu::get().is_some(),
+        (*persona).clone(),
+    );
     let mut random_port_seed = b"random-ports".to_vec();
     if let Some(seed) = &config.persona_seed {
         random_port_seed.extend_from_slice(seed.as_bytes());
@@ -340,9 +345,10 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     };
 
     let docker_events = events.clone();
+    let docker_host = docker_host.clone();
     let docker_future = async move {
         if let Some(listener) = docker_listener {
-            docker::serve(listener, docker_events).await?;
+            docker::serve(listener, docker_events, docker_host).await?;
         } else {
             std::future::pending::<()>().await;
         }

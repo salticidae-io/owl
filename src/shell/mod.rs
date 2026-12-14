@@ -1360,6 +1360,14 @@ impl Shell {
     }
 
     fn run_command(&mut self, args: &[String], stdin: &str, depth: usize) -> ShellOutput {
+        if let Some(name) = args
+            .first()
+            .and_then(|command| system_command_name(command))
+        {
+            let mut normalized = args.to_vec();
+            normalized[0] = name.to_string();
+            return self.run_command(&normalized, stdin, depth);
+        }
         if let Some(output) = self.run_canary_command(args) {
             return output;
         }
@@ -1442,15 +1450,31 @@ impl Shell {
                     }
                 }
             }
+            "busybox" => {
+                if args.len() == 1 {
+                    output.push_str(persona::get().busybox_banner());
+                    output.push_str(
+                        "\n\nUsage: busybox [function [arguments]...]\n   or: [function] [arguments]...\n\n",
+                    );
+                } else {
+                    let applet = args[1].rsplit('/').next().unwrap_or(&args[1]);
+                    if is_busybox_applet(applet) {
+                        let mut applet_args = args[1..].to_vec();
+                        applet_args[0] = applet.to_string();
+                        let result = self.run_command(&applet_args, stdin, depth + 1);
+                        output.push_str(&result.text);
+                        status = result.status;
+                    } else {
+                        output.push_str(&format!("{applet}: applet not found\n"));
+                        status = 127;
+                    }
+                }
+            }
             "head" | "tail" | "grep" | "egrep" | "fgrep" | "wc" => {
                 status = self.filter_command(command, &args[1..], stdin, &mut output);
             }
             "echo" => {
-                let mut values = args[1..].to_vec();
-                let newline = !values.iter().any(|arg| arg == "-n");
-                values.retain(|arg| arg != "-n");
-                output.push_str(&values.join(" "));
-                if newline { output.push('\n'); }
+                output.push_str(&echo_output(&args[1..]));
             }
             "ps" => {
                 let extras = self.visible_processes();
@@ -1928,15 +1952,19 @@ impl Shell {
             let path = match name.as_str() {
                 "sh" => Some("/usr/bin/sh"),
                 "bash" => Some("/usr/bin/bash"),
+                "busybox" => Some("/usr/bin/busybox"),
                 "wget" => Some("/usr/bin/wget"),
                 "curl" => Some("/usr/bin/curl"),
                 "python3" => Some("/usr/bin/python3"),
                 "perl" => Some("/usr/bin/perl"),
                 "nvidia-smi" if self.gpu.is_some() => Some("/usr/bin/nvidia-smi"),
                 "nvcc" if self.gpu.is_some() => Some("/usr/local/cuda/bin/nvcc"),
-                "ls" | "cat" | "chmod" | "cp" | "mv" | "tar" | "base64" | "ps" | "top" | "df"
-                | "free" | "ip" | "ifconfig" | "nproc" | "lscpu" | "systemctl" | "crontab"
-                | "grep" | "head" | "tail" | "wc" => Some("/usr/bin/"),
+                "ls" | "cat" | "echo" | "chmod" | "cp" | "mv" | "rm" | "mkdir" | "touch"
+                | "tar" | "base64" | "ps" | "top" | "df" | "free" | "ip" | "ifconfig" | "nproc"
+                | "lscpu" | "arch" | "systemctl" | "crontab" | "grep" | "head" | "tail" | "wc"
+                | "printf" | "env" | "uname" | "hostname" | "id" | "whoami" | "which" | "sed"
+                | "find" | "sleep" | "true" | "false" | "kill" | "pkill" | "killall" | "pgrep"
+                | "sudo" | "su" => Some("/usr/bin/"),
                 "ssh" | "scp" | "ping" if self.extras.network.is_some() => Some("/usr/bin/"),
                 "ladder" | "burrow" | "tumbler" if self.extras.games.is_some() => {
                     Some("/usr/games/")
@@ -2392,21 +2420,229 @@ fn is_mode(value: &str) -> bool {
         || (value.starts_with(['+', '-']) && value.len() > 1)
 }
 
+fn system_command_name(command: &str) -> Option<&str> {
+    let (directory, name) = command.rsplit_once('/')?;
+    if !matches!(directory, "/bin" | "/usr/bin" | "/sbin" | "/usr/sbin") {
+        return None;
+    }
+    const BINARIES: &[&str] = &[
+        "arch",
+        "base64",
+        "bash",
+        "busybox",
+        "cat",
+        "chmod",
+        "cp",
+        "curl",
+        "df",
+        "echo",
+        "env",
+        "false",
+        "find",
+        "free",
+        "grep",
+        "head",
+        "hostname",
+        "ifconfig",
+        "ip",
+        "kill",
+        "killall",
+        "ls",
+        "lscpu",
+        "mkdir",
+        "mv",
+        "nproc",
+        "perl",
+        "pgrep",
+        "pkill",
+        "printf",
+        "ps",
+        "python3",
+        "rm",
+        "sed",
+        "sh",
+        "sleep",
+        "su",
+        "sudo",
+        "systemctl",
+        "tail",
+        "tar",
+        "touch",
+        "top",
+        "true",
+        "uname",
+        "wc",
+        "wget",
+        "which",
+    ];
+    BINARIES.contains(&name).then_some(name)
+}
+
+fn is_busybox_applet(applet: &str) -> bool {
+    matches!(
+        applet,
+        "arch"
+            | "cat"
+            | "echo"
+            | "false"
+            | "free"
+            | "grep"
+            | "head"
+            | "hostname"
+            | "ip"
+            | "ls"
+            | "nproc"
+            | "ps"
+            | "printf"
+            | "tail"
+            | "true"
+            | "uname"
+            | "wc"
+    )
+}
+
+fn echo_output(args: &[String]) -> String {
+    let mut index = 0;
+    let mut escapes = false;
+    let mut newline = true;
+    while let Some(option) = args.get(index) {
+        if option == "--" {
+            index += 1;
+            break;
+        }
+        let Some(flags) = option.strip_prefix('-') else {
+            break;
+        };
+        if flags.is_empty() || !flags.chars().all(|flag| matches!(flag, 'e' | 'E' | 'n')) {
+            break;
+        }
+        for flag in flags.chars() {
+            match flag {
+                'e' => escapes = true,
+                'E' => escapes = false,
+                'n' => newline = false,
+                _ => {}
+            }
+        }
+        index += 1;
+    }
+    let value = args[index..].join(" ");
+    let mut output = if escapes {
+        decode_escapes(&value)
+    } else {
+        value
+    };
+    if newline {
+        output.push('\n');
+    }
+    output
+}
+
+fn decode_escapes(value: &str) -> String {
+    let mut output = String::new();
+    let mut chars = value.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character != '\\' {
+            output.push(character);
+            continue;
+        }
+        let Some(escape) = chars.next() else {
+            output.push('\\');
+            break;
+        };
+        match escape {
+            'a' => output.push('\u{7}'),
+            'b' => output.push('\u{8}'),
+            'e' | 'E' => output.push('\u{1b}'),
+            'f' => output.push('\u{c}'),
+            'n' => output.push('\n'),
+            'r' => output.push('\r'),
+            't' => output.push('\t'),
+            'v' => output.push('\u{b}'),
+            '\\' => output.push('\\'),
+            'x' => {
+                let mut number = 0u32;
+                let mut digits = 0;
+                while digits < 2 {
+                    let Some(digit) = chars.peek().and_then(|next| next.to_digit(16)) else {
+                        break;
+                    };
+                    chars.next();
+                    number = number * 16 + digit;
+                    digits += 1;
+                }
+                if digits == 0 {
+                    output.push_str("\\x");
+                } else if let Some(decoded) = char::from_u32(number) {
+                    output.push(decoded);
+                }
+            }
+            '0' => {
+                let mut number = 0u32;
+                let mut digits = 0;
+                while digits < 3 {
+                    let Some(digit) = chars.peek().and_then(|next| next.to_digit(8)) else {
+                        break;
+                    };
+                    chars.next();
+                    number = number * 8 + digit;
+                    digits += 1;
+                }
+                if let Some(decoded) = char::from_u32(number) {
+                    output.push(decoded);
+                }
+            }
+            '1'..='7' => {
+                let mut number = escape.to_digit(8).unwrap_or_default();
+                let mut digits = 1;
+                while digits < 3 {
+                    let Some(digit) = chars.peek().and_then(|next| next.to_digit(8)) else {
+                        break;
+                    };
+                    chars.next();
+                    number = number * 8 + digit;
+                    digits += 1;
+                }
+                if let Some(decoded) = char::from_u32(number) {
+                    output.push(decoded);
+                }
+            }
+            other => {
+                output.push('\\');
+                output.push(other);
+            }
+        }
+    }
+    output
+}
+
 fn printf_output(args: &[String]) -> String {
     let Some(format) = args.first() else {
         return String::new();
     };
-    let mut output = format
-        .replace("\\n", "\n")
-        .replace("\\t", "\t")
-        .replace("\\r", "\r");
-    for value in args.iter().skip(1) {
-        if let Some(index) = output.find("%s") {
-            output.replace_range(index..index + 2, value);
+    let format = decode_escapes(format);
+    let mut values = args.iter().skip(1);
+    let mut output = String::new();
+    let mut chars = format.chars();
+    while let Some(character) = chars.next() {
+        if character != '%' {
+            output.push(character);
+            continue;
         }
-    }
-    if output.contains("%b") {
-        output = output.replace("%b", "");
+        match chars.next() {
+            Some('%') => output.push('%'),
+            Some('s') => output.push_str(values.next().map_or("", String::as_str)),
+            Some('b') => {
+                if let Some(value) = values.next() {
+                    output.push_str(&decode_escapes(value));
+                }
+            }
+            Some(specifier) => {
+                output.push('%');
+                output.push(specifier);
+            }
+            None => output.push('%'),
+        }
     }
     output
 }
@@ -2463,6 +2699,41 @@ mod tests {
             "saved\n"
         );
         assert_eq!(shell.run_line("echo piped | cat").text, "piped\n");
+    }
+
+    #[test]
+    fn absolute_system_binaries_and_busybox_use_the_fake_shell() {
+        let mut shell = Shell::new_with_web_server("ubuntu", "ubuntu", WebServer::Nginx);
+
+        assert_eq!(shell.run_line("/bin/echo hi").text, "hi\n");
+        assert_eq!(shell.run_line("busybox echo hi").text, "hi\n");
+        let unknown = shell.run_line("/bin/busybox ECCHI");
+        assert_eq!(unknown.status, 127);
+        assert_eq!(unknown.text, "ECCHI: applet not found\n");
+        assert!(
+            shell
+                .run_line("busybox")
+                .text
+                .starts_with("BusyBox v1.36.1")
+        );
+        assert_eq!(shell.run_line("which busybox").text, "/usr/bin/busybox\n");
+
+        for path in ["/bin/echo", "/proc/self/exe"] {
+            let binary = shell.run_line(&format!("cat {path}")).text;
+            let bytes = binary.as_bytes();
+            assert!(bytes.starts_with(b"\x7fELF\x02\x01\x01"), "{path}");
+            assert_eq!(&bytes[18..20], &[0x3e, 0x00], "{path}");
+        }
+    }
+
+    #[test]
+    fn echo_and_printf_decode_hex_and_octal_escapes() {
+        let mut shell = Shell::new_with_web_server("ubuntu", "ubuntu", WebServer::Nginx);
+
+        assert_eq!(shell.run_line("echo -e '\\x41\\x42'").text, "AB\n");
+        assert_eq!(shell.run_line("echo -ne '\\101\\102'").text, "AB");
+        assert_eq!(shell.run_line("printf '\\x41'").text, "A");
+        assert_eq!(shell.run_line("printf '%b' '\\101\\102'").text, "AB");
     }
 
     #[test]

@@ -51,6 +51,34 @@ impl Default for Persona {
 }
 
 impl Persona {
+    pub(crate) fn host_seed(&self) -> u64 {
+        let mut bytes = Vec::with_capacity(6 + self.kernel.len() + self.netbios_name.len());
+        bytes.extend_from_slice(&self.mac);
+        bytes.extend_from_slice(self.kernel.as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(self.netbios_name.as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(self.os_version_id.as_bytes());
+        let digest = digest(&SHA256, &bytes);
+        let bytes = digest.as_ref();
+        u64::from_be_bytes(bytes[..8].try_into().unwrap_or([0; 8]))
+    }
+
+    pub(crate) fn redis_version(&self) -> &'static str {
+        match self.os_version_id.as_str() {
+            "22.04" => "6.0.16",
+            _ => "7.0.15",
+        }
+    }
+
+    pub(crate) fn busybox_banner(&self) -> &'static str {
+        match self.os_version_id.as_str() {
+            "22.04" => "BusyBox v1.30.1 (Ubuntu 1:1.30.1-7ubuntu3.1) multi-call binary.",
+            "12" => "BusyBox v1.35.0 (Debian 1:1.35.0-4+b3) multi-call binary.",
+            _ => "BusyBox v1.36.1 (Ubuntu 1:1.36.1-6ubuntu3) multi-call binary.",
+        }
+    }
+
     pub fn from_seed(seed: &[u8]) -> Self {
         let digest = digest(&SHA256, seed);
         let mut rng = SeedRng::new(digest.as_ref());
@@ -253,5 +281,13 @@ mod tests {
         let first = Persona::from_seed(b"deployment-a");
         assert_eq!(first, Persona::from_seed(b"deployment-a"));
         assert_ne!(first, Persona::from_seed(b"deployment-b"));
+        assert_eq!(
+            first.host_seed(),
+            Persona::from_seed(b"deployment-a").host_seed()
+        );
+        assert_ne!(
+            first.host_seed(),
+            Persona::from_seed(b"deployment-b").host_seed()
+        );
     }
 }

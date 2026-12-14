@@ -55,6 +55,7 @@ impl FakeFs {
             "/opt",
             "/proc",
             "/proc/1",
+            "/proc/self",
             "/proc/642",
             "/proc/812",
             "/proc/813",
@@ -73,6 +74,8 @@ impl FakeFs {
             "/usr",
             "/usr/bin",
             "/usr/lib",
+            "/usr/local",
+            "/usr/local/bin",
             "/usr/sbin",
             "/var",
             "/var/log",
@@ -214,8 +217,66 @@ impl FakeFs {
                 WebServer::Apache => "<h1>Apache2 Ubuntu Default Page</h1>\n".into(),
             }),
         );
+        let binary = elf64_stub();
+        for name in [
+            "arch",
+            "base64",
+            "bash",
+            "busybox",
+            "cat",
+            "chmod",
+            "cp",
+            "curl",
+            "df",
+            "echo",
+            "env",
+            "false",
+            "find",
+            "free",
+            "grep",
+            "head",
+            "hostname",
+            "ip",
+            "kill",
+            "killall",
+            "ls",
+            "lscpu",
+            "mkdir",
+            "mv",
+            "nproc",
+            "perl",
+            "pgrep",
+            "pkill",
+            "printf",
+            "ps",
+            "python3",
+            "rm",
+            "sed",
+            "sleep",
+            "su",
+            "sudo",
+            "systemctl",
+            "tail",
+            "tar",
+            "touch",
+            "top",
+            "true",
+            "uname",
+            "wc",
+            "wget",
+            "which",
+        ] {
+            for directory in ["/bin", "/usr/bin"] {
+                fs.entries
+                    .insert(format!("{directory}/{name}"), Entry::File(binary.clone()));
+            }
+        }
         fs.entries
             .insert("/bin/sh".into(), Entry::Symlink("/bin/bash".into()));
+        fs.entries
+            .insert("/usr/bin/sh".into(), Entry::Symlink("/usr/bin/bash".into()));
+        fs.entries
+            .insert("/proc/self/exe".into(), Entry::Symlink("/bin/bash".into()));
         fs
     }
 
@@ -284,6 +345,28 @@ impl FakeFs {
             ),
         );
     }
+}
+
+fn elf64_stub() -> String {
+    let mut bytes = vec![0; 128];
+    bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    bytes[16..18].copy_from_slice(&3u16.to_le_bytes());
+    bytes[18..20].copy_from_slice(&62u16.to_le_bytes());
+    bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+    bytes[24..32].copy_from_slice(&0x401000u64.to_le_bytes());
+    bytes[32..40].copy_from_slice(&64u64.to_le_bytes());
+    bytes[52..54].copy_from_slice(&64u16.to_le_bytes());
+    bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
+    bytes[56..58].copy_from_slice(&1u16.to_le_bytes());
+    bytes[58..60].copy_from_slice(&64u16.to_le_bytes());
+    bytes[64..68].copy_from_slice(&1u32.to_le_bytes());
+    bytes[68..72].copy_from_slice(&5u32.to_le_bytes());
+    bytes[80..88].copy_from_slice(&0x400000u64.to_le_bytes());
+    bytes[88..96].copy_from_slice(&0x400000u64.to_le_bytes());
+    bytes[96..104].copy_from_slice(&128u64.to_le_bytes());
+    bytes[104..112].copy_from_slice(&128u64.to_le_bytes());
+    bytes[112..120].copy_from_slice(&0x1000u64.to_le_bytes());
+    bytes.into_iter().map(char::from).collect()
 }
 
 impl FakeFs {

@@ -1,4 +1,5 @@
 use crate::events::EventLogger;
+use crate::persona::Persona;
 use crate::services::jupyter::{
     LOG_LIMIT, Recent, clip, date_time, eta, hide, mix, progress_tenths, reveal, sealed_tag,
     seed_of, tail_lines, unix_now,
@@ -22,10 +23,76 @@ const STEP: u64 = 10;
 /// Shortest id prefix that names a container, the length of a short id.
 const SHORT_ID: usize = 12;
 
-pub async fn serve(listener: TcpListener, events: EventLogger) -> io::Result<()> {
+#[derive(Debug, Clone)]
+pub(crate) struct DockerHost {
+    hostname: String,
+    fake_gpu: bool,
+    persona: Persona,
+}
+
+impl DockerHost {
+    pub(crate) fn new(hostname: String, fake_gpu: bool, persona: Persona) -> Self {
+        Self {
+            hostname,
+            fake_gpu,
+            persona,
+        }
+    }
+
+    fn seed(&self) -> u64 {
+        seed_of(&format!(
+            "docker:{}:{}",
+            self.persona.host_seed(),
+            self.hostname
+        ))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DockerBuild {
+    version: &'static str,
+    api_version: &'static str,
+    min_api_version: &'static str,
+    go_version: &'static str,
+    build_time: u64,
+}
+
+const DOCKER_BUILDS: [DockerBuild; 4] = [
+    DockerBuild {
+        version: "24.0.7",
+        api_version: "1.43",
+        min_api_version: "1.12",
+        go_version: "go1.21.3",
+        build_time: 1_702_252_800,
+    },
+    DockerBuild {
+        version: "25.0.5",
+        api_version: "1.44",
+        min_api_version: "1.24",
+        go_version: "go1.21.11",
+        build_time: 1_718_841_600,
+    },
+    DockerBuild {
+        version: "26.1.4",
+        api_version: "1.45",
+        min_api_version: "1.24",
+        go_version: "go1.22.3",
+        build_time: 1_721_606_400,
+    },
+    DockerBuild {
+        version: "27.1.2",
+        api_version: "1.46",
+        min_api_version: "1.24",
+        go_version: "go1.22.5",
+        build_time: 1_726_012_800,
+    },
+];
+
+pub async fn serve(listener: TcpListener, events: EventLogger, host: DockerHost) -> io::Result<()> {
     let address = listener.local_addr()?;
     log::info!("Docker API honeypot listening on {address}");
     let made = Arc::new(Recent::default());
+    let host = Arc::new(host);
     loop {
         let (stream, peer) = listener.accept().await?;
         let Some(stream) = crate::central::admit(&events, "docker", stream, peer) else {
@@ -33,8 +100,9 @@ pub async fn serve(listener: TcpListener, events: EventLogger) -> io::Result<()>
         };
         let events = events.clone();
         let made = made.clone();
+        let host = host.clone();
         tokio::spawn(async move {
-            if let Err(error) = handle_client(stream, peer, events, &made).await {
+            if let Err(error) = handle_client(stream, peer, events, &made, &host).await {
                 log::debug!("Docker API client {peer} disconnected: {error}");
             }
         });
@@ -46,6 +114,7 @@ async fn handle_client(
     peer: SocketAddr,
     events: EventLogger,
     made: &Recent<Container>,
+    host: &DockerHost,
 ) -> io::Result<()> {
     let request = timeout(Duration::from_secs(10), read_request(&mut stream)).await??;
     let Some((method, path, body)) = request else {
@@ -58,6 +127,7 @@ async fn handle_client(
         peer: &peer,
         now: unix_now(),
         made,
+        host: host.clone(),
     };
     let response = route(&method, &path, &body, &client);
     let mut fields = Map::from_iter([
@@ -135,6 +205,7 @@ struct Client<'a> {
     peer: &'a str,
     now: u64,
     made: &'a Recent<Container>,
+    host: DockerHost,
 }
 
 /// An id as Docker makes them, 64 hex digits, here nonce, hidden creation
@@ -206,6 +277,32 @@ fn timestamp(seconds: u64, seed: u64) -> String {
     format!("{date}T{time}.{:09}Z", mix(seed, seconds) % 1_000_000_000)
 }
 
+fn docker_build(seed: u64) -> DockerBuild {
+    let count = u64::try_from(DOCKER_BUILDS.len()).unwrap_or(1);
+    let index = usize::try_from(seed % count).unwrap_or_default();
+    DOCKER_BUILDS[index]
+}
+
+fn docker_host_id(seed: u64) -> String {
+    let mut hex = format!(
+        "{:08x}{:08x}{:08x}{:08x}",
+        mix(seed, 0) & 0xffff_ffff,
+        mix(seed, 1) & 0xffff_ffff,
+        mix(seed, 2) & 0xffff_ffff,
+        mix(seed, 3) & 0xffff_ffff
+    );
+    hex.replace_range(12..13, "4");
+    hex.replace_range(16..17, "8");
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
 /// The value of a query parameter, percent-decoded.
 fn query_value(query: &str, name: &str) -> Option<String> {
     let (_, value) = query
@@ -253,22 +350,78 @@ fn route(method: &str, path: &str, body: &[u8], client: &Client) -> Response {
     let parts: [Option<&str>; 4] = std::array::from_fn(|_| parts.next());
     match (method, parts) {
         ("GET", [Some("_ping"), None, ..]) => Response::new(200, "text/plain; charset=utf-8", "OK"),
-        ("GET", [Some("version"), None, ..]) => Response::json(
-            200,
-            json!({
-                "Version": "24.0.7",
-                "ApiVersion": "1.43",
-                "MinAPIVersion": "1.12",
-                "GitCommit": "311b9ff",
-                "GoVersion": "go1.21.3",
-                "Os": "linux",
-                "Arch": "amd64"
-            }),
-        ),
-        ("GET", [Some("info"), None, ..]) => Response::json(
-            200,
-            json!({"ID":"owl-engine","Containers":0,"Images":0,"Driver":"overlay2","OperatingSystem":"Ubuntu 24.04.1 LTS","NCPU":8,"MemTotal":34359738368u64,"ServerVersion":"24.0.7"}),
-        ),
+        ("GET", [Some("version"), None, ..]) => {
+            let seed = client.host.seed();
+            let build = docker_build(seed);
+            let commit = format!("{:07x}", mix(seed, 9) & 0x0fff_ffff);
+            let build_time = timestamp(build.build_time + mix(seed, 10) % 86_400, seed);
+            let components = json!([{
+                "Name": "Engine",
+                "Version": build.version,
+                "Details": {
+                    "ApiVersion": build.api_version,
+                    "Arch": "amd64",
+                    "BuildTime": build_time,
+                    "Experimental": "false",
+                    "GitCommit": commit,
+                    "GoVersion": build.go_version,
+                    "KernelVersion": client.host.persona.kernel,
+                    "MinAPIVersion": build.min_api_version,
+                    "Os": "linux"
+                }
+            }]);
+            Response::json(
+                200,
+                json!({
+                    "Version": build.version,
+                    "ApiVersion": build.api_version,
+                    "MinAPIVersion": build.min_api_version,
+                    "GitCommit": commit,
+                    "GoVersion": build.go_version,
+                    "Os": "linux",
+                    "Arch": "amd64",
+                    "KernelVersion": client.host.persona.kernel,
+                    "BuildTime": build_time,
+                    "Components": components
+                }),
+            )
+        }
+        ("GET", [Some("info"), None, ..]) => {
+            let seed = client.host.seed();
+            let build = docker_build(seed);
+            let (cpus, memory) = if client.host.fake_gpu {
+                (64, 549_755_813_888u64)
+            } else {
+                (2, 2_000_000_000u64)
+            };
+            let containers = client.made.newest(10_000, |_| true).len();
+            Response::json(
+                200,
+                json!({
+                    "ID": docker_host_id(seed),
+                    "Containers": containers,
+                    "ContainersRunning": containers,
+                    "ContainersPaused": 0,
+                    "ContainersStopped": 0,
+                    "Images": 0,
+                    "Driver": "overlay2",
+                    "DriverStatus": [],
+                    "KernelVersion": client.host.persona.kernel,
+                    "OperatingSystem": client.host.persona.os_pretty_name,
+                    "Name": client.host.hostname,
+                    "NCPU": cpus,
+                    "MemTotal": memory,
+                    "ServerVersion": build.version,
+                    "SystemTime": timestamp(client.now, seed),
+                    "LoggingDriver": "json-file",
+                    "CgroupDriver": "systemd",
+                    "CgroupVersion": "2",
+                    "Architecture": "x86_64",
+                    "OSType": "linux",
+                    "SecurityOptions": ["name=apparmor", "name=seccomp,profile=builtin"]
+                }),
+            )
+        }
         // No pull ever finishes, so there is never an image to list.
         ("GET", [Some("images"), Some("json"), None, _]) => Response::json(200, json!([])),
         ("GET", [Some("containers"), Some("json"), None, _]) => {
@@ -757,9 +910,12 @@ async fn write_response(
 
 #[cfg(test)]
 mod tests {
-    use super::{Client, Container, Response, handle_client, id_created, mint_id, route};
+    use super::{
+        Client, Container, DockerHost, Response, handle_client, id_created, mint_id, route,
+    };
     use crate::config::LogFormat;
     use crate::events::EventLogger;
+    use crate::persona::Persona;
     use crate::services::jupyter::{LOG_LIMIT, Recent};
     use serde_json::Value;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -772,6 +928,7 @@ mod tests {
             peer: "198.51.100.7",
             now,
             made,
+            host: DockerHost::new("web01".into(), false, Persona::default()),
         }
     }
 
@@ -788,6 +945,43 @@ mod tests {
         );
         assert_eq!(response.status, 201);
         json(&response)["Id"].as_str().expect("id").to_string()
+    }
+
+    #[test]
+    fn version_and_info_are_derived_from_the_persona_and_host() {
+        let made = Recent::default();
+        let left_persona = Persona::from_seed(b"docker-host-alpha");
+        let right_persona = Persona::from_seed(b"docker-host-beta");
+        let left = Client {
+            peer: "198.51.100.7",
+            now: START,
+            made: &made,
+            host: DockerHost::new("web01".into(), false, left_persona.clone()),
+        };
+        let right = Client {
+            peer: "198.51.100.8",
+            now: START,
+            made: &made,
+            host: DockerHost::new("db01".into(), true, right_persona.clone()),
+        };
+        let left_version = json(&route("GET", "/version", b"", &left));
+        let right_version = json(&route("GET", "/version", b"", &right));
+        assert_ne!(left_version, right_version);
+        assert_eq!(left_version["KernelVersion"], left_persona.kernel);
+        assert_eq!(right_version["KernelVersion"], right_persona.kernel);
+        assert!(left_version["Components"][0]["Details"]["BuildTime"].is_string());
+
+        let left_info = json(&route("GET", "/info", b"", &left));
+        let right_info = json(&route("GET", "/info", b"", &right));
+        assert_ne!(left_info["ID"], right_info["ID"]);
+        assert_ne!(left_info["ID"], "owl-engine");
+        assert_eq!(left_info["Name"], "web01");
+        assert_eq!(right_info["Name"], "db01");
+        assert_eq!(left_info["NCPU"], 2);
+        assert_eq!(left_info["MemTotal"], 2_000_000_000u64);
+        assert_eq!(right_info["NCPU"], 64);
+        assert_eq!(right_info["MemTotal"], 549_755_813_888u64);
+        assert_eq!(left_info["KernelVersion"], left_persona.kernel);
     }
 
     /// The stream and text of each frame of a multiplexed body.
@@ -960,6 +1154,7 @@ mod tests {
             peer: "203.0.113.9",
             now: START,
             made: &made,
+            host: DockerHost::new("web01".into(), false, Persona::default()),
         };
         assert_eq!(route("GET", "/containers/json", b"", &other).body, b"[]");
         // An id of ours still answers when nothing else is remembered of it.
@@ -1213,7 +1408,10 @@ mod tests {
         let server = tokio::spawn(async move {
             let made = Recent::default();
             let (stream, peer) = listener.accept().await.unwrap();
-            handle_client(stream, peer, events, &made).await.unwrap();
+            let host = DockerHost::new("web01".into(), false, Persona::default());
+            handle_client(stream, peer, events, &made, &host)
+                .await
+                .unwrap();
         });
         let mut client = TcpStream::connect(address).await.unwrap();
         let body = br#"{"Image":"xmrig/test","Cmd":["xmrig"],"Env":["POOL=x"]}"#;
