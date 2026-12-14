@@ -41,7 +41,7 @@ const TUNNEL_LIFETIME: Duration = Duration::from_secs(60);
 const MAX_SFTP_DELAY: Duration = Duration::from_secs(2);
 
 /// Longest the output of one command or piece of input is held back.
-const MAX_SHELL_DELAY: Duration = Duration::from_secs(25);
+const MAX_SHELL_DELAY: Duration = Duration::from_secs(60);
 
 impl SshServer {
     pub fn new(
@@ -543,6 +543,29 @@ async fn serve_tunnel(
                 3306,
                 server.db_attempts.clone(),
                 Arc::new(extras),
+            )
+            .await;
+        }
+        (8200, _, Some(peer))
+            if host.name.starts_with("vault")
+                && server
+                    .extras
+                    .decoys
+                    .as_ref()
+                    .is_some_and(|decoys| decoys.has("vault")) =>
+        {
+            let decoys = server.extras.decoys.clone().expect("checked above");
+            let settings = crate::web::WebSettings::for_decoy(
+                server.events.clone(),
+                server.hostname.clone(),
+                server.web_server,
+                decoys,
+                crate::web::Mode::Vault(host.name.clone()),
+                server.extras.clone(),
+            );
+            let _ = tokio::time::timeout(
+                TUNNEL_LIFETIME * 10,
+                crate::web::handle_connection(stream, peer, settings, false, None),
             )
             .await;
         }

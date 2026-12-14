@@ -8,6 +8,7 @@ mod beacon;
 mod capture;
 mod central;
 mod config;
+mod decoys;
 mod desk;
 mod docker;
 mod download;
@@ -245,8 +246,12 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     }
     // The keys owl hands out are minted and recognised by the games' code,
     // whether or not the games themselves are served.
-    let keys =
-        (config.games || config.traps || config.change_desk || config.http_webshell).then(|| {
+    let keys = (config.games
+        || config.traps
+        || config.change_desk
+        || config.http_webshell
+        || config.decoys)
+        .then(|| {
             Arc::new(
                 games::Games::new(&config.hostname, games::MAX_HOLD)
                     .with_proof_of_work(config.games_pow),
@@ -255,6 +260,30 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     if let Some(keys) = &keys {
         events = events.with_games(keys.clone());
     }
+    let decoys = config.decoys.then(|| {
+        Arc::new(decoys::Decoys::new(
+            &config.hostname,
+            &config.decoy_names,
+            config.decoy_count,
+            decoys::TOKEN_PACE,
+            keys.clone(),
+        ))
+    });
+    if let Some(decoys) = &decoys {
+        log::info!("decoys on this sensor: {}", decoys.chosen().join(", "));
+    }
+    // A decoy's own listener comes up only where that decoy runs.
+    let runs = |name: &str| decoys.as_ref().is_some_and(|decoys| decoys.has(name));
+    let ollama_listener = if config.no_ollama || !runs("llm") {
+        None
+    } else {
+        Some(TcpListener::bind(config.ollama_listen).await?)
+    };
+    let kube_listener = if config.no_kube || !runs("kube") {
+        None
+    } else {
+        Some(TcpListener::bind(config.kube_listen).await?)
+    };
     let games = keys.clone().filter(|_| config.games);
     let network = config
         .ssh_pivot
@@ -285,8 +314,10 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         desk: desk.clone(),
         loot: loot.clone(),
         agents: Some(events.agents_handle()),
+        decoys: decoys.clone(),
     };
     let webshell_extras = shell_extras.clone();
+    let decoy_shell_extras = shell_extras.clone();
     let ssh_config = russh::server::Config {
         server_id: russh::SshId::Standard(Cow::Owned(persona.ssh_banner.clone())),
         auth_rejection_time: Duration::from_millis(100),
@@ -424,7 +455,32 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         trail: trail.clone(),
         loot,
         limiter: config.traps.then(Arc::default),
+        decoys: decoys.clone(),
+        mode: web::Mode::Site,
+        shell_extras: decoy_shell_extras.clone(),
     };
+    let decoy_settings = |mode: web::Mode| {
+        decoys.clone().map(|decoys| {
+            web::WebSettings::for_decoy(
+                events.clone(),
+                config.hostname.clone(),
+                config.web_server,
+                decoys,
+                mode,
+                decoy_shell_extras.clone(),
+            )
+        })
+    };
+    let ollama_settings = decoy_settings(web::Mode::Ollama);
+    let ollama_future = async move {
+        if let (Some(listener), Some(settings)) = (ollama_listener, ollama_settings) {
+            web::serve_http(listener, settings).await?;
+        } else {
+            std::future::pending::<()>().await;
+        }
+        Ok::<(), Box<dyn Error>>(())
+    };
+    let kube_settings = decoy_settings(web::Mode::Kube);
     let http_settings = web_settings.clone();
     let http_future = async move {
         if let Some(listener) = http_listener {
@@ -439,6 +495,17 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     let (tls_config, acme_task) = match tls_setup {
         Some((tls_config, _, _, acme_task)) => (Some(tls_config), acme_task),
         None => (None, None),
+    };
+    let kube_tls_config = tls_config.clone();
+    let kube_future = async move {
+        if let (Some(listener), Some(settings), Some(tls_config)) =
+            (kube_listener, kube_settings, kube_tls_config)
+        {
+            web::serve_https(listener, settings, tls_config).await?;
+        } else {
+            std::future::pending::<()>().await;
+        }
+        Ok::<(), Box<dyn Error>>(())
     };
     let https_tls_config = tls_config.clone();
     let https_future = async move {
@@ -479,7 +546,8 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
 
     // IMAP and IMAPS share one password-attempt table; the three SMTP flavours
     // (one emulated Postfix) share another.
-    let imap_settings = mail::MailSettings::new(events.clone(), config.hostname.clone());
+    let imap_settings = mail::MailSettings::new(events.clone(), config.hostname.clone())
+        .with_decoys(decoys.clone());
     let imaps_settings = imap_settings.clone();
     let smtp_settings = mail::MailSettings::new(events.clone(), config.hostname.clone());
     let imap_tls_config = tls_config.clone();
@@ -533,6 +601,8 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         redis_future,
         jupyter_future,
         ray_future,
+        ollama_future,
+        kube_future,
         telnet_future,
         http_future,
         https_future,

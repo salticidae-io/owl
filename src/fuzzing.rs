@@ -110,6 +110,9 @@ pub fn http(data: &[u8]) {
             trail: Some(Arc::new(crate::trail::Trail::new(HOSTNAME, keys))),
             loot: Some(Arc::new(crate::loot::Loot::new(HOSTNAME, 0))),
             limiter: Some(Arc::default()),
+            decoys: Some(decoys()),
+            mode: crate::web::Mode::Site,
+            shell_extras: shell_extras(),
         };
         let mut tarpit = settings.clone();
         tarpit.events = events().with_policy(tarpit_policy().clone());
@@ -119,6 +122,24 @@ pub fn http(data: &[u8]) {
         session(data, |stream| {
             crate::web::handle_connection(stream, peer(), tarpit, false, None)
         });
+        // The decoys with a port of their own.
+        for mode in [
+            crate::web::Mode::Ollama,
+            crate::web::Mode::Kube,
+            crate::web::Mode::Vault("vault01".into()),
+        ] {
+            let settings = WebSettings::for_decoy(
+                events(),
+                HOSTNAME.to_string(),
+                persona,
+                decoys(),
+                mode,
+                shell_extras(),
+            );
+            session(data, |stream| {
+                crate::web::handle_connection(stream, peer(), settings, false, None)
+            });
+        }
     }
 }
 
@@ -152,6 +173,22 @@ fn tarpit_policy() -> &'static crate::central::Policy {
     })
 }
 
+/// Every decoy, with nothing that waits.
+fn decoys() -> Arc<crate::decoys::Decoys> {
+    static DECOYS: OnceLock<Arc<crate::decoys::Decoys>> = OnceLock::new();
+    DECOYS
+        .get_or_init(|| {
+            Arc::new(crate::decoys::Decoys::new(
+                HOSTNAME,
+                &[],
+                crate::decoys::NAMES.len(),
+                Duration::ZERO,
+                None,
+            ))
+        })
+        .clone()
+}
+
 /// Every optional part of the shell, with nothing that waits.
 fn shell_extras() -> crate::shell::ShellExtras {
     let keys =
@@ -163,6 +200,7 @@ fn shell_extras() -> crate::shell::ShellExtras {
         desk: Some(Arc::new(crate::desk::Desk::new(HOSTNAME, Duration::ZERO))),
         loot: Some(Arc::new(crate::loot::Loot::new(HOSTNAME, 0))),
         agents: None,
+        decoys: Some(decoys()),
     }
 }
 
@@ -184,7 +222,9 @@ pub fn mysql(data: &[u8]) {
 
 /// IMAP4rev1 (the same session code serves IMAPS once TLS is up).
 pub fn imap(data: &[u8]) {
-    let settings = MailSettings::new(events(), HOSTNAME.into());
+    // Mail waiting from a password reset, as the reset decoy leaves it.
+    decoys().request_reset(peer().ip(), "admin", "http://fuzz");
+    let settings = MailSettings::new(events(), HOSTNAME.into()).with_decoys(Some(decoys()));
     session(data, |stream| {
         crate::imap::handle_connection(stream, peer(), settings, None, false)
     });

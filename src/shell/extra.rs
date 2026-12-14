@@ -29,6 +29,7 @@ const SUID: &[&str] = &[
     "/usr/bin/mount",
     "/usr/bin/newgrp",
     "/usr/bin/passwd",
+    "/usr/bin/pkexec",
     "/usr/bin/su",
     "/usr/bin/sudo",
     "/usr/bin/umount",
@@ -179,6 +180,7 @@ impl Shell {
                 );
             }
         }
+        self.furnish_decoys();
         if extras.desk.is_some() {
             let _ = self.mkdir_all("/usr/local/bin");
             let _ = self.fs.write(
@@ -188,7 +190,7 @@ impl Shell {
         }
     }
 
-    fn put_env(&mut self, key: &str, value: &str) {
+    pub(super) fn put_env(&mut self, key: &str, value: &str) {
         match self.env.iter_mut().find(|(name, _)| name == key) {
             Some((_, current)) => *current = value.to_string(),
             None => self.env.push((key.to_string(), value.to_string())),
@@ -883,6 +885,9 @@ impl Shell {
             self.put_env(name, value);
             return Some(reply("", 0));
         }
+        if let Some(output) = self.decoy_command(args, stdin) {
+            return Some(output);
+        }
         match command {
             "sudo" | "su" => self.sudo_gate(args, stdin),
             "export" => {
@@ -909,7 +914,10 @@ impl Shell {
             "du" => Some(self.du_command(rest)),
             "head" if rest.iter().any(|arg| arg.starts_with("-c")) => self.head_bytes(rest),
             "git" => Some(self.git_command(rest)),
-            "aws" => Some(self.aws_command(rest)),
+            "aws" => Some(match self.aws_paged(rest) {
+                Some(output) => output,
+                None => self.aws_command(rest),
+            }),
             "nc" | "ncat" | "netcat" => self.nc_command(rest),
             "nmap" => self.nmap_command(rest),
             "apt" | "apt-get" | "dpkg" | "aptitude" => self.package_command(args),
@@ -2165,6 +2173,7 @@ mod tests {
             desk: Some(Arc::new(crate::desk::Desk::new("web01", Duration::ZERO))),
             loot: Some(Arc::new(crate::loot::Loot::new("web01", 0))),
             agents: None,
+            decoys: None,
         };
         (
             Shell::new_with_web_server(user, "web01", WebServer::Nginx).with_extras(extras),

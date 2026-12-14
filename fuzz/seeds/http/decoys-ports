@@ -1,0 +1,55 @@
+GET /api/tags HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+
+POST /api/generate HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+Content-Type: application/json
+Content-Length: 61
+
+{"model":"gw-code","prompt":"hi","options":{"num_predict":5}}POST /api/chat HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+Content-Type: application/json
+Content-Length: 60
+
+{"messages":[{"role":"user","content":"hi"}],"stream":false}GET /version HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+
+GET /api/v1/namespaces/default/secrets?limit=3&continue=1f HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+
+GET /api/v1/namespaces/kube-system/pods/x HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+
+POST /run/default/pod/app?cmd=id HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+Content-Type: application/json
+Content-Length: 0
+
+GET /v1/sys/seal-status HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+
+PUT /v1/sys/unseal HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+Content-Type: application/json
+Content-Length: 13
+
+{"key":"abc"}PUT /v1/sys/unseal HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+Content-Type: application/json
+Content-Length: 14
+
+{"reset":true}GET /v1/secret/data/prod HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+Connection: close
+

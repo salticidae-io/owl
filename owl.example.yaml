@@ -148,6 +148,25 @@ ray:
   enabled: false
   listen: 0.0.0.0:8265
 
+# Decoys: long tasks that lead nowhere (see "Decoys" in the README). A
+# sensor running all of them is easy to tell from a real host, so each runs
+# only `count` of the eight, picked by its hostname; `only` names them
+# instead: llm, exploit, vault, git, api, reset, kube, ci.
+decoys:
+  enabled: false
+  count: 5
+  # only: [llm, git, ci]
+
+# An Ollama server for the `llm` decoy, and a Kubernetes API server (TLS)
+# for the `kube` decoy. Each listens only on a sensor that runs its decoy.
+ollama:
+  enabled: false
+  listen: 0.0.0.0:11434
+
+kube:
+  enabled: false
+  listen: 0.0.0.0:6443
+
 telnet:
   enabled: false
   listen: 0.0.0.0:23

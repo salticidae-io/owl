@@ -72,7 +72,11 @@ const KEYRING_SOURCE: u8 = 15;
 /// passwords mailed round the internal network.
 pub const PORTAL_SOURCE: u8 = 3;
 pub const MAILBOX_SOURCE: u8 = 4;
-const OTHER_SOURCES: [&str; 2] = ["portal", "mailbox"];
+pub const GIT_SOURCE: u8 = 5;
+pub const LLM_SOURCE: u8 = 6;
+pub const VAULT_SOURCE: u8 = 7;
+pub const CLOUD_SOURCE: u8 = 8;
+const OTHER_SOURCES: [&str; 6] = ["portal", "mailbox", "git", "llm", "vault", "cloud"];
 /// Level from which a move must carry proof of work, when that is on.
 const WORK_FROM_LEVEL: u64 = 4;
 /// Leading zero bits asked for at that level, and the most ever asked for.
