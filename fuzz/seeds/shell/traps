@@ -1,0 +1,1 @@
+sudo -lsudo -ihunter2wrongchangectl request --reason "rotate the replication user"changectl status CHG-40001changectl reply CHG-40001 "because the window closes at six"apt-get install -y nmapkill -9 4121mailjournalctl -n 20su -toor

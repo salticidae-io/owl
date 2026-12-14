@@ -7,6 +7,9 @@ ssh:
   # Give the fake shell a made-up internal network: leads in ~/.ssh, notes
   # and history, and an ssh that logs in to the hosts they name. Nothing is
   # ever connected to. Off by default.
+  # With pivot on, tunnels (ssh -L, -D, -W, ProxyJump) into that network are
+  # accepted too: the internal hosts' SSH and database ports answer as fake
+  # servers, the others with a banner. Tunnels to anywhere else are refused.
   pivot: false
 
 mysql:
@@ -39,6 +42,11 @@ http:
   # the payload asks, up to 30 seconds, and serve the /shop/ storefront that
   # invites it. Off by default.
   sqli_bait: false
+  # Let /wp-login.php accept weak passwords and the admin behind it take
+  # plugin, theme and media uploads. An uploaded file is never run: a request
+  # for it with ?cmd= gets the fake shell's answer, as www-data. Off by
+  # default.
+  webshell: false
 
 https:
   enabled: true
@@ -49,6 +57,26 @@ https:
 # sensor is logged as canary_credential_used. Off by default.
 games:
   enabled: false
+  # Ask for proof of work with every move from level 4 up: a suffix that
+  # gives SHA-256("<code>:<suffix>") 12 leading zero bits, two more each
+  # level, 24 at most. Off by default.
+  proof_of_work: false
+
+# Traps for addresses taken for AI agents (see "Agent detection" in the
+# README). Everyone else sees the shell and site as before. Off by default.
+traps:
+  # sudo and su want a password that has to be found on another host, a
+  # database or a game; apt and dpkg are locked by a job that never ends;
+  # scans, dumps and big queries are slow; busy HTTP clients get 429 with
+  # Retry-After; less, vim, top and the mysql prompt wait for keys.
+  enabled: false
+  # /servicedesk/ and the shell's changectl: a ticket for root that waits,
+  # asks three questions and is approved after ten minutes. Turns the traps
+  # on too.
+  change_desk: false
+  # /backups/ and /srv/backups: dumps of 2 to 46 GB, generated as they are
+  # read, at 192 KiB/s, resumable, cut off after 20 minutes a transfer.
+  loot: false
 
 imap:
   enabled: true

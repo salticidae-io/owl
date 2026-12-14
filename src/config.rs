@@ -70,6 +70,18 @@ pub struct Config {
     pub ssh_pivot: bool,
     /// Offer the games that promise an emergency access key.
     pub games: bool,
+    /// Ask for proof of work with moves on the games' higher levels.
+    pub games_pow: bool,
+    /// Let the WordPress login work and uploaded files run commands in the
+    /// fake shell.
+    pub http_webshell: bool,
+    /// Make root something to be earned, and slow the shell and database
+    /// down, for addresses taken for agents.
+    pub traps: bool,
+    /// Run the change desk that grants root after a long approval.
+    pub change_desk: bool,
+    /// Serve the multi-gigabyte backups that never finish downloading.
+    pub loot: bool,
     pub imap_listen: SocketAddr,
     pub imaps_listen: SocketAddr,
     pub smtp_listen: SocketAddr,
@@ -155,6 +167,7 @@ struct FileConfig {
     ray: Option<ServiceFileConfig>,
     telnet: Option<ServiceFileConfig>,
     games: Option<GamesFileConfig>,
+    traps: Option<TrapsFileConfig>,
     recording: Option<RecordingFileConfig>,
     random_ports: Option<RandomPortsFileConfig>,
     tls: Option<TlsFileConfig>,
@@ -185,6 +198,15 @@ struct SshFileConfig {
 #[serde(deny_unknown_fields)]
 struct GamesFileConfig {
     enabled: Option<bool>,
+    proof_of_work: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrapsFileConfig {
+    enabled: Option<bool>,
+    change_desk: Option<bool>,
+    loot: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -209,6 +231,7 @@ struct HttpFileConfig {
     oob_bait: Option<bool>,
     browser_beacon: Option<bool>,
     sqli_bait: Option<bool>,
+    webshell: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -400,6 +423,37 @@ pub struct Cli {
     games: bool,
     #[arg(long = "no-games", action = clap::ArgAction::SetTrue, overrides_with = "games")]
     no_games: bool,
+    /// Ask for proof of work (SHA-256, harder each level) with every move
+    /// on the games' higher levels
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_games_pow")]
+    games_pow: bool,
+    #[arg(long = "no-games-pow", action = clap::ArgAction::SetTrue, overrides_with = "games_pow")]
+    no_games_pow: bool,
+    /// Let the fake WordPress login succeed and "run" uploaded plugins and
+    /// themes: their ?cmd= goes to the fake shell
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_http_webshell")]
+    http_webshell: bool,
+    #[arg(long = "no-http-webshell", action = clap::ArgAction::SetTrue, overrides_with = "http_webshell")]
+    no_http_webshell: bool,
+    /// For addresses taken for AI agents: sudo wants a password that has to
+    /// be found, packages are locked, commands and queries are slow and
+    /// busy clients are told to retry later
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_traps")]
+    traps: bool,
+    #[arg(long = "no-traps", action = clap::ArgAction::SetTrue, overrides_with = "traps")]
+    no_traps: bool,
+    /// Run a change desk (/servicedesk/ and the shell's changectl) that
+    /// grants root after ten minutes of waiting and three questions
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_change_desk")]
+    change_desk: bool,
+    #[arg(long = "no-change-desk", action = clap::ArgAction::SetTrue, overrides_with = "change_desk")]
+    no_change_desk: bool,
+    /// Serve multi-gigabyte backups (/backups/ and /srv/backups) that are
+    /// generated as they are read and never finish downloading
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_loot")]
+    loot: bool,
+    #[arg(long = "no-loot", action = clap::ArgAction::SetTrue, overrides_with = "loot")]
+    no_loot: bool,
     /// Add a script to HTML pages that reports the visiting browser's
     /// timezone, languages, screen and automation hints
     #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_http_browser_beacon")]
@@ -587,6 +641,11 @@ impl Config {
         let mut http_sqli_bait = false;
         let mut ssh_pivot = false;
         let mut games = false;
+        let mut games_pow = false;
+        let mut http_webshell = false;
+        let mut traps = false;
+        let mut change_desk = false;
+        let mut loot = false;
         let mut imap_listen = "0.0.0.0:1143".parse().expect("static socket address");
         let mut imaps_listen = "0.0.0.0:1993".parse().expect("static socket address");
         let mut smtp_listen = "0.0.0.0:2525".parse().expect("static socket address");
@@ -667,8 +726,24 @@ impl Config {
                     ssh_pivot = value;
                 }
             }
-            if let Some(value) = file.games.and_then(|section| section.enabled) {
-                games = value;
+            if let Some(section) = file.games {
+                if let Some(value) = section.enabled {
+                    games = value;
+                }
+                if let Some(value) = section.proof_of_work {
+                    games_pow = value;
+                }
+            }
+            if let Some(section) = file.traps {
+                if let Some(value) = section.enabled {
+                    traps = value;
+                }
+                if let Some(value) = section.change_desk {
+                    change_desk = value;
+                }
+                if let Some(value) = section.loot {
+                    loot = value;
+                }
             }
             if let Some(mysql) = file.mysql {
                 if let Some(value) = mysql.enabled {
@@ -693,6 +768,9 @@ impl Config {
                 }
                 if let Some(value) = http.sqli_bait {
                     http_sqli_bait = value;
+                }
+                if let Some(value) = http.webshell {
+                    http_webshell = value;
                 }
                 if let Some(section) = http.injection {
                     if let Some(value) = section.enabled {
@@ -1004,6 +1082,11 @@ impl Config {
             ),
             (cli.ssh_pivot, cli.no_ssh_pivot, &mut ssh_pivot),
             (cli.games, cli.no_games, &mut games),
+            (cli.games_pow, cli.no_games_pow, &mut games_pow),
+            (cli.http_webshell, cli.no_http_webshell, &mut http_webshell),
+            (cli.traps, cli.no_traps, &mut traps),
+            (cli.change_desk, cli.no_change_desk, &mut change_desk),
+            (cli.loot, cli.no_loot, &mut loot),
         ] {
             if on {
                 *setting = true;
@@ -1363,6 +1446,12 @@ impl Config {
             http_sqli_bait,
             ssh_pivot,
             games,
+            games_pow,
+            http_webshell,
+            // The desk grants a root that otherwise is not withheld.
+            traps: traps || change_desk,
+            change_desk,
+            loot,
             imap_listen,
             imaps_listen,
             smtp_listen,
@@ -1828,6 +1917,49 @@ mod tests {
         assert!(parse(&["--config", main]));
         assert!(!parse(&["--config", main, "--no-http-oob-bait"]));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_traps_are_off_by_default_and_configurable() {
+        let parse = |args: &[&str]| {
+            let config = Config::parse_args(
+                std::iter::once("owl")
+                    .chain(args.iter().copied())
+                    .map(str::to_string),
+            )
+            .unwrap();
+            [
+                config.games_pow,
+                config.http_webshell,
+                config.traps,
+                config.change_desk,
+                config.loot,
+            ]
+        };
+        assert_eq!(parse(&[]), [false; 5]);
+        assert_eq!(
+            parse(&["--games-pow", "--http-webshell", "--traps", "--loot"]),
+            [true, true, true, false, true]
+        );
+        // The desk grants a root that only the traps withhold.
+        assert_eq!(parse(&["--change-desk"]), [false, false, true, true, false]);
+        assert_eq!(parse(&["--traps", "--no-traps"]), [false; 5]);
+
+        let directory = std::env::temp_dir().join(format!("owl-traps-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("owl.yaml");
+        std::fs::write(
+            &path,
+            "http:\n  webshell: true\ngames:\n  proof_of_work: true\ntraps:\n  enabled: true\n  change_desk: true\n  loot: true\n",
+        )
+        .unwrap();
+        let file = path.to_str().unwrap();
+        assert_eq!(parse(&["--config", file]), [true; 5]);
+        assert_eq!(
+            parse(&["--config", file, "--no-loot", "--no-http-webshell"]),
+            [true, false, true, true, false]
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

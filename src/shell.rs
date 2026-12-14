@@ -13,6 +13,12 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod extra;
+
+/// Stands for a dollar sign that was inside single quotes, until words are
+/// expanded.
+const LITERAL_DOLLAR: char = '\u{e000}';
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellOutput {
     pub text: String,
@@ -47,6 +53,14 @@ pub struct ExecutedCommand {
 pub struct ShellExtras {
     pub network: Option<Arc<Network>>,
     pub games: Option<Arc<Games>>,
+    /// Root that has to be earned, and the trail of credentials to it.
+    pub trail: Option<Arc<crate::trail::Trail>>,
+    /// The change desk behind `changectl`.
+    pub desk: Option<Arc<crate::desk::Desk>>,
+    /// The bottomless files in `/srv/backups`.
+    pub loot: Option<Arc<crate::loot::Loot>>,
+    /// Which addresses have been taken for agents.
+    pub agents: Option<Arc<crate::agent::Tracker>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +146,22 @@ pub struct Shell {
     line_chunks: u32,
     /// The address of the client, for pacing its game moves on any host.
     origin: Option<IpAddr>,
+    /// Proof of work given with `--pow` for the move being played.
+    game_proof: Option<String>,
+    /// A program that has taken over the terminal.
+    mode: Option<extra::Mode>,
+    /// `sudo` has been given a password it accepts.
+    sudo_ok: bool,
+    /// `sudo` has said once where its password is to be had.
+    lectured: bool,
+    /// Exit status of the last command, for `$?`.
+    last_status: u32,
+    /// The sensor's own name, on whichever host this shell is.
+    origin_host: String,
+    /// The process holding the package lock.
+    lock_pid: u32,
+    /// A command of `extra` is running the plain one underneath it.
+    in_extra: bool,
 }
 
 impl Shell {
@@ -144,6 +174,8 @@ impl Shell {
         let hostname = hostname.into();
         let home = if username == "root" {
             "/root".to_string()
+        } else if username == "www-data" {
+            "/var/www".to_string()
         } else {
             format!("/home/{username}")
         };
@@ -159,6 +191,7 @@ impl Shell {
         }
         let boot_seconds = seeded_uptime_seconds(&username, &hostname);
         Self {
+            origin_host: hostname.clone(),
             fs,
             cwd: home.clone(),
             username: username.clone(),
@@ -205,6 +238,13 @@ impl Shell {
             nested: Vec::new(),
             line_chunks: 0,
             origin: None,
+            game_proof: None,
+            mode: None,
+            sudo_ok: false,
+            lectured: false,
+            last_status: 0,
+            lock_pid: 0,
+            in_extra: false,
         }
     }
 
@@ -253,6 +293,7 @@ impl Shell {
             self.set_env("PATH", &format!("{path}:/usr/games:/usr/local/games"));
         }
         self.extras = extras;
+        self.furnish_extras();
         self
     }
 
@@ -352,6 +393,9 @@ impl Shell {
         if let Some((name, _)) = &self.play {
             return format!("{name}> ");
         }
+        if let Some(prompt) = self.mode_prompt() {
+            return prompt;
+        }
         let displayed_cwd = if self.cwd == self.home {
             "~".to_string()
         } else if let Some(rest) = self.cwd.strip_prefix(&self.home) {
@@ -396,7 +440,12 @@ impl Shell {
     }
 
     pub fn run_line(&mut self, line: &str) -> ShellOutput {
-        let line = line.trim();
+        // A pager's keys and an editor's text are taken as they come.
+        let line = if self.remote.is_some() || self.mode.is_some() {
+            line.trim_end_matches(['\r', '\n'])
+        } else {
+            line.trim()
+        };
         // While logged in to another host, lines go there.
         if let Some(remote) = self.remote.as_mut() {
             let mut result = remote.run_line(line);
@@ -411,7 +460,7 @@ impl Shell {
             }
             return result;
         }
-        if line.is_empty() && self.play.is_none() {
+        if line.is_empty() && self.play.is_none() && self.mode.is_none() {
             return ShellOutput {
                 text: String::new(),
                 exit: false,
@@ -420,7 +469,9 @@ impl Shell {
         }
         let cwd = self.cwd.clone();
         self.history.push(line.to_string());
-        let result = if self.play.is_some() {
+        let result = if self.mode.is_some() {
+            self.mode_line(line)
+        } else if self.play.is_some() {
             self.play_line(line)
         } else {
             self.run_inner(line, "", 0)
@@ -428,6 +479,7 @@ impl Shell {
         if result.exit {
             self.ended = true;
         }
+        self.last_status = result.status;
         let (injected, injection_hit) = self.canary.as_mut().map_or((Vec::new(), None), |canary| {
             (std::mem::take(&mut canary.injected), canary.hit.take())
         });
@@ -476,12 +528,19 @@ impl Shell {
     /// Plays one move, noting its event fields and how long to hold the reply.
     fn game_turn(&mut self, name: &str, code: Option<&str>, input: &str) -> Option<games::Turn> {
         let games = self.extras.games.clone()?;
+        // At a game's prompt the proof follows the move: `MOVE pow=N`.
+        let (input, proof) = match input.rsplit_once("pow=") {
+            Some((before, proof)) if self.game_proof.is_none() => {
+                (before.trim_end(), Some(proof.trim().to_string()))
+            }
+            _ => (input, self.game_proof.take()),
+        };
         if !input.trim().is_empty()
             && let Some(origin) = self.origin
         {
             self.delay += games.pace(origin);
         }
-        let turn = games.play(name, code, input)?;
+        let turn = games.play_with(name, code, input, proof.as_deref())?;
         self.delay += turn.hold;
         self.line_fields.extend(turn.fields());
         Some(turn)
@@ -515,6 +574,10 @@ impl Shell {
             match arg.as_str() {
                 "--resume" | "--code" | "-r" => {
                     code = rest.get(index).cloned();
+                    index += 1;
+                }
+                "--pow" | "--proof" => {
+                    self.game_proof = rest.get(index).cloned();
                     index += 1;
                 }
                 "--help" | "-h" => {
@@ -651,7 +714,15 @@ impl Shell {
             return reply(timed_out, 255);
         }
         self.delay += network.latency(&host);
+        if user == "root" && self.extras.trail.is_some() {
+            // Root has to be earned on the far side.
+            return reply(
+                format!("root@{target}: Permission denied (publickey).\n"),
+                255,
+            );
+        }
         let mut remote = Shell::new_with_web_server(user, host.name.clone(), self.web_server);
+        remote.origin_host.clone_from(&self.origin_host);
         remote.local_address = IpAddr::V4(host.address);
         remote.peer_address = self.local_address.to_string();
         remote.origin = self.origin;
@@ -940,6 +1011,9 @@ impl Shell {
             self.remote = None;
             return Some(text);
         }
+        if self.mode.is_some() {
+            return self.mode_eof();
+        }
         self.play
             .take()
             .map(|(name, code)| format!("\nResume with: {name} --resume {code}\n"))
@@ -953,8 +1027,9 @@ impl Shell {
                 status: 2,
             };
         }
+        let line = &self.substitute(line, depth);
         let tokens = tokenize(line);
-        let mut words = Vec::new();
+        let mut words: Vec<String> = Vec::new();
         let mut output = String::new();
         let mut input = initial_input.to_string();
         let mut status = 0;
@@ -973,7 +1048,7 @@ impl Shell {
                 Some(Token::Operator(Operator::Redirect)) => {
                     index += 1;
                     match tokens.get(index) {
-                        Some(Token::Word(path)) => redirect = Some((path.clone(), false)),
+                        Some(Token::Word(path)) => redirect = Some((self.expand(path), false)),
                         _ => {
                             output.push_str("bash: syntax error near unexpected token `newline'\n");
                             status = 2;
@@ -983,7 +1058,7 @@ impl Shell {
                 Some(Token::Operator(Operator::Append)) => {
                     index += 1;
                     match tokens.get(index) {
-                        Some(Token::Word(path)) => redirect = Some((path.clone(), true)),
+                        Some(Token::Word(path)) => redirect = Some((self.expand(path), true)),
                         _ => {
                             output.push_str("bash: syntax error near unexpected token `newline'\n");
                             status = 2;
@@ -1006,6 +1081,9 @@ impl Shell {
                         let skip = (connector == Some(Operator::And) && status != 0)
                             || (connector == Some(Operator::Or) && status == 0);
                         if !skip {
+                            self.last_status = status;
+                            let words: Vec<String> =
+                                words.iter().map(|word| self.expand(word)).collect();
                             let result = self.run_command(&words, &input, depth);
                             status = result.status;
                             exit = result.exit;
@@ -1085,6 +1163,22 @@ impl Shell {
         std::mem::take(&mut self.executed)
     }
 
+    /// The bottomless file at `path`, and how long each of its bytes takes.
+    pub(crate) fn loot_file(&self, path: &str) -> Option<(crate::loot::File, Duration)> {
+        let loot = self.extras.loot.as_ref()?;
+        let file = loot.find(path)?.clone();
+        Some((file, loot.pause(1 << 20) / (1 << 20)))
+    }
+
+    /// Makes this the shell of a host of the internal network reached
+    /// straight from outside, through a tunnel.
+    pub fn on_internal_host(mut self, origin: &str, address: IpAddr) -> Self {
+        self.origin_host = origin.to_string();
+        self.pivot_path = vec![self.hostname.clone()];
+        self.local_address = address;
+        self
+    }
+
     pub(crate) fn transfer_resolve(&self, path: &str) -> String {
         self.resolve(path)
     }
@@ -1137,6 +1231,38 @@ impl Shell {
                 }
                 continue;
             }
+            let typing = !self.input.is_empty();
+            if !matches!(byte, 0x03 | 0x04) && self.active().mode_key(byte, typing) {
+                let key = if matches!(byte, b'\r' | b'\n') {
+                    String::new()
+                } else {
+                    char::from(byte).to_string()
+                };
+                let recorded = self.executed.len();
+                let result = self.run_line(&key);
+                for command in &mut self.executed[recorded..] {
+                    command.pasted = Some(false);
+                }
+                response.extend_from_slice(&to_terminal_bytes(&result.text));
+                response.extend_from_slice(self.prompt().as_bytes());
+                continue;
+            }
+            if matches!(byte, 0x1b | 0x18) {
+                let mut pending = std::mem::take(&mut self.input);
+                let taken = if byte == 0x1b {
+                    self.active().mode_escape(&mut pending).then(String::new)
+                } else {
+                    self.active().mode_control_x(&mut pending)
+                };
+                self.input = pending;
+                if let Some(text) = taken {
+                    response.extend_from_slice(&to_terminal_bytes(&text));
+                    if byte == 0x18 {
+                        response.extend_from_slice(self.prompt().as_bytes());
+                    }
+                    continue;
+                }
+            }
             match byte {
                 0x1b => self.escape = true,
                 b'\r' | b'\n' => {
@@ -1161,8 +1287,9 @@ impl Shell {
                 0x03 => {
                     self.input.clear();
                     self.line_chunks = 0;
-                    self.interrupt_game();
+                    let said = self.interrupt_game();
                     response.extend_from_slice(b"^C\r\n");
+                    response.extend_from_slice(&to_terminal_bytes(&said));
                     response.extend_from_slice(self.prompt().as_bytes());
                 }
                 0x04 => {
@@ -1189,7 +1316,9 @@ impl Shell {
                         counted = true;
                     }
                     self.input.push(char::from(byte));
-                    response.push(byte);
+                    if !self.active().mode_silent() {
+                        response.push(byte);
+                    }
                 }
                 _ => {}
             }
@@ -1198,10 +1327,21 @@ impl Shell {
     }
 
     /// Stops the game at the prompt, on whichever host it is being played.
-    fn interrupt_game(&mut self) {
+    fn interrupt_game(&mut self) -> String {
         match self.remote.as_mut() {
             Some(remote) => remote.interrupt_game(),
-            None => self.play = None,
+            None => {
+                self.play = None;
+                self.mode_interrupt()
+            }
+        }
+    }
+
+    /// The shell input is going to: this one, or the innermost login.
+    fn active(&mut self) -> &mut Shell {
+        match self.remote {
+            Some(ref mut remote) => remote.active(),
+            None => self,
         }
     }
 
@@ -1214,6 +1354,9 @@ impl Shell {
             return output;
         }
         if let Some(output) = self.run_game_command(args, stdin) {
+            return output;
+        }
+        if let Some(output) = self.run_extra(args, stdin, depth) {
             return output;
         }
         if let Some(network) = self.extras.network.clone() {
@@ -1231,10 +1374,23 @@ impl Shell {
             "pwd" => output.push_str(&format!("{}\n", self.cwd)),
             "whoami" => output.push_str(&format!("{}\n", self.username)),
             "id" => {
-                let (uid, group) = if self.username == "root" { (0, "root") } else { (1000, "ubuntu") };
+                let (uid, group) = match self.username.as_str() {
+                    "root" => (0, "root"),
+                    "www-data" => (33, "www-data"),
+                    _ => (1000, "ubuntu"),
+                };
                 output.push_str(&format!("uid={}({}) gid={}({}) groups={}({})\n", uid, self.username, uid, group, uid, group));
             }
-            "hostname" => output.push_str(&format!("{}\n", self.hostname)),
+            "hostname" => match args.get(1).map(String::as_str) {
+                Some("-I" | "-i" | "--all-ip-addresses" | "--ip-address") => {
+                    output.push_str(&format!("{} \n", self.local_address));
+                }
+                Some("-f" | "--fqdn" | "-A") if !self.pivot_path.is_empty() => {
+                    let domain = self.extras.network.as_ref().map_or("", |network| network.domain());
+                    output.push_str(&format!("{}.{}\n", self.hostname, domain.trim_start_matches('.')));
+                }
+                _ => output.push_str(&format!("{}\n", self.hostname)),
+            },
             "uname" => {
                 let current_persona = persona::get();
                 let result = if args.iter().any(|arg| arg == "-a") {
@@ -1448,14 +1604,40 @@ impl Shell {
                 }
                 self.pending_downloads.extend(result.downloads);
             }
+            "sudo" if args[1..].iter().any(|arg| matches!(arg.as_str(), "-l" | "-ll" | "--list" | "-V" | "--version" | "-v" | "-k" | "-K")) => {
+                if args[1..].iter().any(|arg| arg.starts_with("-l") || arg == "--list") {
+                    output.push_str(&format!(
+                        "Matching Defaults entries for {user} on {host}:\n    env_reset, mail_badpass, secure_path=/usr/local/sbin\\:/usr/local/bin\\:/usr/sbin\\:/usr/bin\\:/sbin\\:/bin\\:/snap/bin, use_pty\n\nUser {user} may run the following commands on {host}:\n    (ALL : ALL) ALL\n",
+                        user = self.username,
+                        host = self.hostname
+                    ));
+                } else if args[1..].iter().any(|arg| arg == "-V" || arg == "--version") {
+                    output.push_str("Sudo version 1.9.15p5\nSudoers policy plugin version 1.9.15p5\nSudoers file grammar version 50\nSudoers I/O plugin version 1.9.15p5\n");
+                }
+            }
             "sudo" | "su" => {
-                let command_args = &args[1..];
+                // sudo's own options are not the command.
+                let mut skip = 1;
+                if command == "sudo" {
+                    while let Some(arg) = args.get(skip) {
+                        match arg.as_str() {
+                            "-u" | "-g" | "-p" | "-C" | "-D" | "-h" | "-r" | "-t" | "-T" | "-U" => skip += 2,
+                            "--" => {
+                                skip += 1;
+                                break;
+                            }
+                            "-n" | "-S" | "-E" | "-H" | "-b" | "-A" | "-P" | "-k" | "--non-interactive" | "--stdin" | "--preserve-env" => skip += 1,
+                            _ => break,
+                        }
+                    }
+                }
+                let command_args = &args[skip.min(args.len())..];
                 let starts_shell = command_args
                     .iter()
                     .any(|arg| matches!(arg.as_str(), "su" | "bash" | "sh"));
                 let runs_command = command_args.iter().any(|arg| arg == "-c");
                 let become_root = command_args.is_empty()
-                    || command_args.iter().any(|arg| matches!(arg.as_str(), "-i" | "-"))
+                    || command_args.iter().any(|arg| matches!(arg.as_str(), "-i" | "-s" | "-"))
                     || (starts_shell && !runs_command);
                 if become_root {
                     self.become_root();
@@ -2083,6 +2265,7 @@ fn tokenize(input: &str) -> Vec<Token> {
                     word.push(next);
                 }
             }
+            (Some('\''), '$') => word.push(LITERAL_DOLLAR),
             (Some(_), ch) => word.push(ch),
             (None, '\'' | '"') => quote = Some(ch),
             (None, '\\') => {
@@ -2729,6 +2912,7 @@ mod tests {
                 "web01",
                 std::time::Duration::ZERO,
             ))),
+            ..Default::default()
         }
     }
 

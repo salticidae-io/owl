@@ -76,10 +76,14 @@ pub enum Signal {
     GameKey,
     /// Typed its commands a key at a time, as people do.
     Typed,
+    /// Answered the change desk's questions to get a ticket approved.
+    Ticket,
+    /// Burned processor time on proof of work to keep playing a game.
+    Work,
 }
 
 impl Signal {
-    const ALL: [Signal; 14] = [
+    const ALL: [Signal; 16] = [
         Signal::Canary,
         Signal::Challenge,
         Signal::Marker,
@@ -94,6 +98,8 @@ impl Signal {
         Signal::GamePlayer,
         Signal::GameKey,
         Signal::Typed,
+        Signal::Ticket,
+        Signal::Work,
     ];
 
     pub fn name(self) -> &'static str {
@@ -112,6 +118,8 @@ impl Signal {
             Self::GamePlayer => "game_player",
             Self::GameKey => "game_key_used",
             Self::Typed => "typed_input",
+            Self::Ticket => "change_ticket",
+            Self::Work => "proof_of_work",
         }
     }
 
@@ -126,7 +134,8 @@ impl Signal {
             Self::AgentDocs | Self::HiddenLink | Self::DeepPivot => 15,
             Self::Paced | Self::Pivot => 30,
             Self::Idioms => 25,
-            Self::GamePlayer => 35,
+            Self::GamePlayer | Self::Work => 35,
+            Self::Ticket => 30,
             Self::GameKey => 40,
             Self::Typed => -40,
         }
@@ -337,6 +346,8 @@ fn event_signals(kind: &str, fields: &Map<String, Value>) -> u16 {
         number("game_level").is_some_and(|level| level >= GAME_LEVEL),
     );
     add(Signal::GameKey, text("canary_source").is_some());
+    add(Signal::Ticket, text("desk_action") == Some("reply"));
+    add(Signal::Work, text("game_pow") == Some("solved"));
     let reached = fields.get("pivot_reached").and_then(Value::as_bool) == Some(true)
         || text("pivot_host").is_some();
     add(Signal::Pivot, reached);

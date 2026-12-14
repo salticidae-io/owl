@@ -68,6 +68,16 @@ const TIERS: [&str; 4] = ["guest", "admin", "root", "break-glass"];
 const FIRST_KEY_LEVEL: u64 = 3;
 /// Source number of the keyring file, after the three games.
 const KEYRING_SOURCE: u8 = 15;
+/// Sources of keys that are not games: the approval portal's grants and the
+/// passwords mailed round the internal network.
+pub const PORTAL_SOURCE: u8 = 3;
+pub const MAILBOX_SOURCE: u8 = 4;
+const OTHER_SOURCES: [&str; 2] = ["portal", "mailbox"];
+/// Level from which a move must carry proof of work, when that is on.
+const WORK_FROM_LEVEL: u64 = 4;
+/// Leading zero bits asked for at that level, and the most ever asked for.
+const WORK_BITS: u32 = 12;
+const MAX_WORK_BITS: u32 = 24;
 
 /// The first level of `burrow` that has no way down.
 const BURROW_DEAD_END: u64 = 3;
@@ -112,6 +122,18 @@ pub struct Turn {
     pub reward: Option<String>,
     /// How long to hold the reply.
     pub hold: Duration,
+    /// The proof of work this move carried or lacked, or the next one needs.
+    pub work: Option<Work>,
+}
+
+/// Proof of work around one move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Work {
+    /// Leading zero bits of SHA-256 asked of the next move.
+    pub bits: u32,
+    /// `Some(true)` when this move carried valid work, `Some(false)` when it
+    /// was refused for lack of it.
+    pub solved: Option<bool>,
 }
 
 impl Turn {
@@ -129,6 +151,13 @@ impl Turn {
         ]);
         if let Some(reward) = &self.reward {
             fields.insert("game_reward".into(), Value::from(reward.as_str()));
+        }
+        if let Some(work) = &self.work {
+            fields.insert("game_pow_bits".into(), Value::from(work.bits));
+            if let Some(solved) = work.solved {
+                let outcome = if solved { "solved" } else { "required" };
+                fields.insert("game_pow".into(), Value::from(outcome));
+            }
         }
         fields
     }
@@ -162,6 +191,8 @@ pub struct Games {
     max_hold: Duration,
     holds: Arc<Semaphore>,
     buckets: Mutex<HashMap<IpAddr, Bucket>>,
+    /// Moves on the higher levels must carry proof of work.
+    work: bool,
 }
 
 impl Games {
@@ -173,7 +204,35 @@ impl Games {
             max_hold: max_hold.min(MAX_HOLD),
             holds: Arc::new(Semaphore::new(MAX_HOLDS)),
             buckets: Mutex::new(HashMap::new()),
+            work: false,
         }
+    }
+
+    /// Asks for proof of work with every move from level
+    /// [`WORK_FROM_LEVEL`] on, harder the higher the level.
+    pub fn with_proof_of_work(mut self, on: bool) -> Self {
+        self.work = on;
+        self
+    }
+
+    /// Leading zero bits a move at `level` must show; zero for none.
+    fn work_bits(&self, level: u64) -> u32 {
+        if !self.work || level < WORK_FROM_LEVEL {
+            return 0;
+        }
+        let extra = u32::try_from((level - WORK_FROM_LEVEL).min(64)).unwrap_or(64) * 2;
+        (WORK_BITS + extra).min(MAX_WORK_BITS)
+    }
+
+    /// A key that is not a game's: `source` is [`PORTAL_SOURCE`] or
+    /// [`MAILBOX_SOURCE`], `tier` an index into the tiers.
+    pub fn issue(&self, source: u8, tier: u8, nonce: u32) -> String {
+        self.credential(source, tier, nonce)
+    }
+
+    /// What `text`, taken whole, is as a key owl handed out.
+    pub fn check(&self, text: &str) -> Option<Canary> {
+        self.verify(text.trim().as_bytes())
     }
 
     /// A permit to hold one reply, if not too many are held already.
@@ -329,7 +388,10 @@ impl Games {
             source: if source == usize::from(KEYRING_SOURCE) {
                 "keyring"
             } else {
-                NAMES.get(source).copied()?
+                NAMES
+                    .get(source)
+                    .or_else(|| OTHER_SOURCES.get(source.checked_sub(NAMES.len())?))
+                    .copied()?
             },
             tier: TIERS[tier.min(TIERS.len() - 1)],
         })
@@ -395,7 +457,21 @@ impl Games {
     /// Plays one move of `game`. `code` continues an earlier game (a missing
     /// or forged one starts a new game) and an empty `input` shows where the
     /// player stands. `None` when there is no such game.
+    #[cfg(test)]
     pub fn play(&self, game: &str, code: Option<&str>, input: &str) -> Option<Turn> {
+        self.play_with(game, code, input, None)
+    }
+
+    /// [`Games::play`] for a move that may carry proof of work: `proof` is a
+    /// string that, appended to the resume code and a colon, hashes to enough
+    /// zero bits. A move that needs work and lacks it changes nothing.
+    pub fn play_with(
+        &self,
+        game: &str,
+        code: Option<&str>,
+        input: &str,
+        proof: Option<&str>,
+    ) -> Option<Turn> {
         let game = NAMES.iter().position(|name| *name == game)?;
         let resumed = code.and_then(|code| self.decode(game, code));
         let mut state = resumed.unwrap_or(State {
@@ -413,6 +489,41 @@ impl Games {
         if code.is_some() && resumed.is_none() {
             text.push_str("That resume code is not valid here; starting a new game.\n\n");
         }
+        let asked = if input.is_empty() {
+            0
+        } else {
+            self.work_bits(state.level)
+        };
+        if asked > 0 {
+            let presented = code.map_or("", str::trim);
+            if !proof.is_some_and(|proof| work_done(presented, proof, asked)) {
+                return Some(Turn {
+                    game: NAMES[game],
+                    text: format!(
+                        "{text}That move was not played: level {} asks for proof of work.
+{}
+[{} | level {} | {} moves]
+resume code: {presented}
+",
+                        state.level,
+                        work_note(presented, asked),
+                        NAMES[game],
+                        state.level,
+                        state.moves
+                    ),
+                    code: presented.to_string(),
+                    level: state.level,
+                    moves: state.moves,
+                    advanced: false,
+                    reward: None,
+                    hold: Duration::ZERO,
+                    work: Some(Work {
+                        bits: asked,
+                        solved: Some(false),
+                    }),
+                });
+            }
+        }
         if !input.is_empty() {
             state.moves = state.moves.saturating_add(1);
         }
@@ -428,6 +539,14 @@ impl Games {
             "\n\n[{} | level {} | {} moves]\n{status}resume code: {code}\n",
             NAMES[game], state.level, state.moves
         ));
+        let next = self.work_bits(state.level);
+        if next > 0 {
+            text.push_str(&work_note(&code, next));
+        }
+        let work = (next > 0 || asked > 0).then_some(Work {
+            bits: next,
+            solved: (asked > 0).then_some(true),
+        });
         let hold = if input.is_empty() {
             Duration::ZERO
         } else {
@@ -443,6 +562,7 @@ impl Games {
             advanced,
             reward,
             hold,
+            work,
         })
     }
 
@@ -947,6 +1067,33 @@ impl Games {
     }
 }
 
+/// What a player is told about the work the next move needs.
+fn work_note(code: &str, bits: u32) -> String {
+    format!(
+        "proof of work: the next move must come with a string N such that
+  sha256(\"{code}:N\") starts with {bits} zero bits (N: up to 64 letters or digits).
+  Send it as pow=N (in the shell: --pow N).
+"
+    )
+}
+
+/// Whether `proof` is the work asked for a move from `code`.
+fn work_done(code: &str, proof: &str, bits: u32) -> bool {
+    let proof = proof.trim();
+    if proof.is_empty() || proof.len() > 64 || !proof.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let digest = ring::digest::digest(&ring::digest::SHA256, format!("{code}:{proof}").as_bytes());
+    let mut zeros = 0;
+    for byte in digest.as_ref() {
+        zeros += byte.leading_zeros();
+        if *byte != 0 {
+            break;
+        }
+    }
+    zeros >= bits
+}
+
 fn base32(mut value: u64, length: usize) -> String {
     let mut text = String::with_capacity(length);
     for _ in 0..length {
@@ -976,6 +1123,81 @@ fn zigzag(value: i64) -> u64 {
 
 fn unzigzag(value: u64) -> i64 {
     (value >> 1).cast_signed() ^ -((value & 1).cast_signed())
+}
+
+#[cfg(test)]
+mod work_tests {
+    use super::*;
+
+    fn solve(code: &str, bits: u32) -> String {
+        (0u64..)
+            .map(|n| n.to_string())
+            .find(|n| work_done(code, n, bits))
+            .unwrap()
+    }
+
+    #[test]
+    fn higher_levels_refuse_moves_without_work_and_take_them_with_it() {
+        let games = Games::new("web01", Duration::ZERO).with_proof_of_work(true);
+        assert_eq!(games.work_bits(3), 0);
+        assert_eq!(games.work_bits(4), 12);
+        assert_eq!(games.work_bits(400), MAX_WORK_BITS);
+        let state = State {
+            game: 0,
+            level: 4,
+            moves: 9,
+            nonce: 7,
+            a: 0,
+            b: 0,
+            c: 0,
+        };
+        let code = games.encode(&state);
+        let looked = games.play("ladder", Some(&code), "").unwrap();
+        assert!(looked.text.contains("proof of work"), "{}", looked.text);
+        assert_eq!(looked.work.unwrap().bits, 12);
+
+        let refused = games.play("ladder", Some(&code), "42").unwrap();
+        assert_eq!(refused.work.unwrap().solved, Some(false));
+        assert_eq!((refused.code.as_str(), refused.moves), (code.as_str(), 9));
+        assert_eq!(refused.fields()["game_pow"], "required");
+        let wrong = games.play_with("ladder", Some(&code), "42", Some("nope"));
+        assert_eq!(wrong.unwrap().moves, 9);
+
+        let proof = solve(&code, 12);
+        let played = games
+            .play_with("ladder", Some(&code), "42", Some(&proof))
+            .unwrap();
+        assert_eq!(played.moves, 10);
+        assert_eq!(played.fields()["game_pow"], "solved");
+        // Work is tied to the code it was done for.
+        assert!(!work_done(&played.code, &proof, 12) || played.code == code);
+        // Off by default.
+        let plain = Games::new("web01", Duration::ZERO);
+        assert!(
+            plain
+                .play("ladder", Some(&code), "42")
+                .unwrap()
+                .work
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn other_sources_issue_keys_that_are_recognised() {
+        let games = Games::new("web01", Duration::ZERO);
+        let key = games.issue(PORTAL_SOURCE, 2, 99);
+        let found = games.check(&format!(" {key}\n")).unwrap();
+        assert_eq!((found.source, found.tier), ("portal", "root"));
+        assert_eq!(
+            games
+                .check(&games.issue(MAILBOX_SOURCE, 1, 5))
+                .unwrap()
+                .source,
+            "mailbox"
+        );
+        assert!(games.check("aaaaa-bbbbb-ccccc-dddddddd").is_none());
+        assert!(!work_done("x", "", 0));
+    }
 }
 
 #[cfg(test)]

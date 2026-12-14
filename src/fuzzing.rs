@@ -82,6 +82,8 @@ where
 /// HTTP/1.x on both the nginx and Apache personas.
 pub fn http(data: &[u8]) {
     for persona in [WebServer::Nginx, WebServer::Apache] {
+        let keys =
+            Arc::new(crate::games::Games::new(HOSTNAME, Duration::ZERO).with_proof_of_work(true));
         let settings = WebSettings {
             persona,
             events: events(),
@@ -98,7 +100,16 @@ pub fn http(data: &[u8]) {
             browser_beacon: true,
             // No waiting: a held response would look like a hang.
             sqli: Some(Arc::new(crate::sqli::Bait::new(HOSTNAME, Duration::ZERO))),
-            games: Some(Arc::new(crate::games::Games::new(HOSTNAME, Duration::ZERO))),
+            games: Some(keys.clone()),
+            keys: Some(keys.clone()),
+            webshell: Some(Arc::new(crate::web::Webshell::new(
+                HOSTNAME,
+                shell_extras(),
+            ))),
+            desk: Some(Arc::new(crate::desk::Desk::new(HOSTNAME, Duration::ZERO))),
+            trail: Some(Arc::new(crate::trail::Trail::new(HOSTNAME, keys))),
+            loot: Some(Arc::new(crate::loot::Loot::new(HOSTNAME, 0))),
+            limiter: Some(Arc::default()),
         };
         let mut tarpit = settings.clone();
         tarpit.events = events().with_policy(tarpit_policy().clone());
@@ -141,6 +152,20 @@ fn tarpit_policy() -> &'static crate::central::Policy {
     })
 }
 
+/// Every optional part of the shell, with nothing that waits.
+fn shell_extras() -> crate::shell::ShellExtras {
+    let keys =
+        Arc::new(crate::games::Games::new(HOSTNAME, Duration::ZERO).with_proof_of_work(true));
+    crate::shell::ShellExtras {
+        network: Some(Arc::new(crate::pivot::Network::new(HOSTNAME))),
+        games: Some(keys.clone()),
+        trail: Some(Arc::new(crate::trail::Trail::new(HOSTNAME, keys))),
+        desk: Some(Arc::new(crate::desk::Desk::new(HOSTNAME, Duration::ZERO))),
+        loot: Some(Arc::new(crate::loot::Loot::new(HOSTNAME, 0))),
+        agents: None,
+    }
+}
+
 /// The MariaDB wire protocol: handshake response, auth switch, then commands
 /// (COM_QUERY into the fake SQL engine, COM_INIT_DB, COM_FIELD_LIST, ...).
 pub fn mysql(data: &[u8]) {
@@ -152,6 +177,7 @@ pub fn mysql(data: &[u8]) {
             HOSTNAME.into(),
             3306,
             Arc::new(Mutex::new(HashMap::new())),
+            Arc::default(),
         )
     });
 }
@@ -182,10 +208,7 @@ pub fn shell(data: &[u8]) {
         &crate::injection::InjectionConfig::for_tests(),
         &[0, 0],
     ));
-    let extras = crate::shell::ShellExtras {
-        network: Some(Arc::new(crate::pivot::Network::new(HOSTNAME))),
-        games: Some(Arc::new(crate::games::Games::new(HOSTNAME, Duration::ZERO))),
-    };
+    let extras = shell_extras();
     let mut shell = Shell::new_with_web_server("root", HOSTNAME, WebServer::Nginx)
         .with_extras(extras.clone())
         .with_injection(injector, peer());

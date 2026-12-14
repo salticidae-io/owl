@@ -319,6 +319,11 @@ impl FakeFs {
         self.entries.get(path)
     }
 
+    /// Every path there is, in order.
+    pub fn paths(&self) -> impl Iterator<Item = &String> {
+        self.entries.keys()
+    }
+
     pub fn read(&self, path: &str) -> Option<&str> {
         match self.entries.get(path) {
             Some(Entry::File(contents)) => Some(contents),

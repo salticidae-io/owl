@@ -107,6 +107,11 @@ impl EventLogger {
         &self.agents
     }
 
+    /// The same tracker, to keep.
+    pub fn agents_handle(&self) -> Arc<crate::agent::Tracker> {
+        self.agents.clone()
+    }
+
     /// Whether a datagram from `peer` is handled (central policy blocks and
     /// tarpits drop them).
     pub fn admits_datagram(&self, peer: SocketAddr) -> bool {

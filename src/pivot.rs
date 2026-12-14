@@ -64,7 +64,6 @@ impl Network {
         }
     }
 
-    #[cfg(test)]
     pub fn domain(&self) -> &str {
         self.domain
     }
@@ -112,6 +111,83 @@ impl Network {
             }
         }
         hosts
+    }
+
+    /// The TCP ports `host` answers on, lowest first: SSH and whatever its
+    /// role runs.
+    pub fn open_ports(&self, host: &Host) -> Vec<u16> {
+        let role = host.name.trim_end_matches(|c: char| c.is_ascii_digit());
+        let extra: &[u16] = match role {
+            "db" => &[3306],
+            "cache" => &[6379],
+            "app" | "ci" | "build" => &[8080],
+            "web" | "pay" | "git" => &[80, 443],
+            "backup" => &[873],
+            "mon" => &[3000, 9090],
+            "vault" => &[8200],
+            "mq" => &[5672, 15672],
+            "ldap" => &[389, 636],
+            "stor" => &[2049],
+            "log" => &[9200],
+            "mail" => &[25, 143],
+            "dns" => &[53],
+            "kube" => &[6443, 10250],
+            "etl" => &[5432],
+            _ => &[],
+        };
+        let mut ports = vec![22];
+        ports.extend_from_slice(extra);
+        ports
+    }
+
+    /// What the service on an open port of `host` says to a new connection
+    /// before being spoken to; empty for those that wait.
+    pub fn banner(&self, host: &Host, port: u16) -> String {
+        let name = format!("{}.{}", host.name, self.domain);
+        match port {
+            22 => "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5\r\n".to_string(),
+            25 => format!("220 {name} ESMTP Postfix (Ubuntu)\r\n"),
+            143 => "* OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE LITERAL+ STARTTLS AUTH=PLAIN] Dovecot (Ubuntu) ready.\r\n".to_string(),
+            873 => "@RSYNCD: 31.0 sha512 sha256 sha1 md5 md4\n".to_string(),
+            _ => String::new(),
+        }
+    }
+
+    /// What that service answers to the first thing a client sends.
+    pub fn reply(&self, host: &Host, port: u16, input: &[u8]) -> String {
+        let http = input.starts_with(b"GET ")
+            || input.starts_with(b"POST ")
+            || input.starts_with(b"HEAD ")
+            || input.starts_with(b"OPTIONS ");
+        match port {
+            80 | 443 | 3000 | 8080 | 8200 | 9090 | 9200 | 15672 | 6443 | 10250 if http => format!(
+                "HTTP/1.1 401 Unauthorized\r\nServer: nginx\r\nWWW-Authenticate: Basic realm=\"{}\"\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nUnauthorized\n",
+                host.name
+            ),
+            80 | 3000 | 8080 | 8200 | 9090 | 9200 | 15672 => {
+                "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                    .to_string()
+            }
+            6379 => "-NOAUTH Authentication required.\r\n".to_string(),
+            25 => "530 5.7.0 Must issue a STARTTLS command first\r\n".to_string(),
+            143 => "* BAD Error in IMAP command received by server.\r\n".to_string(),
+            873 => "@ERROR: auth failed on module backups\n".to_string(),
+            22 => "Invalid SSH identification string.\r\n".to_string(),
+            _ => String::new(),
+        }
+    }
+
+    /// The addresses of a `/24` the network uses that have hosts on them,
+    /// when `target` is one written as `10.x.y.0/24` or `10.x.y.*`.
+    pub fn subnet(&self, target: &str) -> Option<Vec<Host>> {
+        let base = target
+            .strip_suffix(".0/24")
+            .or_else(|| target.strip_suffix(".*"))?;
+        let probe = self.resolve(&format!("{base}.11"))?;
+        let role = ROLES
+            .iter()
+            .position(|role| probe.name.starts_with(role) && probe.name.len() == role.len() + 2)?;
+        Some((1..=99).map(|number| self.host(role, number)).collect())
     }
 
     /// How long a login to `host` takes to come up.

@@ -21,6 +21,10 @@ pub(crate) struct SftpSession {
     handles: HashMap<String, Handle>,
     next_handle: u32,
     uploads: Vec<Upload>,
+    /// How long the reads since the last call should seem to have taken.
+    delay: std::time::Duration,
+    /// Bottomless files opened since the last call.
+    loot_opened: Vec<String>,
 }
 
 enum Handle {
@@ -32,7 +36,14 @@ enum Handle {
     },
     Directory {
         entries: Vec<(String, Entry)>,
+        /// What each entry says it weighs.
+        sizes: Vec<u64>,
         cursor: usize,
+    },
+    /// A file whose bytes are made up as they are read.
+    Loot {
+        file: crate::loot::File,
+        pause_per_byte: std::time::Duration,
     },
 }
 
@@ -64,6 +75,16 @@ impl SftpSession {
             output.extend_from_slice(&self.handle_packet(&packet, shell)?);
         }
         Ok(output)
+    }
+
+    /// How long to hold the last response back: bottomless files come at
+    /// the hoard's pace.
+    pub fn take_delay(&mut self) -> std::time::Duration {
+        std::mem::take(&mut self.delay)
+    }
+
+    pub fn take_loot_opened(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.loot_opened)
     }
 
     pub fn take_uploads(&mut self) -> Vec<Upload> {
@@ -117,6 +138,18 @@ impl SftpSession {
         let existing = shell.transfer_entry(&path);
         let create = flags & 0x08 != 0;
         let writable = flags & 0x02 != 0;
+        if !writable && let Some((file, pause)) = shell.loot_file(&path) {
+            let handle = self.new_handle();
+            self.loot_opened.push(path);
+            self.handles.insert(
+                handle.clone(),
+                Handle::Loot {
+                    file,
+                    pause_per_byte: pause,
+                },
+            );
+            return handle_response(request, &handle);
+        }
         if existing.is_none() && !create {
             return status(request, 2, "no such file");
         }
@@ -185,6 +218,21 @@ impl SftpSession {
         let length = usize::try_from(get_u32(packet, cursor)?)
             .map_err(|_| invalid("read length too large"))?
             .min(64 * 1024);
+        if let Some(Handle::Loot {
+            file,
+            pause_per_byte,
+        }) = self.handles.get(&handle)
+        {
+            let bytes = file.read(offset as u64, length);
+            if bytes.is_empty() {
+                return status(request, 1, "end of file");
+            }
+            self.delay += *pause_per_byte * u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+            let mut response = vec![103];
+            put_u32(&mut response, request);
+            put_string(&mut response, &bytes);
+            return frame(response);
+        }
         let Some(Handle::File { data, .. }) = self.handles.get(&handle) else {
             return status(request, 9, "invalid file handle");
         };
@@ -230,18 +278,22 @@ impl SftpSession {
         shell: &Shell,
     ) -> io::Result<Vec<u8>> {
         let path = shell.transfer_resolve(&get_text(packet, cursor)?);
-        if shell.transfer_entry(&path).is_none() {
+        let Some(entry) = shell.transfer_entry(&path) else {
             return status(request, 2, "no such file");
-        }
-        attrs_response(request)
+        };
+        let mut response = vec![105];
+        put_u32(&mut response, request);
+        put_attrs(&mut response, &entry, entry_size(shell, &path, &entry));
+        frame(response)
     }
 
     fn fstat(&self, request: u32, packet: &[u8], cursor: &mut usize) -> io::Result<Vec<u8>> {
         let handle = get_text(packet, cursor)?;
-        if !self.handles.contains_key(&handle) {
-            return status(request, 9, "invalid handle");
+        match self.handles.get(&handle) {
+            None => status(request, 9, "invalid handle"),
+            Some(Handle::Loot { file, .. }) => size_response(request, file.size),
+            Some(_) => attrs_response(request),
         }
-        attrs_response(request)
     }
 
     fn opendir(
@@ -255,15 +307,33 @@ impl SftpSession {
         let Some(entries) = shell.transfer_list(&path) else {
             return status(request, 2, "no such directory");
         };
+        let sizes = entries
+            .iter()
+            .map(|(name, entry)| {
+                let child = format!("{}/{name}", path.trim_end_matches('/'));
+                entry_size(shell, &child, entry)
+            })
+            .collect();
         let handle = self.new_handle();
-        self.handles
-            .insert(handle.clone(), Handle::Directory { entries, cursor: 0 });
+        self.handles.insert(
+            handle.clone(),
+            Handle::Directory {
+                entries,
+                sizes,
+                cursor: 0,
+            },
+        );
         handle_response(request, &handle)
     }
 
     fn readdir(&mut self, request: u32, packet: &[u8], cursor: &mut usize) -> io::Result<Vec<u8>> {
         let handle = get_text(packet, cursor)?;
-        let Some(Handle::Directory { entries, cursor }) = self.handles.get_mut(&handle) else {
+        let Some(Handle::Directory {
+            entries,
+            sizes,
+            cursor,
+        }) = self.handles.get_mut(&handle)
+        else {
             return status(request, 9, "invalid directory handle");
         };
         if *cursor >= entries.len() {
@@ -277,10 +347,19 @@ impl SftpSession {
             &mut response,
             u32::try_from(batch.len()).map_err(|_| invalid("too many entries"))?,
         );
-        for (name, entry) in batch {
+        for ((name, entry), size) in batch.iter().zip(&sizes[*cursor..batch_end]) {
+            let (kind, mode) = if matches!(entry, Entry::Directory) {
+                ('d', "rwxr-xr-x")
+            } else {
+                ('-', "rw-r--r--")
+            };
             put_string(&mut response, name.as_bytes());
-            put_string(&mut response, name.as_bytes());
-            put_attrs(&mut response, entry);
+            put_string(
+                &mut response,
+                format!("{kind}{mode}    1 root     root     {size:>12} Dec  6 03:14 {name}")
+                    .as_bytes(),
+            );
+            put_attrs(&mut response, entry, *size);
         }
         *cursor = batch_end;
         frame(response)
@@ -456,9 +535,30 @@ fn attrs_response(request: u32) -> io::Result<Vec<u8>> {
     frame(response)
 }
 
-fn put_attrs(response: &mut Vec<u8>, entry: &Entry) {
-    let flags = 0x04;
-    put_u32(response, flags);
+/// Attributes that give a size, for the files that have one worth telling.
+fn size_response(request: u32, size: u64) -> io::Result<Vec<u8>> {
+    let mut response = vec![105];
+    put_u32(&mut response, request);
+    put_u32(&mut response, 0x01 | 0x04);
+    response.extend_from_slice(&size.to_be_bytes());
+    put_u32(&mut response, 0o100640);
+    frame(response)
+}
+
+/// What the entry at `path` says it weighs.
+fn entry_size(shell: &Shell, path: &str, entry: &Entry) -> u64 {
+    match entry {
+        Entry::Directory => 4096,
+        Entry::Symlink(target) => target.len() as u64,
+        Entry::File(contents) => shell
+            .loot_file(path)
+            .map_or(contents.len() as u64, |(file, _)| file.size),
+    }
+}
+
+fn put_attrs(response: &mut Vec<u8>, entry: &Entry, size: u64) {
+    put_u32(response, 0x01 | 0x04);
+    response.extend_from_slice(&size.to_be_bytes());
     put_u32(
         response,
         if matches!(entry, Entry::Directory) {
