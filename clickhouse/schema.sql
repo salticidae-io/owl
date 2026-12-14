@@ -531,7 +531,7 @@ SELECT
     min(timestamp) AS first_seen,
     max(timestamp) AS last_seen
 FROM owl.events
-WHERE agent_score IS NOT NULL
+WHERE events.agent_score IS NOT NULL
     OR sqli_technique != ''
     OR pivot_host != ''
     OR pivot_target != ''
