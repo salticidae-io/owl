@@ -1109,13 +1109,35 @@ sudo systemctl enable --now owl
 ### Deploying with Ansible
 
 The playbook in [`ansible/`](ansible/) deploys the latest GitHub release by
-default, or a specific `X.Y.Z` version. It supports Ubuntu Noble and Resolute
-on `amd64` and `arm64`, checks the release asset's SHA-256 digest, and upgrades
-one host at a time. It keeps `/etc/default/owl` unchanged unless `owl_args` is
-set for a host. Set `owl_args` to the **complete** `OWL_ARGS` string: it
-replaces the existing value, so copy the host's current arguments before
-adding options. When set, the file is backed up before it is changed. The
-example inventory shows a per-host `owl_args` configuration.
+default, or a specific `X.Y.Z` version. The default `owl_install_mode: system`
+supports Ubuntu Noble and Resolute on `amd64` and `arm64`, checks the release
+asset's SHA-256 digest, and upgrades one host at a time. System mode uses sudo
+and keeps `/etc/default/owl` unchanged unless `owl_args` is set for a host.
+Set `owl_args` to the **complete** `OWL_ARGS` string: it replaces the existing
+value, so copy the host's current arguments before adding options. When set,
+the configuration file is backed up before it is changed.
+
+For a login account without sudo, set `owl_install_mode: user` for that host
+(or pass `-e owl_install_mode=user`). This extracts the release `.deb` without
+installing it, places the executable at `~/.local/bin/owl`, stores state under
+`~/.local/state/owl`, and runs `owl` as a systemd **user** service. User mode
+supports Linux `amd64`/`arm64` hosts; it needs `dpkg-deb`, systemd user-service
+support, and the `owl_package_codename` variable (`noble` or `resolute`) when
+the target's release name is different. A local package can still be supplied
+with `owl_deb_local_path`.
+
+User mode cannot bind privileged ports, so every listener in `owl_args` must
+use a port above 1024; do not use `--chroot` or `--user`, which require
+privileges. If no `owl_args` is given, the playbook creates a user-mode default
+configuration with state paths under `~/.local/state/owl`; an existing
+`~/.config/owl/owl.env` is preserved. If `owl_args` is supplied, it replaces
+that environment file and a backup is made. The playbook tries to enable
+`loginctl` linger so the service survives logout; without it, the service may
+stop after the last session ends. Set `owl_user_require_linger: true` to make
+failure to enable linger fatal. Some hosts don't let regular users read their
+own journal; there, the warning check is reported as unavailable and skipped
+(or fails when `owl_fail_on_warnings` is set). The example inventory shows both
+deployment modes.
 
 Install `ansible-core`, copy and edit the example inventory, and run a check
 before deploying:
@@ -1136,7 +1158,10 @@ The playbook defaults to `serial: 1`; host-key checking is enabled in
 package from the controller instead of downloading the release asset.
 `owl_force_reinstall` reinstalls an already-matching version, and
 `owl_fail_on_warnings` makes warning-or-higher journal entries during the run
-fatal (they are reported but non-fatal by default).
+fatal (they are reported but non-fatal by default). For user mode,
+`owl_package_codename` selects the Noble or Resolute package for an otherwise
+unsupported Linux release, and `owl_user_require_linger` controls whether
+linger must be enabled.
 
 The service starts as root to bind listeners and open its files, then drops to
 the system's `nobody` account by default. The package creates `/var/lib/owl` for

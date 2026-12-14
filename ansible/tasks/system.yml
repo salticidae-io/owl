@@ -1,0 +1,206 @@
+---
+- name: Validate the host operating system and architecture
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.distribution == 'Ubuntu'
+      - ansible_facts.distribution_release in ['noble', 'resolute']
+      - ansible_facts.architecture in ['x86_64', 'aarch64']
+    fail_msg: >-
+      Unsupported target {{ inventory_hostname }}: owl packages are available only for
+      Ubuntu Noble/Resolute on amd64/arm64 (detected {{ ansible_facts.distribution }}
+      {{ ansible_facts.distribution_release }} {{ ansible_facts.architecture }}).
+
+- name: Map the host architecture to the Debian package architecture
+  ansible.builtin.set_fact:
+    owl_deb_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}.get(ansible_facts.architecture, 'unsupported') }}"
+    owl_target_version: "{{ hostvars['localhost'].owl_resolved_version }}-1~{{ ansible_facts.distribution_release }}"
+
+- name: Build the release asset filename
+  ansible.builtin.set_fact:
+    owl_package_filename: >-
+      owl_{{ hostvars['localhost'].owl_resolved_version }}-1.{{ ansible_facts.distribution_release }}_{{ owl_deb_arch }}.deb
+
+- name: Gather installed package versions
+  ansible.builtin.package_facts:
+    manager: apt
+
+- name: Determine the installed version and selected release asset
+  ansible.builtin.set_fact:
+    owl_installed_version: "{{ (ansible_facts.packages.get('owl', []) | first | default({})).get('version', '') }}"
+    owl_matching_assets: "{{ hostvars['localhost'].owl_release_response.json.assets | selectattr('name', 'equalto', owl_package_filename) | list }}"
+
+- name: Decide whether the host needs an installation
+  ansible.builtin.set_fact:
+    owl_should_install: "{{ (owl_force_reinstall | default(false) | bool) or owl_installed_version != owl_target_version }}"
+
+- name: Select the release asset
+  ansible.builtin.set_fact:
+    owl_release_asset: "{{ owl_matching_assets | first | default({}) }}"
+
+- name: Require a matching checksummed release asset
+  ansible.builtin.assert:
+    that:
+      - owl_matching_assets | length == 1
+      - owl_release_asset.digest is defined
+      - owl_release_asset.digest is match('^sha256:[0-9a-f]{64}$')
+      - owl_release_asset.browser_download_url is defined
+    fail_msg: >-
+      GitHub release {{ hostvars['localhost'].owl_release_response.json.tag_name }} has no
+      usable {{ owl_package_filename }} asset with a SHA-256 digest.
+  when: owl_deb_local_path is not defined
+
+- name: Record the start time for deployment log checks
+  ansible.builtin.command:
+    argv:
+      - date
+      - --iso-8601=seconds
+  check_mode: false
+  register: owl_deploy_started_at
+  changed_when: false
+
+- name: Install or upgrade owl
+  when: owl_should_install | bool
+  block:
+    - name: Create a temporary package directory
+      ansible.builtin.tempfile:
+        state: directory
+        path: "{{ owl_tmp_parent | default('/tmp') }}"
+        prefix: owl-deploy-
+      register: owl_package_tmp
+
+    - name: Copy the local package from the controller
+      ansible.builtin.copy:
+        src: "{{ owl_deb_local_path }}"
+        dest: "{{ owl_package_tmp.path }}/{{ owl_package_filename }}"
+        mode: "0644"
+      when: owl_deb_local_path is defined
+
+    - name: Download the checksummed release package
+      ansible.builtin.get_url:
+        url: "{{ owl_release_asset.browser_download_url }}"
+        dest: "{{ owl_package_tmp.path }}/{{ owl_package_filename }}"
+        checksum: "{{ owl_release_asset.digest }}"
+        mode: "0644"
+        timeout: 60
+      when: owl_deb_local_path is not defined
+
+    - name: Install the package and its dependencies
+      ansible.builtin.apt:
+        deb: "{{ owl_package_tmp.path }}/{{ owl_package_filename }}"
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+        lock_timeout: 120
+      notify: Restart owl (system)
+
+  always:
+    - name: Remove the temporary package directory
+      ansible.builtin.file:
+        path: "{{ owl_package_tmp.path }}"
+        state: absent
+      when: owl_package_tmp is defined and owl_package_tmp.path is defined
+
+- name: Configure owl when explicit arguments are provided
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/templates/owl.default.j2"
+    dest: /etc/default/owl
+    owner: root
+    group: root
+    mode: "0644"
+    backup: true
+  when: owl_args is defined
+  notify: Restart owl (system)
+
+- name: Enable and start owl
+  ansible.builtin.systemd:
+    name: owl
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Apply pending package or configuration restart
+  ansible.builtin.meta: flush_handlers
+
+- name: Check that the owl service is active
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - is-active
+      - owl
+  check_mode: false
+  register: owl_service_state
+  changed_when: false
+  failed_when: owl_service_state.stdout | trim != 'active'
+
+- name: Read the service restart counter
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - show
+      - owl
+      - --property=NRestarts
+      - --value
+  check_mode: false
+  register: owl_restart_counter
+  changed_when: false
+
+- name: Check the installed package version
+  ansible.builtin.command:
+    argv:
+      - dpkg-query
+      - --show
+      - --showformat=${Version}
+      - owl
+  check_mode: false
+  register: owl_actual_version
+  changed_when: false
+
+- name: Check that owl owns listening sockets
+  ansible.builtin.command:
+    argv:
+      - ss
+      - --listening
+      - --numeric
+      - --tcp
+      - --udp
+      - --processes
+      - --no-header
+  check_mode: false
+  register: owl_listening_sockets
+  changed_when: false
+
+- name: Assert deployment health
+  ansible.builtin.assert:
+    that:
+      - owl_restart_counter.stdout | trim == '0'
+      - owl_actual_version.stdout | trim == owl_target_version
+      - "'owl' in owl_listening_sockets.stdout"
+    fail_msg: >-
+      Health check failed for {{ inventory_hostname }}: restarts={{ owl_restart_counter.stdout | trim }},
+      installed={{ owl_actual_version.stdout | trim }}, expected={{ owl_target_version }},
+      owl_listener_present={{ 'owl' in owl_listening_sockets.stdout }}.
+
+- name: Collect warnings since deployment began
+  ansible.builtin.command:
+    argv:
+      - journalctl
+      - --unit=owl
+      - "--since={{ owl_deploy_started_at.stdout | trim }}"
+      - --priority=warning
+      - --no-pager
+      - --output=cat
+  check_mode: false
+  register: owl_recent_warnings
+  changed_when: false
+
+- name: Report service warnings
+  ansible.builtin.debug:
+    msg: "Warnings from owl since deployment started on {{ inventory_hostname }}:\n{{ owl_recent_warnings.stdout }}"
+  when: owl_recent_warnings.stdout | trim | length > 0
+
+- name: Fail when warnings are configured as fatal
+  ansible.builtin.assert:
+    that:
+      - owl_recent_warnings.stdout | trim | length == 0
+    fail_msg: "owl emitted warning-or-higher journal entries during deployment on {{ inventory_hostname }}."
+  when: owl_fail_on_warnings | default(false) | bool
