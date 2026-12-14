@@ -4,6 +4,10 @@ web_server: nginx
 ssh:
   listen: 0.0.0.0:2222
   host_key: /data/owl_host_key
+  # Give the fake shell a made-up internal network: leads in ~/.ssh, notes
+  # and history, and an ssh that logs in to the hosts they name. Nothing is
+  # ever connected to. Off by default.
+  pivot: false
 
 mysql:
   enabled: true
@@ -31,10 +35,20 @@ http:
   # Script on HTML pages that reports the browser's timezone, languages,
   # screen and automation hints (see README).
   browser_beacon: false
+  # Hold responses to time-based SQL injection (SLEEP, BENCHMARK) as long as
+  # the payload asks, up to 30 seconds, and serve the /shop/ storefront that
+  # invites it. Off by default.
+  sqli_bait: false
 
 https:
   enabled: true
   listen: 0.0.0.0:8443
+
+# Games at /games/ and in the shell's /usr/games that promise an emergency
+# access key. The keys are canary credentials: using one anywhere on the
+# sensor is logged as canary_credential_used. Off by default.
+games:
+  enabled: false
 
 imap:
   enabled: true

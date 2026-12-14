@@ -119,6 +119,32 @@ CREATE TABLE IF NOT EXISTS owl.events
     tarpit_delay_ms Nullable(UInt32),
     ai_agent LowCardinality(String),
 
+    agent_score Nullable(UInt8),
+    agent_signals Array(LowCardinality(String)),
+    command_input LowCardinality(String),
+    sqli_technique LowCardinality(String),
+    sqli_function LowCardinality(String),
+    sqli_param String,
+    sqli_query String,
+    sqli_delay_ms Nullable(UInt32),
+    sqli_requests Nullable(UInt64),
+    sqli_waited_s Nullable(UInt64),
+    pivot_target String,
+    pivot_user String,
+    pivot_reached Nullable(Bool),
+    pivot_host LowCardinality(String),
+    pivot_path String,
+    pivot_depth Nullable(UInt8),
+    game LowCardinality(String),
+    game_level Nullable(UInt64),
+    game_moves Nullable(UInt64),
+    game_advanced Nullable(Bool),
+    game_hold_ms Nullable(UInt32),
+    game_reward LowCardinality(String),
+    game_cheat LowCardinality(String),
+    canary_source LowCardinality(String),
+    canary_tier LowCardinality(String),
+
     browser_timezone LowCardinality(String),
     browser_tz_offset Nullable(Int16),
     browser_locale LowCardinality(String),
@@ -356,3 +382,61 @@ WHERE event_type = 'http_browser_beacon';
 
 -- Optional retention policy; uncomment and choose an appropriate duration.
 -- ALTER TABLE owl.events MODIFY TTL timestamp + INTERVAL 90 DAY;
+
+-- Upgrade path for agent detection, the SQL injection bait (--http-sqli-bait),
+-- the internal network (--ssh-pivot) and the games (--games).
+ALTER TABLE owl.events
+    ADD COLUMN IF NOT EXISTS agent_score Nullable(UInt8),
+    ADD COLUMN IF NOT EXISTS agent_signals Array(LowCardinality(String)),
+    ADD COLUMN IF NOT EXISTS command_input LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS sqli_technique LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS sqli_function LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS sqli_param String,
+    ADD COLUMN IF NOT EXISTS sqli_query String,
+    ADD COLUMN IF NOT EXISTS sqli_delay_ms Nullable(UInt32),
+    ADD COLUMN IF NOT EXISTS sqli_requests Nullable(UInt64),
+    ADD COLUMN IF NOT EXISTS sqli_waited_s Nullable(UInt64),
+    ADD COLUMN IF NOT EXISTS pivot_target String,
+    ADD COLUMN IF NOT EXISTS pivot_user String,
+    ADD COLUMN IF NOT EXISTS pivot_reached Nullable(Bool),
+    ADD COLUMN IF NOT EXISTS pivot_host LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS pivot_path String,
+    ADD COLUMN IF NOT EXISTS pivot_depth Nullable(UInt8),
+    ADD COLUMN IF NOT EXISTS game LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS game_level Nullable(UInt64),
+    ADD COLUMN IF NOT EXISTS game_moves Nullable(UInt64),
+    ADD COLUMN IF NOT EXISTS game_advanced Nullable(Bool),
+    ADD COLUMN IF NOT EXISTS game_hold_ms Nullable(UInt32),
+    ADD COLUMN IF NOT EXISTS game_reward LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS game_cheat LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS canary_source LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS canary_tier LowCardinality(String);
+
+-- What the SQL injection bait, the internal network and the games cost each
+-- address, and whether it was taken for an agent or used a canary key.
+CREATE OR REPLACE VIEW owl.agent_activity AS
+SELECT
+    host,
+    src_ip,
+    max(agent_score) AS agent_score,
+    arrayDistinct(arrayFlatten(groupArray(agent_signals))) AS agent_signals,
+    countIf(event_type = 'agent_detected') > 0 AS detected,
+    countIf(sqli_technique != '') AS sqli_requests,
+    round(sumIf(sqli_delay_ms, sqli_technique != '') / 1000) AS sqli_waited_s,
+    uniqExactIf(pivot_host, pivot_host != '') AS pivot_hosts,
+    max(pivot_depth) AS pivot_depth,
+    countIf(game != '') AS game_moves,
+    max(game_level) AS game_level,
+    round(sumIf(game_hold_ms, game != '') / 1000) AS game_held_s,
+    groupUniqArrayIf(game_cheat, game_cheat != '') AS game_cheats,
+    countIf(event_type = 'canary_credential_used') AS canary_uses,
+    min(timestamp) AS first_seen,
+    max(timestamp) AS last_seen
+FROM owl.events
+WHERE agent_score IS NOT NULL
+    OR sqli_technique != ''
+    OR pivot_host != ''
+    OR pivot_target != ''
+    OR game != ''
+    OR canary_source != ''
+GROUP BY host, src_ip;

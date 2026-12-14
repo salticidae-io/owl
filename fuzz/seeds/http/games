@@ -1,0 +1,13 @@
+GET /games/?format=json HTTP/1.1
+Host: fuzz.example.test
+
+GET /games/keyring.bak HTTP/1.1
+Host: fuzz.example.test
+
+POST /games/tumbler HTTP/1.1
+Host: fuzz.example.test
+Content-Type: application/x-www-form-urlencoded
+Content-Length: 44
+Connection: close
+
+code=t1.0.1oxbuca.1.g.0.xcwwfls4&move=8&x=yz

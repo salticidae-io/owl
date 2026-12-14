@@ -64,6 +64,12 @@ pub struct Config {
     pub http_injection: Option<InjectionConfig>,
     pub http_oob_bait: bool,
     pub http_browser_beacon: bool,
+    /// Answer time-based SQL injection as a vulnerable site would.
+    pub http_sqli_bait: bool,
+    /// Give the fake shell an internal network to log in to.
+    pub ssh_pivot: bool,
+    /// Offer the games that promise an emergency access key.
+    pub games: bool,
     pub imap_listen: SocketAddr,
     pub imaps_listen: SocketAddr,
     pub smtp_listen: SocketAddr,
@@ -148,6 +154,7 @@ struct FileConfig {
     jupyter: Option<ServiceFileConfig>,
     ray: Option<ServiceFileConfig>,
     telnet: Option<ServiceFileConfig>,
+    games: Option<GamesFileConfig>,
     recording: Option<RecordingFileConfig>,
     random_ports: Option<RandomPortsFileConfig>,
     tls: Option<TlsFileConfig>,
@@ -171,6 +178,13 @@ struct CentralFileConfig {
 struct SshFileConfig {
     listen: Option<String>,
     host_key: Option<PathBuf>,
+    pivot: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GamesFileConfig {
+    enabled: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -194,6 +208,7 @@ struct HttpFileConfig {
     injection: Option<InjectionFileConfig>,
     oob_bait: Option<bool>,
     browser_beacon: Option<bool>,
+    sqli_bait: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -367,6 +382,24 @@ pub struct Cli {
     http_oob_bait: bool,
     #[arg(long = "no-http-oob-bait", action = clap::ArgAction::SetTrue, overrides_with = "http_oob_bait")]
     no_http_oob_bait: bool,
+    /// Hold responses to time-based SQL injection (SLEEP, BENCHMARK) as long
+    /// as a vulnerable database would, and serve a storefront that invites it
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_http_sqli_bait")]
+    http_sqli_bait: bool,
+    #[arg(long = "no-http-sqli-bait", action = clap::ArgAction::SetTrue, overrides_with = "http_sqli_bait")]
+    no_http_sqli_bait: bool,
+    /// Let the fake shell's ssh log in to a made-up internal network (nothing
+    /// is ever connected to)
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_ssh_pivot")]
+    ssh_pivot: bool,
+    #[arg(long = "no-ssh-pivot", action = clap::ArgAction::SetTrue, overrides_with = "ssh_pivot")]
+    no_ssh_pivot: bool,
+    /// Offer games over HTTP and in the fake shell that promise an emergency
+    /// access key; the keys are canary credentials
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_games")]
+    games: bool,
+    #[arg(long = "no-games", action = clap::ArgAction::SetTrue, overrides_with = "games")]
+    no_games: bool,
     /// Add a script to HTML pages that reports the visiting browser's
     /// timezone, languages, screen and automation hints
     #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_http_browser_beacon")]
@@ -551,6 +584,9 @@ impl Config {
         let mut injection_responses_file: Option<PathBuf> = None;
         let mut http_oob_bait = false;
         let mut http_browser_beacon = false;
+        let mut http_sqli_bait = false;
+        let mut ssh_pivot = false;
+        let mut games = false;
         let mut imap_listen = "0.0.0.0:1143".parse().expect("static socket address");
         let mut imaps_listen = "0.0.0.0:1993".parse().expect("static socket address");
         let mut smtp_listen = "0.0.0.0:2525".parse().expect("static socket address");
@@ -627,6 +663,12 @@ impl Config {
                 if let Some(value) = ssh.host_key {
                     host_key = value;
                 }
+                if let Some(value) = ssh.pivot {
+                    ssh_pivot = value;
+                }
+            }
+            if let Some(value) = file.games.and_then(|section| section.enabled) {
+                games = value;
             }
             if let Some(mysql) = file.mysql {
                 if let Some(value) = mysql.enabled {
@@ -648,6 +690,9 @@ impl Config {
                 }
                 if let Some(value) = http.browser_beacon {
                     http_browser_beacon = value;
+                }
+                if let Some(value) = http.sqli_bait {
+                    http_sqli_bait = value;
                 }
                 if let Some(section) = http.injection {
                     if let Some(value) = section.enabled {
@@ -950,6 +995,22 @@ impl Config {
         }
         if cli.no_http_oob_bait {
             http_oob_bait = false;
+        }
+        for (on, off, setting) in [
+            (
+                cli.http_sqli_bait,
+                cli.no_http_sqli_bait,
+                &mut http_sqli_bait,
+            ),
+            (cli.ssh_pivot, cli.no_ssh_pivot, &mut ssh_pivot),
+            (cli.games, cli.no_games, &mut games),
+        ] {
+            if on {
+                *setting = true;
+            }
+            if off {
+                *setting = false;
+            }
         }
         if cli.http_browser_beacon {
             http_browser_beacon = true;
@@ -1299,6 +1360,9 @@ impl Config {
             http_injection,
             http_oob_bait,
             http_browser_beacon,
+            http_sqli_bait,
+            ssh_pivot,
+            games,
             imap_listen,
             imaps_listen,
             smtp_listen,
@@ -1763,6 +1827,47 @@ mod tests {
         let main = main.to_str().unwrap();
         assert!(parse(&["--config", main]));
         assert!(!parse(&["--config", main, "--no-http-oob-bait"]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqli_bait_pivot_and_games_are_off_by_default_and_configurable() {
+        let parse = |args: &[&str]| {
+            let config = Config::parse_args(
+                std::iter::once("owl")
+                    .chain(args.iter().copied())
+                    .map(str::to_string),
+            )
+            .unwrap();
+            (config.http_sqli_bait, config.ssh_pivot, config.games)
+        };
+        assert_eq!(parse(&[]), (false, false, false));
+        assert_eq!(parse(&["--http-sqli-bait"]), (true, false, false));
+        assert_eq!(parse(&["--ssh-pivot"]), (false, true, false));
+        assert_eq!(parse(&["--games"]), (false, false, true));
+        assert_eq!(
+            parse(&["--games", "--no-games", "--ssh-pivot", "--no-ssh-pivot"]),
+            (false, false, false)
+        );
+        assert_eq!(
+            parse(&["--http-sqli-bait", "--no-http-sqli-bait"]),
+            (false, false, false)
+        );
+
+        let dir = std::env::temp_dir().join(format!("owl-traps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let main = dir.join("owl.yaml");
+        std::fs::write(
+            &main,
+            "http:\n  sqli_bait: true\nssh:\n  pivot: true\ngames:\n  enabled: true\n",
+        )
+        .unwrap();
+        let main = main.to_str().unwrap();
+        assert_eq!(parse(&["--config", main]), (true, true, true));
+        assert_eq!(
+            parse(&["--config", main, "--no-games", "--no-http-sqli-bait"]),
+            (false, true, false)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -23,6 +23,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::runtime::Runtime;
 
@@ -95,6 +96,9 @@ pub fn http(data: &[u8]) {
             ))),
             oob_bait: true,
             browser_beacon: true,
+            // No waiting: a held response would look like a hang.
+            sqli: Some(Arc::new(crate::sqli::Bait::new(HOSTNAME, Duration::ZERO))),
+            games: Some(Arc::new(crate::games::Games::new(HOSTNAME, Duration::ZERO))),
         };
         let mut tarpit = settings.clone();
         tarpit.events = events().with_policy(tarpit_policy().clone());
@@ -178,14 +182,21 @@ pub fn shell(data: &[u8]) {
         &crate::injection::InjectionConfig::for_tests(),
         &[0, 0],
     ));
+    let extras = crate::shell::ShellExtras {
+        network: Some(Arc::new(crate::pivot::Network::new(HOSTNAME))),
+        games: Some(Arc::new(crate::games::Games::new(HOSTNAME, Duration::ZERO))),
+    };
     let mut shell = Shell::new_with_web_server("root", HOSTNAME, WebServer::Nginx)
+        .with_extras(extras.clone())
         .with_injection(injector, peer());
     let _ = shell.greeting();
     let _ = shell.take_motd_injection();
     let _ = shell.handle_input(data);
     let _ = shell.take_executed();
+    let _ = shell.take_delay();
 
-    let mut exec = Shell::new_with_web_server("deploy", HOSTNAME, WebServer::Apache);
+    let mut exec =
+        Shell::new_with_web_server("deploy", HOSTNAME, WebServer::Apache).with_extras(extras);
     for line in String::from_utf8_lossy(data).lines().take(64) {
         if exec.run_line(line).exit {
             break;

@@ -5,7 +5,7 @@ use crate::persona;
 use crate::recording::Recorder;
 use crate::scp::ScpSession;
 use crate::sftp::{SftpSession, Upload};
-use crate::shell::{ExecutedCommand, Shell};
+use crate::shell::{ExecutedCommand, Shell, ShellExtras};
 use russh::keys::HashAlg;
 use russh::server::{Auth, ChannelOpenHandle, Handler, Msg, Server, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId, ChannelOpenFailure};
@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Clone)]
 pub struct SshServer {
@@ -22,7 +23,11 @@ pub struct SshServer {
     web_server: WebServer,
     injection: Option<Arc<Injector>>,
     recording_dir: Option<PathBuf>,
+    extras: ShellExtras,
 }
+
+/// Longest the output of one command or piece of input is held back.
+const MAX_SHELL_DELAY: Duration = Duration::from_secs(25);
 
 impl SshServer {
     pub fn new(
@@ -38,7 +43,14 @@ impl SshServer {
             web_server,
             injection,
             recording_dir,
+            extras: ShellExtras::default(),
         }
+    }
+
+    /// Gives every shell the internal network and the games.
+    pub fn with_shell_extras(mut self, extras: ShellExtras) -> Self {
+        self.extras = extras;
+        self
     }
 }
 
@@ -51,6 +63,7 @@ fn new_shell(
     injection: Option<&Arc<Injector>>,
     peer: Option<SocketAddr>,
     local: Option<IpAddr>,
+    extras: &ShellExtras,
 ) -> Shell {
     let mut shell = Shell::new_with_web_server(username.unwrap_or("ubuntu"), hostname, web_server);
     if let Some(local) = local {
@@ -59,6 +72,7 @@ fn new_shell(
     if let Some(peer) = peer {
         shell = shell.with_peer_address(peer.ip());
     }
+    let shell = shell.with_extras(extras.clone());
     match (injection, peer) {
         (Some(injector), Some(peer)) => shell.with_injection(injector.clone(), peer),
         _ => shell,
@@ -72,6 +86,7 @@ pub struct SshSession {
     web_server: WebServer,
     injection: Option<Arc<Injector>>,
     recording_dir: Option<PathBuf>,
+    extras: ShellExtras,
     local_address: Option<IpAddr>,
     peer_address: Option<SocketAddr>,
     username: Option<String>,
@@ -85,24 +100,21 @@ pub struct SshSession {
 
 impl SshSession {
     fn new(
-        events: EventLogger,
+        server: &SshServer,
         peer_address: Option<SocketAddr>,
-        hostname: String,
-        web_server: WebServer,
-        injection: Option<Arc<Injector>>,
         local_address: Option<IpAddr>,
-        recording_dir: Option<PathBuf>,
     ) -> Self {
         let peer =
             peer_address.map_or_else(|| "unknown".to_string(), |address| address.to_string());
-        events.record("ssh_connect", &peer, None, None);
+        server.events.record("ssh_connect", &peer, None, None);
         Self {
-            events,
+            events: server.events.clone(),
             peer,
-            hostname,
-            web_server,
-            injection,
-            recording_dir,
+            hostname: server.hostname.clone(),
+            web_server: server.web_server,
+            injection: server.injection.clone(),
+            recording_dir: server.recording_dir.clone(),
+            extras: server.extras.clone(),
             local_address,
             peer_address,
             username: None,
@@ -124,8 +136,23 @@ impl SshSession {
                 self.injection.as_ref(),
                 self.peer_address,
                 self.local_address,
+                &self.extras,
             )
         })
+    }
+
+    /// Waits as long as the lines a shell just ran should seem to have
+    /// taken: longer for an address that has shown itself to be an agent.
+    async fn hold_shell_output(&mut self, channel: ChannelId) {
+        let delay = self.ensure_shell(channel).take_delay();
+        if delay.is_zero() || cfg!(any(test, feature = "fuzzing")) {
+            return;
+        }
+        let agent = self
+            .peer_address
+            .is_some_and(|peer| self.events.agents().is_agent(peer.ip()));
+        let delay = if agent { delay * 2 } else { delay };
+        tokio::time::sleep(delay.min(MAX_SHELL_DELAY)).await;
     }
 
     fn log_disconnect(&mut self) {
@@ -211,6 +238,16 @@ pub(crate) fn record_service_executed_command(
         ("exit_status".to_string(), Value::from(command.status)),
         ("channel".to_string(), Value::String(channel.to_string())),
     ]);
+    fields.extend(command.fields);
+    let input = match (mode, command.pasted) {
+        ("exec", _) => Some("exec"),
+        (_, Some(true)) => Some("pasted"),
+        (_, Some(false)) => Some("typed"),
+        _ => None,
+    };
+    if let Some(input) = input {
+        fields.insert("command_input".to_string(), Value::from(input));
+    }
     // A line whose output carried a payload records it, like an
     // http_request does. Only the first is recorded on the event.
     if let Some(injected) = command.injected.first() {
@@ -422,15 +459,7 @@ impl Server for SshServer {
     type Handler = SshSession;
 
     fn new_client(&mut self, peer: Option<SocketAddr>) -> Self::Handler {
-        SshSession::new(
-            self.events.clone(),
-            peer,
-            self.hostname.clone(),
-            self.web_server,
-            self.injection.clone(),
-            None,
-            self.recording_dir.clone(),
-        )
+        SshSession::new(self, peer, None)
     }
 
     fn handle_session_error(&mut self, error: <Self::Handler as Handler>::Error) {
@@ -444,15 +473,7 @@ impl SshServer {
         peer: Option<SocketAddr>,
         local: Option<IpAddr>,
     ) -> SshSession {
-        SshSession::new(
-            self.events.clone(),
-            peer,
-            self.hostname.clone(),
-            self.web_server,
-            self.injection.clone(),
-            local,
-            self.recording_dir.clone(),
-        )
+        SshSession::new(self, peer, local)
     }
 }
 
@@ -527,6 +548,7 @@ impl Handler for SshSession {
                 self.injection.as_ref(),
                 self.peer_address,
                 self.local_address,
+                &self.extras,
             ),
         );
         let _ = reply.accept().await;
@@ -594,6 +616,7 @@ impl Handler for SshSession {
         let result = self.ensure_shell(channel).run_line(&command);
         self.record_executed_commands(channel, "exec");
         session.channel_success(channel)?;
+        self.hold_shell_output(channel).await;
         if !result.text.is_empty() {
             self.record_session_bytes(channel, false, result.text.as_bytes())
                 .await;
@@ -669,6 +692,7 @@ impl Handler for SshSession {
         self.record_session_bytes(channel, true, data).await;
         let (response, ended) = self.ensure_shell(channel).handle_input(data);
         self.record_executed_commands(channel, "interactive");
+        self.hold_shell_output(channel).await;
         if !response.is_empty() {
             self.record_session_bytes(channel, false, &response).await;
             session.data(channel, response)?;
