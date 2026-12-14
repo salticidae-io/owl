@@ -128,6 +128,7 @@ CREATE TABLE IF NOT EXISTS owl.events
     error String,
     size_bytes Nullable(UInt64),
     sha256 String,
+    download_url String,
 
     target_host String,
     target_port UInt16,
@@ -404,7 +405,7 @@ SELECT
 FROM owl.events
 WHERE event_type = 'http_browser_beacon';
 
--- Upgrade path for shell downloads and their capture (*_download, *_download_capture), SSH uploads
+-- Upgrade path for shell downloads, launches and captures (*_download, ssh_exec_attempt, *_download_capture), SSH uploads
 -- and tunnels (ssh_upload, ssh_port_forward, ssh_remote_forward) and the optional honeypots'
 -- details (docker_container_create, ray_job_submit, redis_command). cmd, env and runtime_env take
 -- whatever JSON the client sent (a string, an array or an object) as its JSON text: ClickHouse reads
@@ -420,6 +421,7 @@ ALTER TABLE owl.events
     ADD COLUMN IF NOT EXISTS error String,
     ADD COLUMN IF NOT EXISTS size_bytes Nullable(UInt64),
     ADD COLUMN IF NOT EXISTS sha256 String,
+    ADD COLUMN IF NOT EXISTS download_url String,
     ADD COLUMN IF NOT EXISTS target_host String,
     ADD COLUMN IF NOT EXISTS target_port UInt16,
     ADD COLUMN IF NOT EXISTS originator_address String,
