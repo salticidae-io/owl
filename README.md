@@ -1106,6 +1106,38 @@ or start the service automatically. Review the default ports and arguments in
 sudo systemctl enable --now owl
 ```
 
+### Deploying with Ansible
+
+The playbook in [`ansible/`](ansible/) deploys the latest GitHub release by
+default, or a specific `X.Y.Z` version. It supports Ubuntu Noble and Resolute
+on `amd64` and `arm64`, checks the release asset's SHA-256 digest, and upgrades
+one host at a time. It keeps `/etc/default/owl` unchanged unless `owl_args` is
+set for a host. Set `owl_args` to the **complete** `OWL_ARGS` string: it
+replaces the existing value, so copy the host's current arguments before
+adding options. When set, the file is backed up before it is changed. The
+example inventory shows a per-host `owl_args` configuration.
+
+Install `ansible-core`, copy and edit the example inventory, and run a check
+before deploying:
+
+```sh
+python3 -m venv ~/.venvs/owl-ansible
+source ~/.venvs/owl-ansible/bin/activate
+python -m pip install ansible-core
+cp ansible/inventory.example.yml ansible/inventory.yml
+# Replace the reserved example addresses with your hosts and verify SSH host keys.
+ansible-playbook -i ansible/inventory.yml ansible/deploy.yml --check --diff
+ansible-playbook -i ansible/inventory.yml ansible/deploy.yml
+```
+
+The playbook defaults to `serial: 1`; host-key checking is enabled in
+`ansible/ansible.cfg`. Pass `-e owl_version=1.15.1` to select a fixed release
+(otherwise the latest release is used). Set `owl_deb_local_path` to copy a local
+package from the controller instead of downloading the release asset.
+`owl_force_reinstall` reinstalls an already-matching version, and
+`owl_fail_on_warnings` makes warning-or-higher journal entries during the run
+fatal (they are reported but non-fatal by default).
+
 The service starts as root to bind listeners and open its files, then drops to
 the system's `nobody` account by default. The package creates `/var/lib/owl` for
 root-owned keys and logs, and gives `nobody` access to `/var/lib/owl/acme` for

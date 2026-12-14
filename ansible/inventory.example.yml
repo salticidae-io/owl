@@ -1,0 +1,26 @@
+---
+all:
+  vars:
+    ansible_user: ubuntu
+    ansible_port: 22
+    owl_version: latest
+  children:
+    owl:
+      hosts:
+        honeypot-one:
+          ansible_host: 192.0.2.10
+          # owl_args replaces the complete OWL_ARGS value; copy your full config
+          # here before adding optional services.
+          owl_args: >-
+            --ssh-listen 0.0.0.0:2222 --mysql-listen 0.0.0.0:3306
+            --http-listen 0.0.0.0:8080 --https-listen 0.0.0.0:8443
+            --imap-listen 0.0.0.0:1143 --imaps-listen 0.0.0.0:1993
+            --smtp-listen 0.0.0.0:2525 --smtps-listen 0.0.0.0:4465
+            --submission-listen 0.0.0.0:5587 --netbios-listen 0.0.0.0:1139
+            --netbios-ns-listen 0.0.0.0:1137 --rdp-listen 0.0.0.0:3389
+            --web-server nginx --tls-mode self-signed --acme-cache /var/lib/owl/acme
+            --host-key /var/lib/owl/owl_host_key --log-file /var/lib/owl/events.jsonl
+            --fake-gpu --docker --redis
+        honeypot-two:
+          ansible_host: 192.0.2.11
+          # Enable capture selectively by adding --capture-downloads to this host's full args.
