@@ -200,18 +200,23 @@ printf 'Created release PR: %s\nWaiting for CI checks to appear...\n' "$pr_url"
 
 # `gh pr view --json statusCheckRollup` works on every gh release; `gh pr checks
 # --json` only exists in newer ones and fails outright on older installs.
+#
+# Only stdout is the count: gh also writes hints and notices to stderr, even
+# when it succeeds, so stderr is kept apart and shown only if gh fails.
 checks_seen=false
 last_error=""
+gh_stderr=$(mktemp) || die "could not create a temporary file"
+trap 'rm -f "$gh_stderr"' EXIT
 for ((attempt = 1; attempt <= 120; attempt++)); do
     if check_count=$(gh pr view "$pr_url" --json statusCheckRollup \
-        --jq '.statusCheckRollup | length' 2>&1); then
+        --jq '.statusCheckRollup | length' 2>"$gh_stderr"); then
         last_error=""
         if [[ $check_count =~ ^[0-9]+$ ]] && (( check_count > 0 )); then
             checks_seen=true
             break
         fi
     else
-        last_error=$check_count
+        last_error=$(<"$gh_stderr")
     fi
     sleep 5
 done
