@@ -1,0 +1,20 @@
+[Unit]
+Description=owl multi-service honeypot (user service)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/state/owl
+EnvironmentFile=%h/.config/owl/owl.env
+ExecStart=%h/.local/bin/owl $OWL_ARGS
+Restart=on-failure
+RestartSec=5s
+UMask=0027
+# Namespace-based sandboxing (PrivateTmp=, ProtectSystem=, ...) is omitted:
+# unprivileged user managers usually cannot create mount namespaces, and the
+# unit then fails with status 226/NAMESPACE.
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

@@ -24,3 +24,10 @@ all:
         honeypot-two:
           ansible_host: 192.0.2.11
           # Enable capture selectively by adding --capture-downloads to this host's full args.
+        unprivileged-example:
+          ansible_host: 192.0.2.12
+          ansible_user: owl
+          # Uses ~/.local/bin and a systemd user service; this account needs no sudo.
+          owl_install_mode: user
+          # Set true to fail unless an administrator has enabled loginctl linger.
+          owl_user_require_linger: false

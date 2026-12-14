@@ -1,0 +1,377 @@
+---
+- name: Resolve user-mode package codename and paths
+  ansible.builtin.set_fact:
+    owl_user_package_codename: >-
+      {{ ansible_facts.distribution_release
+         if ansible_facts.distribution_release in ['noble', 'resolute']
+         else (owl_package_codename | default('')) }}
+    owl_user_home: "{{ ansible_facts.user_dir }}"
+    owl_user_state_dir: "{{ ansible_facts.user_dir }}/.local/state/owl"
+    owl_target_version: "{{ hostvars['localhost'].owl_resolved_version }}"
+
+- name: Validate user-mode platform and package support
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.system == 'Linux'
+      - ansible_facts.architecture in ['x86_64', 'aarch64']
+      - owl_user_package_codename in ['noble', 'resolute']
+    fail_msg: >-
+      User-mode deployment needs Linux on amd64/arm64 and an owl_package_codename
+      of noble or resolute when the host release is not supported (detected
+      {{ ansible_facts.system }} {{ ansible_facts.distribution_release }}
+      {{ ansible_facts.architecture }}).
+
+- name: Map the host architecture to the Debian package architecture
+  ansible.builtin.set_fact:
+    owl_deb_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}.get(ansible_facts.architecture, 'unsupported') }}"
+
+- name: Build the release asset filename
+  ansible.builtin.set_fact:
+    owl_package_filename: >-
+      owl_{{ hostvars['localhost'].owl_resolved_version }}-1.{{ owl_user_package_codename }}_{{ owl_deb_arch }}.deb
+
+- name: Check that dpkg-deb is available
+  ansible.builtin.command:
+    argv:
+      - dpkg-deb
+      - --version
+  check_mode: false
+  register: owl_dpkg_deb_check
+  changed_when: false
+  failed_when: false
+
+- name: Require dpkg-deb for extracting the release package
+  ansible.builtin.assert:
+    that:
+      - owl_dpkg_deb_check.rc == 0
+    fail_msg: "User-mode deployment requires dpkg-deb on {{ inventory_hostname }}; install the dpkg package or use a Debian/Ubuntu host."
+
+- name: Create user-mode directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    mode: "{{ item.mode }}"
+  loop:
+    - path: "{{ owl_user_home }}/.local/bin"
+      mode: "0755"
+    - path: "{{ owl_user_state_dir }}"
+      mode: "0750"
+    - path: "{{ owl_user_home }}/.config/owl"
+      mode: "0700"
+    - path: "{{ owl_user_home }}/.config/systemd/user"
+      mode: "0755"
+
+- name: Check for an existing user-mode owl binary
+  ansible.builtin.stat:
+    path: "{{ owl_user_home }}/.local/bin/owl"
+  register: owl_user_binary
+
+- name: Read the existing user-mode owl version
+  ansible.builtin.command:
+    argv:
+      - "{{ owl_user_home }}/.local/bin/owl"
+      - --version
+  check_mode: false
+  register: owl_user_version_output
+  changed_when: false
+  failed_when: false
+  when: owl_user_binary.stat.exists
+
+- name: Determine whether user-mode owl needs installation
+  ansible.builtin.set_fact:
+    owl_installed_version: >-
+      {{ (owl_user_version_output.stdout | default('') | regex_search('[0-9]+\.[0-9]+\.[0-9]+')) | default('', true) }}
+    owl_should_install: >-
+      {{ (owl_force_reinstall | default(false) | bool)
+         or not owl_user_binary.stat.exists
+         or ((owl_user_version_output.stdout | default('') | regex_search('[0-9]+\.[0-9]+\.[0-9]+')) | default('', true))
+            != owl_target_version }}
+
+- name: Select the release asset for user-mode installation
+  ansible.builtin.set_fact:
+    owl_matching_assets: "{{ hostvars['localhost'].owl_release_response.json.assets | selectattr('name', 'equalto', owl_package_filename) | list }}"
+    owl_release_asset: >-
+      {{ (hostvars['localhost'].owl_release_response.json.assets
+          | selectattr('name', 'equalto', owl_package_filename) | list | first) | default({}) }}
+
+- name: Require a matching checksummed user-mode release asset
+  ansible.builtin.assert:
+    that:
+      - owl_matching_assets | length == 1
+      - owl_release_asset.digest is defined
+      - owl_release_asset.digest is match('^sha256:[0-9a-f]{64}$')
+      - owl_release_asset.browser_download_url is defined
+    fail_msg: >-
+      GitHub release {{ hostvars['localhost'].owl_release_response.json.tag_name }} has no
+      usable {{ owl_package_filename }} asset with a SHA-256 digest.
+  when:
+    - owl_should_install | bool
+    - owl_deb_local_path is not defined
+
+- name: Record the start time for user-service log checks
+  ansible.builtin.command:
+    argv:
+      - date
+      - --iso-8601=seconds
+  check_mode: false
+  register: owl_deploy_started_at
+  changed_when: false
+
+- name: Install or upgrade owl for the current user
+  when:
+    - owl_should_install | bool
+    - not ansible_check_mode
+  block:
+    - name: Create a temporary user-owned package directory
+      ansible.builtin.tempfile:
+        state: directory
+        path: "{{ owl_tmp_parent | default('/tmp') }}"
+        prefix: owl-user-deploy-
+      register: owl_package_tmp
+
+    - name: Copy the local package from the controller
+      ansible.builtin.copy:
+        src: "{{ owl_deb_local_path }}"
+        dest: "{{ owl_package_tmp.path }}/{{ owl_package_filename }}"
+        mode: "0644"
+      when: owl_deb_local_path is defined
+
+    - name: Download the checksummed release package
+      ansible.builtin.get_url:
+        url: "{{ owl_release_asset.browser_download_url }}"
+        dest: "{{ owl_package_tmp.path }}/{{ owl_package_filename }}"
+        checksum: "{{ owl_release_asset.digest }}"
+        mode: "0644"
+        timeout: 60
+      when: owl_deb_local_path is not defined
+
+    - name: Extract the package contents
+      ansible.builtin.command:
+        argv:
+          - dpkg-deb
+          - -x
+          - "{{ owl_package_tmp.path }}/{{ owl_package_filename }}"
+          - "{{ owl_package_tmp.path }}/extracted"
+      register: owl_package_extract
+      changed_when: true
+
+    - name: Install the owl executable in the user's local bin directory
+      ansible.builtin.copy:
+        src: "{{ owl_package_tmp.path }}/extracted/usr/bin/owl"
+        dest: "{{ owl_user_home }}/.local/bin/owl"
+        remote_src: true
+        mode: "0755"
+      notify: Restart owl (user)
+
+  always:
+    - name: Remove the temporary user package directory
+      ansible.builtin.file:
+        path: "{{ owl_package_tmp.path }}"
+        state: absent
+      when: owl_package_tmp is defined and owl_package_tmp.path is defined
+
+- name: Set the default arguments for a user-mode service
+  ansible.builtin.set_fact:
+    owl_user_default_args: >-
+      --ssh-listen 0.0.0.0:2222 --mysql-listen 0.0.0.0:3306
+      --http-listen 0.0.0.0:8080 --https-listen 0.0.0.0:8443
+      --imap-listen 0.0.0.0:1143 --imaps-listen 0.0.0.0:1993
+      --smtp-listen 0.0.0.0:2525 --smtps-listen 0.0.0.0:4465
+      --submission-listen 0.0.0.0:5587 --netbios-listen 0.0.0.0:1139
+      --netbios-ns-listen 0.0.0.0:1137 --rdp-listen 0.0.0.0:3389
+      --web-server nginx --tls-mode self-signed
+      --acme-cache {{ owl_user_state_dir }}/acme
+      --host-key {{ owl_user_state_dir }}/owl_host_key
+      --log-file {{ owl_user_state_dir }}/events.jsonl
+
+- name: Check whether a user environment file already exists
+  ansible.builtin.stat:
+    path: "{{ owl_user_home }}/.config/owl/owl.env"
+  register: owl_user_env_file
+
+- name: Configure the user environment when explicit arguments are provided
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/templates/owl-user.env.j2"
+    dest: "{{ owl_user_home }}/.config/owl/owl.env"
+    mode: "0600"
+    backup: true
+  when: owl_args is defined
+  notify: Restart owl (user)
+
+- name: Create a default user environment file when absent
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/templates/owl-user.env.j2"
+    dest: "{{ owl_user_home }}/.config/owl/owl.env"
+    mode: "0600"
+  when:
+    - owl_args is not defined
+    - not owl_user_env_file.stat.exists
+  notify: Restart owl (user)
+
+- name: Install the user systemd unit
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/templates/owl-user.service.j2"
+    dest: "{{ owl_user_home }}/.config/systemd/user/owl.service"
+    mode: "0644"
+  notify: Restart owl (user)
+
+- name: Check whether lingering is enabled for this account
+  ansible.builtin.command:
+    argv:
+      - loginctl
+      - show-user
+      - "{{ ansible_facts.user_id }}"
+      - --property=Linger
+      - --value
+  check_mode: false
+  register: owl_linger_status
+  changed_when: false
+  failed_when: false
+
+- name: Enable lingering for this account when possible
+  ansible.builtin.command:
+    argv:
+      - loginctl
+      - --no-ask-password
+      - enable-linger
+      - "{{ ansible_facts.user_id }}"
+  register: owl_linger_enable
+  changed_when: owl_linger_enable.rc == 0
+  failed_when: false
+  when: owl_linger_status.rc != 0 or owl_linger_status.stdout | trim != 'yes'
+
+- name: Determine whether lingering is available
+  ansible.builtin.set_fact:
+    owl_linger_ready: >-
+      {{ (owl_linger_status.rc == 0 and owl_linger_status.stdout | trim == 'yes')
+         or (owl_linger_enable is defined and owl_linger_enable.rc == 0) }}
+
+- name: Warn when lingering could not be enabled
+  ansible.builtin.debug:
+    msg: >-
+      User lingering is not enabled for {{ ansible_facts.user_id }}. owl may stop when
+      the last login session ends; an administrator can enable it with
+      loginctl enable-linger {{ ansible_facts.user_id }}.
+  when: not owl_linger_ready | bool
+
+- name: Require lingering when requested
+  ansible.builtin.assert:
+    that:
+      - owl_linger_ready | bool
+    fail_msg: "User lingering is required but loginctl could not enable it for {{ ansible_facts.user_id }}."
+  when: owl_user_require_linger | default(false) | bool
+
+- name: Enable and start the user service
+  ansible.builtin.systemd:
+    name: owl.service
+    scope: user
+    enabled: true
+    state: started
+    daemon_reload: true
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts.user_uid }}"
+
+- name: Apply pending user-service restart
+  ansible.builtin.meta: flush_handlers
+
+- name: Check that the user service is active
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - --user
+      - is-active
+      - owl.service
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts.user_uid }}"
+  check_mode: false
+  register: owl_service_state
+  changed_when: false
+  failed_when: owl_service_state.stdout | trim != 'active'
+  until: owl_service_state.stdout | trim == 'active'
+  retries: 10
+  delay: 2
+
+- name: Read the user service restart counter
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - --user
+      - show
+      - owl.service
+      - --property=NRestarts
+      - --value
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts.user_uid }}"
+  check_mode: false
+  register: owl_restart_counter
+  changed_when: false
+
+- name: Read the installed user-mode owl version
+  ansible.builtin.command:
+    argv:
+      - "{{ owl_user_home }}/.local/bin/owl"
+      - --version
+  check_mode: false
+  register: owl_actual_version
+  changed_when: false
+
+- name: Check that owl owns listening sockets
+  ansible.builtin.command:
+    argv:
+      - ss
+      - --listening
+      - --numeric
+      - --tcp
+      - --udp
+      - --processes
+      - --no-header
+  check_mode: false
+  register: owl_listening_sockets
+  changed_when: false
+
+- name: Assert user-service deployment health
+  ansible.builtin.assert:
+    that:
+      - owl_service_state.stdout | trim == 'active'
+      - owl_restart_counter.stdout | trim == '0'
+      - owl_target_version in owl_actual_version.stdout
+      - "'owl' in owl_listening_sockets.stdout"
+    fail_msg: >-
+      User-service health check failed for {{ inventory_hostname }}: state={{ owl_service_state.stdout | trim }},
+      restarts={{ owl_restart_counter.stdout | trim }}, version={{ owl_actual_version.stdout | trim }},
+      expected={{ owl_target_version }}, owl_listener_present={{ 'owl' in owl_listening_sockets.stdout }}.
+
+- name: Collect warnings from the user journal
+  ansible.builtin.command:
+    argv:
+      - journalctl
+      - --user
+      - --unit=owl.service
+      - "--since={{ owl_deploy_started_at.stdout | trim }}"
+      - --priority=warning
+      - --no-pager
+      - --output=cat
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts.user_uid }}"
+  check_mode: false
+  register: owl_recent_warnings
+  changed_when: false
+  failed_when: false
+
+- name: Report user-service warnings
+  ansible.builtin.debug:
+    msg: "Warnings from the owl user service on {{ inventory_hostname }}:\n{{ owl_recent_warnings.stdout }}"
+  when: owl_recent_warnings.rc == 0 and owl_recent_warnings.stdout | trim | length > 0
+
+- name: Report unavailable user journal
+  ansible.builtin.debug:
+    msg: "Could not read the owl user journal on {{ inventory_hostname }}: {{ owl_recent_warnings.stderr | default('unknown error') }}"
+  when: owl_recent_warnings.rc != 0
+
+- name: Fail when warnings are configured as fatal
+  ansible.builtin.assert:
+    that:
+      - owl_recent_warnings.rc == 0
+      - owl_recent_warnings.stdout | trim | length == 0
+    fail_msg: "The user journal was unavailable or owl emitted warning-or-higher entries on {{ inventory_hostname }}."
+  when: owl_fail_on_warnings | default(false) | bool
