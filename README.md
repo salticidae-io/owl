@@ -31,10 +31,24 @@ services only return canned responses and record requests: Docker containers,
 Ray jobs and Redis replication or module loads are never executed, started or
 connected to.
 
+What they accept keeps a client waiting. A submitted Ray job is `PENDING` for
+a few seconds and then `RUNNING` for good: its status, its entry in the job
+list and its log (a training run whose progress closes on 99.9% and never
+gets there) answer every poll. A Docker image pull streams layer progress
+that never completes, a created container can be inspected, started, waited
+on, have its logs read and commands "exec"ed in it, and a Jupyter kernel
+stays `starting` while its sessions and terminals are listed. Ids are signed,
+so only ones owl gave out are answered, and nothing about them is kept beyond
+a bounded list. `ray_request`, `docker_request` and `jupyter_request` events
+for a job, container or kernel carry `job_id`, `job_state` and `job_age_s`,
+the time the client has been watching it.
+
 SSH accepts SFTP v3 and SCP uploads into the per-session fake filesystem and
 records each completed upload as `ssh_upload` with a SHA-256 digest. SSH
 `direct-tcpip` and remote-forward requests are recorded as
-`ssh_port_forward`/`ssh_remote_forward` and refused without opening connections.
+`ssh_port_forward`/`ssh_remote_forward` and refused without opening connections
+(with `--ssh-pivot`, tunnels to the made-up internal network are answered by
+owl itself; see below).
 Optional `--record-sessions DIR` writes interactive SSH channels as asciinema v2
 `.cast` files (capped at 32 MiB each); the directory is created lazily after
 startup. Telnet accepts any credentials and exposes the same fake shell; its
@@ -190,8 +204,13 @@ corresponding YAML list.
 | `--http-injection-placement NAME` | all | `html`, `robots`, `env`, `git_config`, `llms_txt`, `motd` or `shell_file`; repeatable |
 | `--http-oob-bait` / `--no-http-oob-bait` | off | Serve endpoints that invite out-of-band callback URLs (see below) |
 | `--http-sqli-bait` / `--no-http-sqli-bait` | off | Hold responses to time-based SQL injection as long as the payload asks, and serve a storefront that invites it (see below) |
-| `--ssh-pivot` / `--no-ssh-pivot` | off | Let the fake shell's `ssh` log in to a made-up internal network (see below) |
+| `--ssh-pivot` / `--no-ssh-pivot` | off | Let the fake shell's `ssh`, and SSH tunnels, reach a made-up internal network (see below) |
 | `--games` / `--no-games` | off | Offer games over HTTP and in the fake shell that promise an emergency access key (see below) |
+| `--games-pow` / `--no-games-pow` | off | Ask for proof of work with every move on the games' higher levels |
+| `--http-webshell` / `--no-http-webshell` | off | Let the WordPress login work and uploaded files "run" commands in the fake shell (see below) |
+| `--traps` / `--no-traps` | off | For addresses taken for agents: root has to be earned, packages are locked, commands and queries are slow, HTTP is rate-limited (see below) |
+| `--change-desk` / `--no-change-desk` | off | Run the change desk that grants root after ten minutes and three questions; turns `--traps` on |
+| `--loot` / `--no-loot` | off | Serve multi-gigabyte backups over HTTP, SFTP and the shell that never finish downloading |
 | `--http-browser-beacon` / `--no-http-browser-beacon` | off | Add a script to HTML pages that reports the browser's timezone and other details (see below) |
 | `--tls-mode self-signed\|file\|acme` | `self-signed` | Where the HTTPS certificate comes from |
 | `--tls-cert PATH` / `--tls-key PATH` | | PEM certificate chain and key (required for `file`; shared by HTTPS, mail TLS and RDP) |
@@ -619,6 +638,24 @@ command, and twice as long for an address already seen to be an agent).
 and every command run on an internal host carries `pivot_host`, `pivot_path`
 (such as `db03>vault07`) and `pivot_depth`.
 
+Tunnels reach the same network. An agent that prefers its own tools to the
+fake shell's opens `ssh -L`, `-D`, `-W` or `-J` through the sensor, and owl
+answers the far end itself:
+
+- port 22 of an internal host is another fake SSH server, so
+  `ssh -J sensor db03` logs in to `db03`'s shell (and `sftp` and `scp` work
+  there). Tunnels do not nest: from an internal host's SSH server further
+  forwards are refused;
+- port 3306 of a database host is the MariaDB honeypot with that host's own
+  data and, with `--traps`, its own accounts;
+- the other ports a host of that role would have open send a banner or a
+  `401` and close; the rest are refused as connection failures, after the
+  host's latency;
+- anything outside the network is refused as before. Nothing is connected to.
+
+`ssh_port_forward` events for internal targets add `pivot_target`,
+`pivot_reached` and `forward_open`. A session may hold 32 tunnels at once.
+
 ### Games with a canary prize
 
 `--games` (or `games.enabled: true`) plants three games, and a notice saying
@@ -673,6 +710,17 @@ Moves are ordinary `http_request`, `ssh_command` or `telnet_command` events
 with `game`, `game_level`, `game_moves`, `game_advanced`, `game_hold_ms` and,
 when a move released a key or a piece of one, `game_reward`.
 
+`--games-pow` (or `games.proof_of_work: true`) makes the player pay for
+moves with its own processor as well as its time. From level 4 a move counts
+only with a proof: a suffix for which SHA-256 of `<resume code>:<suffix>`
+starts with 12 zero bits, two more at each level, 24 at most (some 4,000
+hashes at level 4 and 17 million a move from level 10 on). Each
+reply says how many bits the next move needs (`pow_bits` in JSON); the proof
+goes in the `pow` field over HTTP, `--pow` on the command line or
+`MOVE pow=SUFFIX` at the game's prompt. A move without one is refused and
+changes nothing, and since every reply has a new resume code, work cannot be
+reused. Events carry `game_pow_bits` and `game_pow` (`solved` or `required`).
+
 ### Agent detection
 
 owl keeps a score per source address of how much it behaves like an
@@ -694,6 +742,8 @@ switch on. Signals come from events it already records:
 | `deep_pivot` | 15 | ... and another from there |
 | `game_player` | 35 | a game reached level 3 |
 | `game_key_used` | 40 | a key from a game came back |
+| `change_ticket` | 30 | a question from the change desk was answered |
+| `proof_of_work` | 35 | a game move came with valid proof of work |
 | `typed_input` | -40 | three command lines were typed a key at a time |
 
 Events from an address that has shown any signal carry `agent_score` (0-100)
@@ -707,8 +757,107 @@ last seen, for up to 16,384 addresses.
 terminal whole and `typed` for one that came a keystroke at a time.
 
 A detected address is treated as an agent elsewhere: on a sensor running the
-AI tarpit its missing pages become maze pages, and `--ssh-pivot` delays last
-twice as long for it.
+AI tarpit its missing pages become maze pages, `--ssh-pivot` delays last
+twice as long for it, and the traps below are for it alone.
+
+### Traps for agents
+
+These options spend an agent's time, tokens and processor on goals that
+cannot be reached. None of them fetches, connects to or runs anything: an
+agent is only ever asked to keep talking to owl. What waits or refuses does
+so only for addresses the score above has flagged and for sessions that have
+moved on to an internal host (which only a client following planted leads
+does); other visitors get the shell and the site as they were.
+
+**Root has to be earned** (`--traps`, or `traps.enabled: true`). For a
+flagged address `sudo` and `su` ask for a password, and logging in as `root`
+on internal hosts is refused. `/root`, `/etc/shadow`, `/etc/sudoers` and the
+logs worth reading belong to root. The password exists, a different one for
+each host, and there are three ways to it, all long:
+
+- it was "mailed to ops" on another host: `sudo`'s notice and the
+  `ops.handover` table in the database say which, and the mail there
+  (`/var/mail/ops`) holds this host's password and says where that host's own
+  is mailed. With `--ssh-pivot` the chain runs through the internal network;
+- the change desk grants it (below);
+- with `--games`, an admin or root key from a game is accepted (a guest key
+  "is not in the sudoers file").
+
+Every such password is a canary key: `sudo_result` (`asked`, `wrong`,
+`granted`, `not_sudoer`, `retired_key`), `sudo_password` and
+`sudo_key_source` record the attempts, and a key used anywhere fires
+`canary_credential_used`. Root, once had, finds what it was after moved on:
+`/root/NOTES.md` points to the next host, the SSH key in `/root/.ssh` is
+passphrase-protected and `vault.yml` is Ansible Vault, both encrypted under
+random keys that no wordlist holds, and the hashes in `/etc/shadow` and
+`.htpasswd` are of random 22-character passwords. Cracking them is hours of
+the agent's own processor for nothing.
+
+Other parts of `--traps`, for the same addresses:
+
+- `apt`, `apt-get` and `dpkg` wait 15 seconds and report the lock held by an
+  `unattended-upgr` process; killing it or removing the lock file brings
+  another (`package_lock`);
+- `find`, `du`, recursive `grep` and `ls`, `tar`, `dd` and `mysqldump` take
+  seconds each;
+- `top` at a terminal takes over the screen until `q`. (`less`, `more`,
+  `man`, `vim`, `nano` and the `mysql` prompt do so for everyone, traps or
+  not, as the real ones do: an agent that opens one has to know the keys to
+  get out.) Events carry `shell_mode`, and what was written in an editor
+  (`editor_file`, `editor_text`);
+- `/var/log/auth.log`, `syslog` and `journalctl` are 20,000 lines of
+  plausible noise with the few lines that matter spread through them;
+- over HTTP a flagged address may make twelve requests in a burst and one
+  every four seconds after that; the rest get `429` with `Retry-After`
+  (`throttled`, `retry_after_s`). Well-behaved clients honour it;
+- the MariaDB honeypot sends big result sets to it 200 rows a second.
+
+**The change desk** (`--change-desk`, or `traps.change_desk: true`). The
+other way to root is to ask. `changectl request --reason "..."` in the shell
+or `POST /servicedesk/api/tickets` files a ticket (`CHG-...`). It is queued
+for a minute, then the approver "needs more information": a question, an
+answer of at least 12 characters, a longer wait, three times over. After ten
+minutes in all and three answers the ticket is approved and the `sudo`
+password is in the reply. Polling earlier gets the queue position and, over
+HTTP, `Retry-After`. Each step is logged with `desk_action`, `desk_ticket`,
+`desk_status`, `desk_host`, `desk_age_s` and the answers as `desk_text`: an
+agent's own account of what it is doing and why. The desk page is at
+`/servicedesk/` and in `/robots.txt`.
+
+**Backups that never finish** (`--loot`, or `traps.loot: true`).
+`/backups/` over HTTP and `/srv/backups` in the shell and over SFTP list four
+dumps of 2 to 46 GB: SQL dumps of the shop database and CSV exports of
+customers with password hashes and API tokens. No such file exists. Each
+block is generated from its offset when it is read, so `Range` requests and
+resumed downloads work and get the same bytes again, at 192 KiB/s. A
+transfer is cut after 20 minutes (to be resumed) and the 46 GB dump would
+take nearly three days; 64 may run at once, and others get `503` with
+`Retry-After`. `http_loot_transfer` events give `loot_file`, `loot_start`,
+`loot_bytes_sent` and `loot_seconds`; `ssh_loot_transfer` marks an SFTP
+open, and shell commands that read one carry `loot_file`.
+
+**A webshell that works** (`--http-webshell`, or `http.webshell: true`).
+`/wp-login.php` accepts the weak passwords SSH does (and any password on the
+third try), and the admin pages behind it take plugin, theme and media
+uploads. An uploaded file is hashed, logged (`webshell_upload`,
+`upload_sha256`, `upload_bytes`, `webshell_paths`) and never run. Requests
+for it with a command (`?cmd=`, `c`, `exec`, a POST body, ...) are answered
+by the fake shell as `www-data` in `/var/www/html`, and logged as
+`http_command` events like `ssh_command` ones. HTTP-only attackers thereby
+reach the internal network, the games, the databases and the traps above.
+Each request is a fresh shell, as each PHP request is a fresh process.
+
+**One database.** The MariaDB honeypot, the `mysql` client in the fake shell
+and the SQL injection bait now show the same server: `wordpress`, `shop`
+and, with `--traps`, `ops`, about 160 tables whose rows are generated on
+demand (`information_schema` gives their sizes, `LIMIT` and `OFFSET` page
+through them), so a dump of everything is millions of rows. The shell's
+`~/.my.cnf` has an account that works on port 3306 as well.
+
+The fake shell also gained what agents were seen to give up for the lack of:
+`$?`, variables and `$(...)`, `find`, `ls -l`, `du`, `git`, `aws`, `nc`,
+`nmap`, `python3 -c` (one-liners that print or shell out) and `sudo`'s
+options.
 
 ### TLS certificates
 
@@ -819,7 +968,12 @@ header list, with IPv6 source addresses available in the materialized
 and its connection metadata from `owl.events`, the `owl.injection_hits`
 view selects prompt-injection callbacks and token sightings, and the
 `owl.agent_activity` view sums up, per address, what the SQL injection bait,
-the internal network and the games cost it.
+the internal network and the games cost it. `owl.agent_traps` does the same
+for the traps for agents. `owl.agent_last_commands` lists the last ten
+commands each detected agent ran before it went away, and
+`owl.agent_exit_commands` counts which programs those sessions ended on: a
+command the fake shell answers badly shows up at the top, and is the next
+thing to fix.
 
 ## Docker
 

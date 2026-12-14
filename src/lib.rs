@@ -3,10 +3,12 @@
 //! (`fuzz/`, behind the `fuzzing` feature) share one copy of the code.
 
 mod agent;
+mod bait;
 mod beacon;
 mod capture;
 mod central;
 mod config;
+mod desk;
 mod docker;
 mod download;
 mod events;
@@ -18,6 +20,7 @@ mod imap;
 mod injection;
 mod intel;
 mod jupyter;
+mod loot;
 mod mail;
 mod maze;
 mod mysql;
@@ -38,6 +41,7 @@ mod sqli;
 mod ssh;
 mod telnet;
 mod tls;
+mod trail;
 mod web;
 
 #[cfg(any(test, feature = "fuzzing"))]
@@ -239,18 +243,50 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     if let Some(policy) = &policy {
         events = events.with_policy(policy.clone());
     }
-    let games = config
-        .games
-        .then(|| Arc::new(games::Games::new(&config.hostname, games::MAX_HOLD)));
-    if let Some(games) = &games {
-        events = events.with_games(games.clone());
+    // The keys owl hands out are minted and recognised by the games' code,
+    // whether or not the games themselves are served.
+    let keys =
+        (config.games || config.traps || config.change_desk || config.http_webshell).then(|| {
+            Arc::new(
+                games::Games::new(&config.hostname, games::MAX_HOLD)
+                    .with_proof_of_work(config.games_pow),
+            )
+        });
+    if let Some(keys) = &keys {
+        events = events.with_games(keys.clone());
     }
+    let games = keys.clone().filter(|_| config.games);
+    let network = config
+        .ssh_pivot
+        .then(|| Arc::new(pivot::Network::new(&config.hostname)));
+    let trail = keys
+        .clone()
+        .filter(|_| config.traps)
+        .map(|keys| Arc::new(trail::Trail::new(&config.hostname, keys)));
+    let desk = config
+        .change_desk
+        .then(|| Arc::new(desk::Desk::new(&config.hostname, desk::PACE)));
+    let loot = config
+        .loot
+        .then(|| Arc::new(loot::Loot::new(&config.hostname, loot::RATE)));
+    let mysql_extras = Arc::new(
+        trail
+            .as_ref()
+            .map_or_else(mysql::DbExtras::default, |trail| mysql::DbExtras {
+                passwords: trail.db_password_candidates(&config.hostname),
+                handover: trail.handover(&config.hostname, network.as_deref()),
+                seed_name: None,
+            }),
+    );
     let shell_extras = shell::ShellExtras {
-        network: config
-            .ssh_pivot
-            .then(|| Arc::new(pivot::Network::new(&config.hostname))),
+        network,
         games: games.clone(),
+        trail: trail.clone(),
+        desk: desk.clone(),
+        loot: loot.clone(),
+        agents: Some(events.agents_handle()),
     };
+    let webshell_extras = shell_extras.clone();
     let ssh_config = russh::server::Config {
         server_id: russh::SshId::Standard(Cow::Owned(persona.ssh_banner.clone())),
         auth_rejection_time: Duration::from_millis(100),
@@ -278,7 +314,7 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     let mysql_hostname = config.hostname.clone();
     let mysql_future = async move {
         if let Some(listener) = mysql_listener {
-            mysql::serve(listener, mysql_events, mysql_hostname).await?;
+            mysql::serve(listener, mysql_events, mysql_hostname, mysql_extras).await?;
         } else {
             std::future::pending::<()>().await;
         }
@@ -380,6 +416,14 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
             .http_sqli_bait
             .then(|| Arc::new(sqli::Bait::new(&config.hostname, sqli::MAX_DELAY))),
         games,
+        keys,
+        webshell: config
+            .http_webshell
+            .then(|| Arc::new(web::Webshell::new(&config.hostname, webshell_extras))),
+        desk,
+        trail: trail.clone(),
+        loot,
+        limiter: config.traps.then(Arc::default),
     };
     let http_settings = web_settings.clone();
     let http_future = async move {

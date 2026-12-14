@@ -24,7 +24,21 @@ pub struct SshServer {
     injection: Option<Arc<Injector>>,
     recording_dir: Option<PathBuf>,
     extras: ShellExtras,
+    /// The server's own configuration, for the SSH servers of internal
+    /// hosts reached through a tunnel.
+    config: Option<Arc<russh::server::Config>>,
+    /// The internal host this server stands for, and its address.
+    internal: Option<(String, IpAddr)>,
+    /// Logins tried against the databases of internal hosts, by address.
+    db_attempts: crate::mysql::Attempts,
 }
+
+/// Tunnels one session may have open at once.
+const MAX_TUNNELS: usize = 32;
+/// How long a tunnel to a service that only has a banner stays open.
+const TUNNEL_LIFETIME: Duration = Duration::from_secs(60);
+/// Longest one SFTP read of a bottomless file is held back.
+const MAX_SFTP_DELAY: Duration = Duration::from_secs(2);
 
 /// Longest the output of one command or piece of input is held back.
 const MAX_SHELL_DELAY: Duration = Duration::from_secs(25);
@@ -44,6 +58,9 @@ impl SshServer {
             injection,
             recording_dir,
             extras: ShellExtras::default(),
+            config: None,
+            internal: None,
+            db_attempts: Arc::default(),
         }
     }
 
@@ -56,6 +73,7 @@ impl SshServer {
 
 /// A shell for a new channel, with prompt-injection canaries when enabled and
 /// the peer address is known.
+#[allow(clippy::too_many_arguments)]
 fn new_shell(
     username: Option<&str>,
     hostname: &str,
@@ -64,9 +82,16 @@ fn new_shell(
     peer: Option<SocketAddr>,
     local: Option<IpAddr>,
     extras: &ShellExtras,
+    internal: Option<&(String, IpAddr)>,
 ) -> Shell {
-    let mut shell = Shell::new_with_web_server(username.unwrap_or("ubuntu"), hostname, web_server);
-    if let Some(local) = local {
+    let mut shell = match internal {
+        Some((host, address)) => {
+            Shell::new_with_web_server(username.unwrap_or("ubuntu"), host.clone(), web_server)
+                .on_internal_host(hostname, *address)
+        }
+        None => Shell::new_with_web_server(username.unwrap_or("ubuntu"), hostname, web_server),
+    };
+    if let Some(local) = local.filter(|_| internal.is_none()) {
         shell = shell.with_local_address(local);
     }
     if let Some(peer) = peer {
@@ -96,6 +121,12 @@ pub struct SshSession {
     scp: HashMap<ChannelId, ScpSession>,
     recordings: HashMap<ChannelId, Recorder>,
     disconnected: bool,
+    /// The server this session belongs to.
+    server: SshServer,
+    sftp_delay: Duration,
+    tunnels: Arc<tokio::sync::Semaphore>,
+    /// Channels that are tunnels: what comes in on them is not for a shell.
+    tunnel_channels: std::collections::HashSet<ChannelId>,
 }
 
 impl SshSession {
@@ -124,6 +155,10 @@ impl SshSession {
             scp: HashMap::new(),
             recordings: HashMap::new(),
             disconnected: false,
+            server: server.clone(),
+            sftp_delay: Duration::ZERO,
+            tunnels: Arc::new(tokio::sync::Semaphore::new(MAX_TUNNELS)),
+            tunnel_channels: std::collections::HashSet::new(),
         }
     }
 
@@ -137,6 +172,7 @@ impl SshSession {
                 self.peer_address,
                 self.local_address,
                 &self.extras,
+                self.server.internal.as_ref(),
             )
         })
     }
@@ -372,6 +408,9 @@ struct PortForwardEvent<'a> {
     originator_address: &'a str,
     originator_port: u32,
     channel: &'a str,
+    /// The internal host the target is, if it is one, and whether the port
+    /// is open there.
+    internal: Option<(&'a str, bool)>,
 }
 
 fn record_port_forward(
@@ -400,7 +439,16 @@ fn record_port_forward(
                 Value::from(forward.originator_port),
             ),
             ("channel".into(), Value::String(forward.channel.into())),
-        ]),
+        ])
+        .into_iter()
+        .chain(forward.internal.into_iter().flat_map(|(host, open)| {
+            [
+                ("pivot_target".to_string(), Value::from(host)),
+                ("pivot_reached".to_string(), Value::Bool(open)),
+                ("forward_open".to_string(), Value::Bool(open)),
+            ]
+        }))
+        .collect(),
     );
 }
 
@@ -429,6 +477,7 @@ pub async fn serve(
     listener: tokio::net::TcpListener,
 ) -> std::io::Result<()> {
     let bound_address = listener.local_addr()?;
+    server.config = Some(config.clone());
     loop {
         let (stream, peer) = listener.accept().await?;
         let Some(stream) = crate::central::admit(&server.events, "ssh", stream, peer) else {
@@ -452,6 +501,65 @@ pub async fn serve(
                 Err(error) => log::debug!("SSH handshake from {peer} failed: {error}"),
             }
         });
+    }
+}
+
+/// What an internal host's port does with a tunnel opened to it: the SSH
+/// port is another fake SSH server, the database port the fake database,
+/// and the rest say what their service would and hang up.
+async fn serve_tunnel(
+    server: SshServer,
+    network: Arc<crate::pivot::Network>,
+    host: crate::pivot::Host,
+    port: u16,
+    peer: Option<SocketAddr>,
+    channel: Channel<Msg>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = channel.into_stream();
+    match (port, server.config.clone(), peer) {
+        (22, Some(config), _) => {
+            let mut inner = server.clone();
+            inner.internal = Some((host.name.clone(), IpAddr::V4(host.address)));
+            let handler = SshSession::new(&inner, peer, None);
+            if let Ok(session) = russh::server::run_stream(config, stream, handler).await {
+                let _ = session.await;
+            }
+        }
+        (3306, _, Some(peer)) => {
+            let trail = server.extras.trail.as_ref();
+            let extras = crate::mysql::DbExtras {
+                passwords: trail
+                    .map_or_else(Vec::new, |trail| trail.db_password_candidates(&host.name)),
+                handover: trail
+                    .map_or_else(Vec::new, |trail| trail.handover(&host.name, Some(&network))),
+                seed_name: Some(host.name.clone()),
+            };
+            let _ = crate::mysql::handle_client(
+                stream,
+                peer,
+                server.events.clone(),
+                host.name.clone(),
+                3306,
+                server.db_attempts.clone(),
+                Arc::new(extras),
+            )
+            .await;
+        }
+        _ => {
+            let _ = tokio::time::timeout(TUNNEL_LIFETIME, async {
+                stream
+                    .write_all(network.banner(&host, port).as_bytes())
+                    .await?;
+                let mut input = [0u8; 4096];
+                let length = stream.read(&mut input).await?;
+                stream
+                    .write_all(network.reply(&host, port, &input[..length]).as_bytes())
+                    .await?;
+                stream.shutdown().await
+            })
+            .await;
+        }
     }
 }
 
@@ -483,7 +591,9 @@ impl Handler for SshSession {
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
         persona::jitter().await;
         self.password_attempts += 1;
-        let accepted = password_accepted(password, self.password_attempts);
+        // Root does not log in to the internal hosts: it is earned there.
+        let accepted = password_accepted(password, self.password_attempts)
+            && !(user == "root" && self.server.internal.is_some() && self.extras.trail.is_some());
         let detail = format!("password={password} accepted={accepted}");
         let fields = Map::from_iter([
             ("password".to_string(), Value::String(password.to_string())),
@@ -549,6 +659,7 @@ impl Handler for SshSession {
                 self.peer_address,
                 self.local_address,
                 &self.extras,
+                self.server.internal.as_ref(),
             ),
         );
         let _ = reply.accept().await;
@@ -633,6 +744,9 @@ impl Handler for SshSession {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.tunnel_channels.contains(&channel) {
+            return Ok(());
+        }
         if self.sftp.contains_key(&channel) {
             self.ensure_shell(channel);
             let (response, uploads) = {
@@ -647,6 +761,16 @@ impl Handler for SshSession {
                     log::debug!("SFTP channel {channel:?} rejected malformed packet: {error}");
                     Vec::new()
                 });
+                self.sftp_delay = sftp.take_delay();
+                for path in sftp.take_loot_opened() {
+                    self.events.record_with(
+                        "ssh_loot_transfer",
+                        &self.peer,
+                        self.username.as_deref(),
+                        Some(&path),
+                        Map::from_iter([("path".to_string(), Value::from(path.as_str()))]),
+                    );
+                }
                 (response, sftp.take_uploads())
             };
             record_uploads(
@@ -656,6 +780,10 @@ impl Handler for SshSession {
                 &format!("{channel:?}"),
                 uploads,
             );
+            let delay = std::mem::take(&mut self.sftp_delay);
+            if !delay.is_zero() && !cfg!(any(test, feature = "fuzzing")) {
+                tokio::time::sleep(delay.min(MAX_SFTP_DELAY)).await;
+            }
             if !response.is_empty() {
                 session.data(channel, response)?;
             }
@@ -729,6 +857,21 @@ impl Handler for SshSession {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        // A tunnel reaches the hosts of the made-up network and nothing
+        // else; from one of those hosts it reaches nothing at all.
+        let network = self
+            .extras
+            .network
+            .clone()
+            .filter(|_| self.server.internal.is_none());
+        let host = network
+            .as_ref()
+            .and_then(|network| network.resolve(host_to_connect));
+        let port = u16::try_from(port_to_connect).unwrap_or(0);
+        let open = match (&network, &host) {
+            (Some(network), Some(host)) => network.open_ports(host).contains(&port),
+            _ => false,
+        };
         record_port_forward(
             &self.events,
             &self.peer,
@@ -739,11 +882,38 @@ impl Handler for SshSession {
                 originator_address,
                 originator_port,
                 channel: &format!("{:?}", channel.id()),
+                internal: host.as_ref().map(|host| (host.name.as_str(), open)),
             },
         );
-        reply
-            .reject(ChannelOpenFailure::AdministrativelyProhibited)
-            .await;
+        let (Some(network), Some(host)) = (network, host) else {
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        let Ok(permit) = self.tunnels.clone().try_acquire_owned() else {
+            reply.reject(ChannelOpenFailure::ResourceShortage).await;
+            return Ok(());
+        };
+        if self.tunnel_channels.len() >= 4096 {
+            self.tunnel_channels.clear();
+        }
+        self.tunnel_channels.insert(channel.id());
+        let server = self.server.clone();
+        let peer = self.peer_address;
+        let wait = network.latency(&host) / 8;
+        tokio::spawn(async move {
+            let _permit = permit;
+            if !cfg!(any(test, feature = "fuzzing")) {
+                tokio::time::sleep(wait).await;
+            }
+            if !open {
+                reply.reject(ChannelOpenFailure::ConnectFailed).await;
+                return;
+            }
+            let _ = reply.accept().await;
+            serve_tunnel(server, network, host, port, peer, channel).await;
+        });
         Ok(())
     }
 
@@ -788,7 +958,8 @@ impl Handler for SshSession {
         self.sftp.remove(&channel);
         self.scp.remove(&channel);
         self.recordings.remove(&channel);
-        if self.shells.is_empty() {
+        // A tunnel closing is not the session ending.
+        if !self.tunnel_channels.remove(&channel) && self.shells.is_empty() {
             self.log_disconnect();
         }
         Ok(())
@@ -914,6 +1085,7 @@ mod tests {
                 originator_address: "203.0.113.8",
                 originator_port: 49152,
                 channel: "ChannelId(2)",
+                internal: None,
             },
         );
         let contents = std::fs::read_to_string(&path).unwrap();

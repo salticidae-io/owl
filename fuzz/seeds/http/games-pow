@@ -1,0 +1,4 @@
+GET /games/ladder?format=json&code=l4.0.b23yv.0.0.0.2n4mzcob&move=42&pow=1f3a HTTP/1.1
+Host: a
+Connection: close
+

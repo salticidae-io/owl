@@ -483,6 +483,32 @@ impl Catalog {
         }
     }
 
+    /// The names of the generated tables of `database`.
+    pub(crate) fn table_names(&self, database: &str) -> Vec<String> {
+        self.tables(database)
+    }
+
+    /// The columns and row count of a generated table.
+    pub(crate) fn data_table(&self, database: &str, table: &str) -> Option<(Vec<String>, u64)> {
+        if database == "mysql" || !self.tables(database).iter().any(|name| name == table) {
+            return None;
+        }
+        Some((
+            Self::columns(table)
+                .iter()
+                .map(|column| (*column).to_string())
+                .collect(),
+            self.row_count(database, table),
+        ))
+    }
+
+    /// The value of `column` (lower case) in row `index` of a generated
+    /// table: the same one the SQL injection mimic lets a client read.
+    pub(crate) fn text(&self, database: &str, table: &str, column: &str, index: u64) -> String {
+        let key = format!("{database}.{table}.{column}.{index}");
+        self.made_up(table, column, index, hash(self.seed, key.as_bytes()))
+    }
+
     fn tables(&self, database: &str) -> Vec<String> {
         let fixed = match database {
             "wordpress" => WORDPRESS_TABLES,

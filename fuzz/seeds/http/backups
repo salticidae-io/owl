@@ -1,0 +1,11 @@
+GET /backups/ HTTP/1.1
+Host: a
+
+HEAD /backups/wp-users-with-hashes.csv HTTP/1.1
+Host: a
+
+GET /backups/db-full-2026-12-13.sql HTTP/1.1
+Host: a
+Range: bytes=1048576-1049599
+User-Agent: GPTBot/1.2
+

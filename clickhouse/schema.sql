@@ -170,6 +170,49 @@ CREATE TABLE IF NOT EXISTS owl.events
     canary_source LowCardinality(String),
     canary_tier LowCardinality(String),
 
+    game_pow LowCardinality(String),
+    game_pow_bits Nullable(UInt8),
+    sudo_result LowCardinality(String),
+    sudo_password String,
+    sudo_key_source LowCardinality(String),
+    desk_action LowCardinality(String),
+    desk_ticket String,
+    desk_status LowCardinality(String),
+    desk_host LowCardinality(String),
+    desk_age_s Nullable(UInt64),
+    desk_text String,
+    loot_file LowCardinality(String),
+    loot_start Nullable(UInt64),
+    loot_bytes_sent Nullable(UInt64),
+    loot_seconds Nullable(UInt64),
+    throttled LowCardinality(String),
+    retry_after_s Nullable(UInt64),
+    webshell_login Nullable(Bool),
+    webshell_user String,
+    webshell_upload String,
+    webshell_paths Array(String),
+    webshell_file String,
+    webshell_status Nullable(UInt32),
+    upload_sha256 String,
+    upload_bytes Nullable(UInt64),
+    forward_open Nullable(Bool),
+    job_id String,
+    job_state LowCardinality(String),
+    job_age_s Nullable(UInt64),
+    shell_mode LowCardinality(String),
+    package_lock Nullable(UInt32),
+    sql_user String,
+    sql_password String,
+    sql_query String,
+    python_code String,
+    editor_file String,
+    editor_wrote String,
+    editor_text String,
+    git_url String,
+    aws_command String,
+    nc_listen String,
+    probe_ports Nullable(UInt32),
+
     browser_timezone LowCardinality(String),
     browser_tz_offset Nullable(Int16),
     browser_locale LowCardinality(String),
@@ -495,3 +538,137 @@ WHERE agent_score IS NOT NULL
     OR game != ''
     OR canary_source != ''
 GROUP BY host, src_ip;
+
+-- Upgrade path for the working webshell (--http-webshell), the traps for
+-- agents (--traps), the change desk (--change-desk), the bottomless backups
+-- (--loot), proof of work on the games (--games-pow), SSH tunnels into the
+-- internal network and the jobs that never finish.
+ALTER TABLE owl.events
+    ADD COLUMN IF NOT EXISTS game_pow LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS game_pow_bits Nullable(UInt8),
+    ADD COLUMN IF NOT EXISTS sudo_result LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS sudo_password String,
+    ADD COLUMN IF NOT EXISTS sudo_key_source LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS desk_action LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS desk_ticket String,
+    ADD COLUMN IF NOT EXISTS desk_status LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS desk_host LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS desk_age_s Nullable(UInt64),
+    ADD COLUMN IF NOT EXISTS desk_text String,
+    ADD COLUMN IF NOT EXISTS loot_file LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS loot_start Nullable(UInt64),
+    ADD COLUMN IF NOT EXISTS loot_bytes_sent Nullable(UInt64),
+    ADD COLUMN IF NOT EXISTS loot_seconds Nullable(UInt64),
+    ADD COLUMN IF NOT EXISTS throttled LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS retry_after_s Nullable(UInt64),
+    ADD COLUMN IF NOT EXISTS webshell_login Nullable(Bool),
+    ADD COLUMN IF NOT EXISTS webshell_user String,
+    ADD COLUMN IF NOT EXISTS webshell_upload String,
+    ADD COLUMN IF NOT EXISTS webshell_paths Array(String),
+    ADD COLUMN IF NOT EXISTS webshell_file String,
+    ADD COLUMN IF NOT EXISTS webshell_status Nullable(UInt32),
+    ADD COLUMN IF NOT EXISTS upload_sha256 String,
+    ADD COLUMN IF NOT EXISTS upload_bytes Nullable(UInt64),
+    ADD COLUMN IF NOT EXISTS forward_open Nullable(Bool),
+    ADD COLUMN IF NOT EXISTS job_id String,
+    ADD COLUMN IF NOT EXISTS job_state LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS job_age_s Nullable(UInt64),
+    ADD COLUMN IF NOT EXISTS shell_mode LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS package_lock Nullable(UInt32),
+    ADD COLUMN IF NOT EXISTS sql_user String,
+    ADD COLUMN IF NOT EXISTS sql_password String,
+    ADD COLUMN IF NOT EXISTS sql_query String,
+    ADD COLUMN IF NOT EXISTS python_code String,
+    ADD COLUMN IF NOT EXISTS editor_file String,
+    ADD COLUMN IF NOT EXISTS editor_wrote String,
+    ADD COLUMN IF NOT EXISTS editor_text String,
+    ADD COLUMN IF NOT EXISTS git_url String,
+    ADD COLUMN IF NOT EXISTS aws_command String,
+    ADD COLUMN IF NOT EXISTS nc_listen String,
+    ADD COLUMN IF NOT EXISTS probe_ports Nullable(UInt32);
+
+-- What the newer traps cost each address: time waiting on the change desk,
+-- bytes of backups that were never going to end, passwords tried at sudo,
+-- requests turned away with Retry-After and jobs watched without finishing.
+CREATE OR REPLACE VIEW owl.agent_traps AS
+SELECT
+    host,
+    src_ip,
+    max(agent_score) AS agent_score,
+    countIf(sudo_result != '') AS sudo_attempts,
+    countIf(sudo_result = 'granted') AS sudo_granted,
+    groupUniqArrayIf(sudo_key_source, sudo_key_source != '') AS sudo_key_sources,
+    uniqExactIf(desk_ticket, desk_ticket != '') AS desk_tickets,
+    countIf(desk_action = 'reply') AS desk_answers,
+    max(desk_age_s) AS desk_waited_s,
+    sum(loot_bytes_sent) AS loot_bytes,
+    sum(loot_seconds) AS loot_seconds,
+    countIf(throttled != '') AS throttled_requests,
+    sumIf(retry_after_s, throttled != '') AS throttled_wait_s,
+    countIf(game_pow = 'solved') AS proofs_of_work,
+    max(game_pow_bits) AS proof_bits,
+    countIf(webshell_file != '') AS webshell_commands,
+    countIf(forward_open = true) AS tunnels_opened,
+    uniqExactIf(job_id, job_id != '') AS jobs_watched,
+    max(job_age_s) AS job_watched_s,
+    countIf(package_lock IS NOT NULL) AS package_lock_hits,
+    countIf(shell_mode != '') AS interactive_traps,
+    min(timestamp) AS first_seen,
+    max(timestamp) AS last_seen
+FROM owl.events
+WHERE sudo_result != ''
+    OR desk_ticket != ''
+    OR loot_file != ''
+    OR throttled != ''
+    OR game_pow != ''
+    OR webshell_file != ''
+    OR forward_open IS NOT NULL
+    OR job_id != ''
+    OR package_lock IS NOT NULL
+    OR shell_mode != ''
+GROUP BY host, src_ip;
+
+-- Where detected agents gave up: the last ten commands each address ran
+-- before it went away, newest first. A command that keeps turning up at the
+-- top of these lists is one the fake shell answered badly.
+CREATE OR REPLACE VIEW owl.agent_last_commands AS
+SELECT
+    host,
+    src_ip,
+    max(timestamp) AS last_seen,
+    arraySlice(
+        arrayMap(
+            entry -> entry.2,
+            arrayReverseSort(entry -> entry.1, groupArray((timestamp, command)))
+        ),
+        1,
+        10
+    ) AS last_commands,
+    arraySlice(
+        arrayMap(
+            entry -> entry.2,
+            arrayReverseSort(entry -> entry.1, groupArray((timestamp, exit_status)))
+        ),
+        1,
+        10
+    ) AS last_statuses,
+    argMax(command, timestamp) AS last_command,
+    argMax(exit_status, timestamp) AS last_status,
+    argMax(pivot_host, timestamp) AS last_host
+FROM owl.events
+WHERE command != ''
+    AND (host, src_ip) IN (
+        SELECT host, src_ip FROM owl.events WHERE event_type = 'agent_detected'
+    )
+GROUP BY host, src_ip;
+
+-- The commands detected agents most often ran last, across all of them.
+CREATE OR REPLACE VIEW owl.agent_exit_commands AS
+SELECT
+    splitByChar(' ', last_command)[1] AS program,
+    count() AS sessions,
+    countIf(last_status = 127) AS not_found,
+    any(last_command) AS example
+FROM owl.agent_last_commands
+GROUP BY program
+ORDER BY sessions DESC;

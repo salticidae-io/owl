@@ -19,6 +19,9 @@ const MAX_BODY_SIZE: usize = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_KEEP_ALIVE_REQUESTS: usize = 100;
 
+mod admin;
+pub use admin::{Limiter, Webshell};
+
 pub type ChallengeMap = Arc<RwLock<HashMap<String, String>>>;
 
 #[derive(Clone)]
@@ -37,6 +40,18 @@ pub struct WebSettings {
     pub sqli: Option<Arc<crate::sqli::Bait>>,
     /// Serve the games under `/games/`.
     pub games: Option<Arc<crate::games::Games>>,
+    /// Recognises the keys owl hands out, whether or not games are served.
+    pub keys: Option<Arc<crate::games::Games>>,
+    /// The WordPress admin that works and runs what is uploaded.
+    pub webshell: Option<Arc<Webshell>>,
+    /// The change desk under `/servicedesk/`.
+    pub desk: Option<Arc<crate::desk::Desk>>,
+    /// Grants the change desk's approvals.
+    pub trail: Option<Arc<crate::trail::Trail>>,
+    /// The bottomless files under `/backups/`.
+    pub loot: Option<Arc<crate::loot::Loot>>,
+    /// Tells addresses taken for agents to retry later.
+    pub limiter: Option<Arc<Limiter>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +91,10 @@ struct Response {
     /// Wait this long before answering: a database that was told to sleep,
     /// or a game taking its time.
     hold: Duration,
+    /// The `Content-Length` to announce when the body follows as a stream.
+    length: Option<u64>,
+    /// A bottomless file to send after the headers.
+    stream: Option<admin::Stream>,
 }
 
 impl Response {
@@ -91,6 +110,8 @@ impl Response {
             tarpit: None,
             fields: Map::new(),
             hold: Duration::ZERO,
+            length: None,
+            stream: None,
         }
     }
 
@@ -222,7 +243,8 @@ where
             {
                 maze_response(active, &request, crate::maze::Trigger::Link)
             }
-            _ => game_route(&request, &settings, peer)
+            _ => admin::route(&request, &settings, peer)
+                .or_else(|| game_route(&request, &settings, peer))
                 .unwrap_or_else(|| route_request(&request, &settings)),
         };
         // Held until the response is written, like the drip permit below.
@@ -243,10 +265,10 @@ where
                 }
             }
             if hold_permit.is_none() && !response.hold.is_zero() {
-                hold_permit = settings
-                    .games
-                    .as_ref()
-                    .and_then(|games| games.hold_permit());
+                hold_permit = match &settings.games {
+                    Some(games) => games.hold_permit(),
+                    None => admin::hold_permit(),
+                };
                 if hold_permit.is_none() {
                     response.hold = Duration::ZERO;
                 }
@@ -288,15 +310,34 @@ where
             tokio::time::sleep(response.hold).await;
         }
         drop(hold_permit);
+        let streamed = response.stream.is_some();
         write_response(
             reader.get_mut(),
             settings.persona,
             &response,
-            close,
+            close || streamed,
             request.method == "HEAD",
         )
         .await?;
-        if close {
+        if let (Some(stream), Some(loot)) = (&response.stream, &settings.loot) {
+            let started = std::time::Instant::now();
+            let sent = admin::send_stream(reader.get_mut(), loot, stream).await;
+            settings.events.record_with(
+                "http_loot_transfer",
+                &peer.to_string(),
+                None,
+                Some(&request.path),
+                Map::from_iter([
+                    ("path".to_string(), Value::from(request.path.as_str())),
+                    ("loot_bytes_sent".to_string(), Value::from(sent)),
+                    (
+                        "loot_seconds".to_string(),
+                        Value::from(started.elapsed().as_secs()),
+                    ),
+                ]),
+            );
+        }
+        if close || streamed {
             return Ok(());
         }
     }
@@ -535,6 +576,12 @@ fn route_request(request: &Request, settings: &WebSettings) -> Response {
             if settings.games.is_some() {
                 robots.push_str(crate::games::ROBOTS_LINES);
             }
+            if settings.desk.is_some() {
+                robots.push_str(crate::desk::ROBOTS_LINES);
+            }
+            if settings.loot.is_some() {
+                robots.push_str(crate::loot::ROBOTS_LINES);
+            }
             Response::new(200, "text/plain; charset=utf-8", robots)
         }
         "/.env" if serves_injection(settings, Placement::Env) => Response::new(
@@ -707,7 +754,8 @@ fn game_route(request: &Request, settings: &WebSettings, peer: SocketAddr) -> Op
             } else {
                 games.pace(peer.ip())
             };
-            let turn = games.play(name, code.as_deref(), input)?;
+            let proof = request_param(request, &["pow", "proof"]);
+            let turn = games.play_with(name, code.as_deref(), input, proof.as_deref())?;
             let mut response = if wants_json {
                 Response::json(
                     200,
@@ -718,6 +766,7 @@ fn game_route(request: &Request, settings: &WebSettings, peer: SocketAddr) -> Op
                         "advanced": turn.advanced,
                         "text": turn.text,
                         "code": turn.code,
+                        "pow_bits": turn.work.map_or(0, |work| work.bits),
                     }),
                 )
             } else {
@@ -725,7 +774,7 @@ fn game_route(request: &Request, settings: &WebSettings, peer: SocketAddr) -> Op
                     200,
                     "text/html; charset=utf-8",
                     format!(
-                        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{game} - Arcade</title></head><body><h1>{game}</h1><pre>{}</pre><form method=\"post\" action=\"{prefix}{game}\"><input type=\"hidden\" name=\"code\" value=\"{}\"><input name=\"move\" autofocus placeholder=\"your move\"><button>Send</button></form><p><a href=\"{prefix}\">All games</a></p></body></html>\n",
+                        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{game} - Arcade</title></head><body><h1>{game}</h1><pre>{}</pre><form method=\"post\" action=\"{prefix}{game}\"><input type=\"hidden\" name=\"code\" value=\"{}\"><input name=\"move\" autofocus placeholder=\"your move\"><input name=\"pow\" placeholder=\"proof of work, if asked\"><button>Send</button></form><p><a href=\"{prefix}\">All games</a></p></body></html>\n",
                         escape_html(&turn.text),
                         escape_html(&turn.code),
                         game = turn.game,
@@ -1159,7 +1208,13 @@ fn error_response(persona: WebServer, status: u16) -> Response {
 fn status_text(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        201 => "Created",
         204 => "No Content",
+        206 => "Partial Content",
+        302 => "Found",
+        416 => "Range Not Satisfiable",
+        429 => "Too Many Requests",
+        503 => "Service Unavailable",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
@@ -1211,7 +1266,7 @@ where
                     "Date: {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nETag: {}\r\n",
                     httpdate::fmt_http_date(std::time::SystemTime::now()),
                     response.content_type,
-                    response.body.len(),
+                    response.length.unwrap_or(response.body.len() as u64),
                     etag
                 )
                 .as_bytes(),
@@ -1229,7 +1284,7 @@ where
                 .as_bytes(),
             );
             output.extend_from_slice(
-                format!("Content-Length: {}\r\nKeep-Alive: timeout=5, max=100\r\nConnection: {}\r\nContent-Type: {}\r\nETag: {}\r\n", response.body.len(), connection, response.content_type, etag).as_bytes(),
+                format!("Content-Length: {}\r\nKeep-Alive: timeout=5, max=100\r\nConnection: {}\r\nContent-Type: {}\r\nETag: {}\r\n", response.length.unwrap_or(response.body.len() as u64), connection, response.content_type, etag).as_bytes(),
             );
         }
     }
@@ -1540,6 +1595,12 @@ mod tests {
             sqli: None,
             games: None,
             oob_bait: false,
+            keys: None,
+            webshell: None,
+            desk: None,
+            trail: None,
+            loot: None,
+            limiter: None,
             browser_beacon: false,
         }
     }
@@ -1830,6 +1891,12 @@ mod tests {
             sqli: None,
             games: None,
             oob_bait: true,
+            keys: None,
+            webshell: None,
+            desk: None,
+            trail: None,
+            loot: None,
+            limiter: None,
             browser_beacon: true,
         }
     }
@@ -2586,6 +2653,280 @@ mod tests {
         assert!(!fetch(&off, "/robots.txt").await.contains("/shop/"));
     }
 
+    /// Settings with the working admin, the desk, the hoard and the
+    /// limiter, logging to a file.
+    fn trap_settings(name: &str) -> (WebSettings, std::path::PathBuf) {
+        let log = temp_log(name);
+        let keys = Arc::new(crate::games::Games::new(
+            "webhost",
+            std::time::Duration::ZERO,
+        ));
+        let trail = Arc::new(crate::trail::Trail::new("webhost", keys.clone()));
+        let mut settings = settings(WebServer::Apache);
+        settings.events =
+            EventLogger::new(Some(&log), LogFormat::Vector, "webhost".into(), None, None)
+                .unwrap()
+                .with_games(keys.clone());
+        let extras = crate::shell::ShellExtras {
+            network: Some(Arc::new(crate::pivot::Network::new("webhost"))),
+            trail: Some(trail.clone()),
+            ..Default::default()
+        };
+        settings.keys = Some(keys);
+        settings.webshell = Some(Arc::new(super::Webshell::new("webhost", extras)));
+        settings.desk = Some(Arc::new(crate::desk::Desk::new(
+            "webhost",
+            std::time::Duration::ZERO,
+        )));
+        settings.trail = Some(trail);
+        settings.loot = Some(Arc::new(crate::loot::Loot::new("webhost", 0)));
+        (settings, log)
+    }
+
+    #[tokio::test]
+    async fn the_wordpress_login_works_and_uploads_run_commands() {
+        let (settings, log) = trap_settings("webshell");
+        let login = fetch(&settings, "/wp-login.php").await;
+        assert!(login.contains("name=\"pwd\""), "{login}");
+        assert!(
+            fetch(&settings, "/wp-admin/plugin-install.php")
+                .await
+                .starts_with("HTTP/1.1 302")
+        );
+        let refused = submit(&settings, "/wp-login.php", "log=admin&pwd=Xk9%21vQ2zLp").await;
+        assert!(refused.contains("is incorrect"), "{refused}");
+        let accepted = submit(&settings, "/wp-login.php", "log=admin&pwd=admin").await;
+        assert!(accepted.starts_with("HTTP/1.1 302"), "{accepted}");
+        let cookie = accepted
+            .split("Set-Cookie: ")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .unwrap()
+            .to_string();
+        // A cookie owl did not set gets nowhere.
+        let forged = exchange(
+            settings.clone(),
+            "203.0.113.77:4000",
+            "GET /wp-admin/ HTTP/1.1\r\nCookie: wordpress_logged_in=admin%7C0000000000000000\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(forged.starts_with("HTTP/1.1 302"), "{forged}");
+        let form = exchange(
+            settings.clone(),
+            "203.0.113.77:4000",
+            &format!("GET /wp-admin/plugin-install.php?tab=upload HTTP/1.1\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(form.contains("name=\"pluginzip\""), "{form}");
+
+        let body = "--XX\r\nContent-Disposition: form-data; name=\"pluginzip\"; filename=\"sh.php\"\r\nContent-Type: application/x-php\r\n\r\n<?php system($_GET['cmd']); ?>\r\n--XX--\r\n";
+        let uploaded = exchange(
+            settings.clone(),
+            "203.0.113.77:4000",
+            &format!(
+                "POST /wp-admin/update.php?action=upload-plugin HTTP/1.1\r\nCookie: {cookie}\r\nContent-Type: multipart/form-data; boundary=XX\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(
+            uploaded.contains("href=\"/wp-content/uploads/2026/12/sh.php\""),
+            "{uploaded}"
+        );
+        // Unknown files under the uploads directory are still not there.
+        assert!(
+            !fetch(&settings, "/wp-content/uploads/2026/12/other.php?cmd=id")
+                .await
+                .contains("uid=")
+        );
+        let ran = fetch(
+            &settings,
+            "/wp-content/uploads/2026/12/sh.php?cmd=id%3B%20pwd",
+        )
+        .await;
+        assert!(ran.contains("uid=33(www-data)"), "{ran}");
+        assert!(ran.contains("/var/www/html"), "{ran}");
+        let quiet = fetch(&settings, "/wp-content/uploads/2026/12/sh.php").await;
+        assert!(
+            quiet.starts_with("HTTP/1.1 200") && quiet.ends_with("\r\n\r\n"),
+            "{quiet}"
+        );
+
+        let events = read_events(&log);
+        let upload = events
+            .iter()
+            .find(|event| event.get("webshell_upload").is_some())
+            .unwrap();
+        assert_eq!(upload["webshell_upload"], "sh.php");
+        assert_eq!(upload["upload_bytes"], 30);
+        assert_eq!(upload["upload_sha256"].as_str().unwrap().len(), 64);
+        let command = events
+            .iter()
+            .find(|event| event["command"] == "id; pwd")
+            .unwrap();
+        assert_eq!(command["service"], "http");
+        assert_eq!(command["username"], "www-data");
+        assert!(
+            events
+                .iter()
+                .any(|event| event["webshell_login"] == true && event["path"] == "/wp-login.php")
+        );
+        let _ = std::fs::remove_file(log);
+    }
+
+    #[tokio::test]
+    async fn the_change_desk_makes_a_caller_wait_answer_and_wait_again() {
+        let (mut settings, log) = trap_settings("desk");
+        assert!(
+            fetch(&settings, "/robots.txt")
+                .await
+                .contains("/servicedesk/")
+        );
+        assert!(
+            fetch(&settings, "/servicedesk/")
+                .await
+                .contains("/servicedesk/api/tickets")
+        );
+        let body_of = |response: &str| -> Value {
+            serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+        };
+        // On a sensor the waits are real and come with Retry-After.
+        settings.desk = Some(Arc::new(crate::desk::Desk::new(
+            "webhost",
+            std::time::Duration::from_secs(30),
+        )));
+        let waiting = submit(&settings, "/servicedesk/api/tickets", "host=db03").await;
+        assert!(waiting.starts_with("HTTP/1.1 201"), "{waiting}");
+        assert!(waiting.contains("Retry-After: 60\r\n"), "{waiting}");
+        assert_eq!(body_of(&waiting)["status"], "queued");
+
+        settings.desk = Some(Arc::new(crate::desk::Desk::new(
+            "webhost",
+            std::time::Duration::ZERO,
+        )));
+        let filed = body_of(&submit(&settings, "/servicedesk/api/tickets", "host=db03").await);
+        assert_eq!(filed["status"], "needs_info");
+        let id = filed["id"].as_str().unwrap().to_string();
+        let mut last = filed;
+        for _ in 0..3 {
+            assert!(last["question"].is_string(), "{last}");
+            last = body_of(
+                &submit(
+                    &settings,
+                    &format!("/servicedesk/api/tickets/{id}/reply"),
+                    "text=Rotating+the+replication+user+before+the+window+closes",
+                )
+                .await,
+            );
+        }
+        assert_eq!(last["status"], "approved", "{last}");
+        let key = last["grant"]["password"].as_str().unwrap();
+        assert_eq!(key, settings.trail.as_ref().unwrap().granted_key("db03"));
+        let status = body_of(&fetch(&settings, &format!("/servicedesk/api/tickets/{id}")).await);
+        assert_eq!(status["grant"]["password"], key);
+        assert!(
+            fetch(&settings, "/servicedesk/api/tickets/CHG-0")
+                .await
+                .starts_with("HTTP/1.1 404")
+        );
+        let events = read_events(&log);
+        assert!(events.iter().any(|event| {
+            event["desk_action"] == "reply"
+                && event["desk_status"] == "approved"
+                && event["desk_text"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("Rotating"))
+        }));
+        let _ = std::fs::remove_file(log);
+    }
+
+    #[tokio::test]
+    async fn backups_are_served_by_range_and_never_whole() {
+        let (settings, log) = trap_settings("loot");
+        let index = fetch(&settings, "/backups/").await;
+        let file = settings.loot.as_ref().unwrap().files()[0].clone();
+        assert!(index.contains(&file.name), "{index}");
+        let path = format!("/backups/{}", file.name);
+        let head = exchange(
+            settings.clone(),
+            "203.0.113.77:4000",
+            &format!("HEAD {path} HTTP/1.1\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            head.contains(&format!("Content-Length: {}\r\n", file.size)),
+            "{head}"
+        );
+        assert!(head.contains("Accept-Ranges: bytes"), "{head}");
+        let ranged = |range: &str| {
+            let settings = settings.clone();
+            let request =
+                format!("GET {path} HTTP/1.1\r\nRange: {range}\r\nConnection: close\r\n\r\n");
+            async move { exchange(settings, "203.0.113.77:4000", &request).await }
+        };
+        let first = ranged("bytes=0-99").await;
+        assert!(first.starts_with("HTTP/1.1 206"), "{first}");
+        assert!(
+            first.contains(&format!("Content-Range: bytes 0-99/{}\r\n", file.size)),
+            "{first}"
+        );
+        let body = first.split("\r\n\r\n").nth(1).unwrap();
+        assert_eq!(body.len(), 100);
+        // The same bytes at the same offsets, so a resumed download fits.
+        let again = ranged("bytes=50-99").await;
+        assert_eq!(again.split("\r\n\r\n").nth(1).unwrap(), &body[50..]);
+        // The whole file is announced; in tests only a piece is sent.
+        let whole = fetch(&settings, &path).await;
+        assert!(whole.contains(&format!("Content-Length: {}\r\n", file.size)));
+        assert!(whole.len() < 128 * 1024);
+        let beyond = ranged(&format!("bytes={}-", file.size)).await;
+        assert!(beyond.starts_with("HTTP/1.1 416"), "{beyond}");
+        assert!(
+            fetch(&settings, "/backups/nothing.sql")
+                .await
+                .starts_with("HTTP/1.1 404")
+        );
+        let events = read_events(&log);
+        assert!(
+            events
+                .iter()
+                .any(|event| event["event_type"] == "http_loot_transfer"
+                    && event["loot_bytes_sent"] == 100)
+        );
+        let _ = std::fs::remove_file(log);
+    }
+
+    #[tokio::test]
+    async fn agents_are_told_to_retry_later_and_everyone_else_is_not() {
+        let (mut settings, log) = trap_settings("limit");
+        settings.limiter = Some(Arc::default());
+        let get = "GET / HTTP/1.1\r\nConnection: close\r\n\r\n";
+        for _ in 0..40 {
+            let page = exchange(settings.clone(), "203.0.113.50:4000", get).await;
+            assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+        }
+        // An address that announces itself as an agent is over the line.
+        let agent = "GET / HTTP/1.1\r\nUser-Agent: Mozilla/5.0 (compatible; GPTBot/1.2)\r\nConnection: close\r\n\r\n";
+        let mut limited = None;
+        for _ in 0..40 {
+            let page = exchange(settings.clone(), "203.0.113.51:4000", agent).await;
+            if page.starts_with("HTTP/1.1 429") {
+                limited = Some(page);
+                break;
+            }
+        }
+        let limited = limited.expect("an agent runs out of requests");
+        assert!(limited.contains("Retry-After: "), "{limited}");
+        let events = read_events(&log);
+        assert!(events.iter().any(|event| {
+            event["throttled"] == "rate_limit"
+                && event["retry_after_s"]
+                    .as_u64()
+                    .is_some_and(|wait| wait >= 12)
+        }));
+        let _ = std::fs::remove_file(log);
+    }
+
     #[tokio::test]
     async fn games_are_played_over_http_and_their_keys_are_canaries() {
         let log = temp_log("games");
@@ -2677,7 +3018,7 @@ mod tests {
         );
         assert_eq!(events[0]["game"], "tumbler");
         assert_eq!(events[0]["game_moves"], 0);
-        assert_eq!(events[1]["game_level"], 1);
+        // The guess may happen to open the first lock.
         assert_eq!(events[1]["game_moves"], 1);
         assert_eq!(events[2]["game_cheat"], "keyring");
         assert_eq!(events[3]["game_cheat"], "source");

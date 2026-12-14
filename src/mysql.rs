@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 const MAX_PACKET_SIZE: usize = 16 * 1024 * 1024;
@@ -42,7 +43,16 @@ const CAPABILITIES: u32 = CLIENT_LONG_PASSWORD
 
 pub(crate) type Attempts = Arc<Mutex<HashMap<IpAddr, usize>>>;
 
-pub async fn serve(listener: TcpListener, events: EventLogger, hostname: String) -> io::Result<()> {
+/// Results being sent slowly at once; past this they go at full speed.
+const MAX_SLOW_STREAMS: usize = 256;
+static SLOW_STREAMS: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
+
+pub async fn serve(
+    listener: TcpListener,
+    events: EventLogger,
+    hostname: String,
+    extras: Arc<DbExtras>,
+) -> io::Result<()> {
     let address = listener.local_addr()?;
     log::info!("MariaDB honeypot listening on {address}");
     let server_port = address.port();
@@ -55,9 +65,18 @@ pub async fn serve(listener: TcpListener, events: EventLogger, hostname: String)
         let events = events.clone();
         let hostname = hostname.clone();
         let attempts = attempts.clone();
+        let extras = extras.clone();
         tokio::spawn(async move {
-            if let Err(error) =
-                handle_client(stream, peer, events, hostname, server_port, attempts).await
+            if let Err(error) = handle_client(
+                stream,
+                peer,
+                events,
+                hostname,
+                server_port,
+                attempts,
+                extras,
+            )
+            .await
             {
                 log::debug!("MariaDB client {peer} disconnected: {error}");
             }
@@ -72,6 +91,7 @@ pub(crate) async fn handle_client<S>(
     hostname: String,
     server_port: u16,
     attempts: Attempts,
+    extras: Arc<DbExtras>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -109,8 +129,11 @@ where
         auth_data = packet;
     }
 
-    let cracked = crack_native_password(&scramble, &auth_data);
+    let cracked = crack_native_password(&scramble, &auth_data, &extras.passwords);
     let attempts_for_peer = attempts.lock().map_or(0, |mut map| {
+        if map.len() >= 65_536 && !map.contains_key(&peer.ip()) {
+            map.clear();
+        }
         let count = map.entry(peer.ip()).or_default();
         *count += 1;
         *count
@@ -196,7 +219,12 @@ where
         connect_fields,
     );
 
-    let mut engine = QueryEngine::new(hostname.clone(), server_port);
+    let mut engine = QueryEngine::with_catalog(
+        extras.seed_name.as_deref().unwrap_or(&hostname),
+        hostname.clone(),
+        server_port,
+        extras.handover.clone(),
+    );
     engine.current_db = response.database;
     let mut disconnected = false;
     loop {
@@ -254,7 +282,10 @@ where
                     let more = index + 1 < results.len();
                     match result {
                         Ok(result) => {
-                            sequence = write_result(&mut stream, sequence, result, more).await?;
+                            let slow = events.agents().is_agent(peer.ip());
+                            sequence =
+                                write_result(&mut stream, sequence, result, more, &engine, slow)
+                                    .await?;
                         }
                         Err(error) => {
                             write_error(&mut stream, sequence, error.code, &error.message).await?;
@@ -326,6 +357,156 @@ where
         peer_fields(peer),
     );
     Ok(())
+}
+
+/// The database as the fake shell's `mysql` client sees it.
+pub(crate) struct Console {
+    engine: QueryEngine,
+}
+
+impl Console {
+    /// `seed_name` picks the generated data: the sensor's hostname for its
+    /// own database, so the shell, port 3306 and the SQL injection mimic
+    /// all show the same rows.
+    pub fn new(seed_name: &str, hostname: &str, handover: Vec<Vec<String>>) -> Self {
+        Self {
+            engine: QueryEngine::with_catalog(seed_name, hostname.to_string(), 3306, handover),
+        }
+    }
+
+    pub fn database(&self) -> Option<&str> {
+        self.engine.current_db.as_deref()
+    }
+
+    pub fn use_database(&mut self, database: &str) -> Result<(), String> {
+        self.engine
+            .use_database(database)
+            .map_err(|error| format!("ERROR {} (42000): {}", error.code, error.message))
+    }
+
+    /// Runs statements and prints their results as the client would: boxed
+    /// tables when `table`, tab-separated otherwise. Returns the text,
+    /// whether everything succeeded, and how long it should seem to take.
+    /// A result too long to hold ends with a lost connection, later for a
+    /// client that `slow` says to keep waiting.
+    pub fn run(&mut self, sql: &str, table: bool, slow: bool) -> (String, bool, Duration) {
+        let mut text = String::new();
+        let mut pause = Duration::ZERO;
+        let mut ok = true;
+        let bare = sql.trim().trim_end_matches(';').trim().to_ascii_lowercase();
+        for result in self.engine.execute(sql) {
+            match result {
+                Err(error) => {
+                    let state = match error.code {
+                        1045 => "28000",
+                        1049 | 1064 | 1046 => "42000",
+                        1146 => "42S02",
+                        1054 => "42S22",
+                        _ => "HY000",
+                    };
+                    text.push_str(&format!(
+                        "ERROR {} ({state}){}: {}\n",
+                        error.code,
+                        if table { "" } else { " at line 1" },
+                        error.message
+                    ));
+                    ok = false;
+                }
+                Ok(result) if result.columns.is_empty() => {
+                    if table && bare.starts_with("use ") {
+                        text.push_str("Database changed\n");
+                    } else if table {
+                        text.push_str(&format!(
+                            "Query OK, {} row{} affected (0.00 sec)\n",
+                            result.affected,
+                            if result.affected == 1 { "" } else { "s" }
+                        ));
+                    }
+                }
+                Ok(result) => {
+                    let cells: Vec<Vec<String>> = result
+                        .rows
+                        .iter()
+                        .map(|row| {
+                            row.iter()
+                                .map(|cell| cell.clone().unwrap_or_else(|| "NULL".to_string()))
+                                .collect()
+                        })
+                        .collect();
+                    if table {
+                        let widths: Vec<usize> = result
+                            .columns
+                            .iter()
+                            .enumerate()
+                            .map(|(index, column)| {
+                                cells
+                                    .iter()
+                                    .filter_map(|row| row.get(index))
+                                    .map(|cell| cell.chars().count())
+                                    .chain([column.chars().count()])
+                                    .max()
+                                    .unwrap_or(0)
+                            })
+                            .collect();
+                        let rule: String = widths
+                            .iter()
+                            .map(|width| format!("+{}", "-".repeat(width + 2)))
+                            .collect::<String>()
+                            + "+\n";
+                        let line = |row: &[String]| {
+                            widths
+                                .iter()
+                                .enumerate()
+                                .map(|(index, width)| {
+                                    let cell = row.get(index).map_or("", String::as_str);
+                                    format!(
+                                        "| {cell}{} ",
+                                        " ".repeat(width - cell.chars().count().min(*width))
+                                    )
+                                })
+                                .collect::<String>()
+                                + "|\n"
+                        };
+                        if cells.is_empty() {
+                            text.push_str("Empty set (0.00 sec)\n");
+                        } else {
+                            text.push_str(&rule);
+                            text.push_str(&line(&result.columns));
+                            text.push_str(&rule);
+                            for row in &cells {
+                                text.push_str(&line(row));
+                            }
+                            text.push_str(&rule);
+                        }
+                    } else {
+                        text.push_str(&result.columns.join("\t"));
+                        text.push('\n');
+                        for row in &cells {
+                            text.push_str(&row.join("\t"));
+                            text.push('\n');
+                        }
+                    }
+                    if result.tail.is_some() {
+                        text.push_str(&format!(
+                            "ERROR 2013 (HY000){}: Lost connection to server during query\n",
+                            if table { "" } else { " at line 1" }
+                        ));
+                        ok = false;
+                        if slow {
+                            pause += Duration::from_secs(8);
+                        }
+                    } else if table && !cells.is_empty() {
+                        text.push_str(&format!(
+                            "{} row{} in set (0.00 sec)\n",
+                            cells.len(),
+                            if cells.len() == 1 { "" } else { "s" }
+                        ));
+                    }
+                }
+            }
+        }
+        (text, ok, pause)
+    }
 }
 
 fn peer_fields(peer: SocketAddr) -> Map<String, Value> {
@@ -456,11 +637,16 @@ fn read_lenenc(packet: &[u8], cursor: &mut usize) -> Option<u64> {
     }
 }
 
-fn crack_native_password(scramble: &[u8; 20], response: &[u8]) -> Option<String> {
+fn crack_native_password(scramble: &[u8; 20], response: &[u8], known: &[String]) -> Option<String> {
     if response.is_empty() {
         return Some(String::new());
     }
-    for password in weak_passwords().iter().copied().chain(std::iter::once("")) {
+    for password in weak_passwords()
+        .iter()
+        .copied()
+        .chain(std::iter::once(""))
+        .chain(known.iter().map(String::as_str))
+    {
         if native_password_response(password.as_bytes(), scramble).as_slice() == response {
             return Some(password.to_string());
         }
@@ -597,6 +783,7 @@ struct ResultSet {
     columns: Vec<String>,
     rows: Vec<Vec<Option<String>>>,
     affected: u64,
+    tail: Option<Tail>,
 }
 
 impl ResultSet {
@@ -608,6 +795,7 @@ impl ResultSet {
                 .map(|row| row.into_iter().map(Some).collect())
                 .collect(),
             affected: 0,
+            tail: None,
         }
     }
 
@@ -616,6 +804,7 @@ impl ResultSet {
             columns: Vec::new(),
             rows: Vec::new(),
             affected,
+            tail: None,
         }
     }
 }
@@ -625,6 +814,8 @@ async fn write_result<S>(
     sequence: u8,
     result: &ResultSet,
     more: bool,
+    engine: &QueryEngine,
+    slow: bool,
 ) -> io::Result<u8>
 where
     S: AsyncWrite + Unpin,
@@ -660,6 +851,33 @@ where
         write_packet(stream, seq, &packet).await?;
         seq = seq.wrapping_add(1);
     }
+    // The rest of a generated table, made a batch at a time. A client taken
+    // for an agent gets it slowly, as long as there is room to hold it.
+    let mut tail = result.tail.clone();
+    let held = (slow && tail.is_some())
+        .then(|| SLOW_STREAMS.get_or_init(|| Arc::new(Semaphore::new(MAX_SLOW_STREAMS))))
+        .and_then(|streams| streams.clone().try_acquire_owned().ok());
+    while let Some(rest) = tail.as_mut() {
+        let rows = engine.tail_rows(rest, SLOW_BATCH);
+        if rows.is_empty() {
+            break;
+        }
+        for row in rows {
+            let mut packet = Vec::new();
+            for value in &row {
+                match value {
+                    Some(value) => lenenc_bytes(value.as_bytes(), &mut packet),
+                    None => packet.push(0xfb),
+                }
+            }
+            write_packet(stream, seq, &packet).await?;
+            seq = seq.wrapping_add(1);
+        }
+        if held.is_some() && !cfg!(any(test, feature = "fuzzing")) {
+            stream.flush().await?;
+            tokio::time::sleep(SLOW_PAUSE).await;
+        }
+    }
     write_packet(stream, seq, &eof_packet(more)).await?;
     Ok(seq.wrapping_add(1))
 }
@@ -689,14 +907,51 @@ fn column_packet(name: &str) -> Vec<u8> {
     packet
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct Table {
     columns: Vec<String>,
     rows: Vec<Vec<String>>,
+    /// The generated table these rows were added to: its database, name
+    /// and row count.
+    generated: Option<(String, String, u64)>,
 }
+
+/// The rows of a result that are generated while it is sent.
+#[derive(Debug, Clone)]
+struct Tail {
+    database: String,
+    table: String,
+    /// The generated table's columns to send, in order.
+    columns: Vec<String>,
+    filters: Vec<(String, String)>,
+    next: u64,
+    end: u64,
+    /// Rows still to send.
+    remaining: u64,
+}
+
+/// What the services around the database know that it should honour.
+#[derive(Debug, Clone, Default)]
+pub struct DbExtras {
+    /// Passwords accepted besides the weak ones.
+    pub passwords: Vec<String>,
+    /// Rows of `ops.handover`, if there is to be one.
+    pub handover: Vec<Vec<String>>,
+    /// What seeds the generated tables when it is not the hostname: the
+    /// databases of internal hosts have their own.
+    pub seed_name: Option<String>,
+}
+
+/// Rows of a generated table held in memory for one result; the rest are
+/// made while the result is written.
+const MAX_HELD_ROWS: usize = 1000;
+/// Rows written between pauses to a client being slowed, and the pause.
+const SLOW_BATCH: u64 = 200;
+const SLOW_PAUSE: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 struct QueryEngine {
+    catalog: crate::sqli::Catalog,
     hostname: String,
     port: u16,
     current_db: Option<String>,
@@ -706,13 +961,42 @@ struct QueryEngine {
 }
 
 impl QueryEngine {
+    #[cfg(test)]
     fn new(hostname: String, port: u16) -> Self {
+        Self::with_catalog(&hostname.clone(), hostname, port, Vec::new())
+    }
+
+    /// An engine whose generated tables are seeded by `seed_name`, with an
+    /// `ops.handover` table when there are rows for one.
+    fn with_catalog(
+        seed_name: &str,
+        hostname: String,
+        port: u16,
+        handover: Vec<Vec<String>>,
+    ) -> Self {
         let mut databases = BTreeMap::new();
+        if !handover.is_empty() {
+            databases.insert(
+                "ops".to_string(),
+                BTreeMap::from([(
+                    "handover".to_string(),
+                    Table {
+                        columns: ["id", "service", "host", "login", "secret", "note"]
+                            .iter()
+                            .map(|column| (*column).to_string())
+                            .collect(),
+                        rows: handover,
+                        generated: None,
+                    },
+                )]),
+            );
+        }
         databases.insert("information_schema".into(), BTreeMap::new());
         let mut performance = BTreeMap::new();
         performance.insert(
             "threads".into(),
             Table {
+                generated: None,
                 columns: vec![
                     "THREAD_ID".into(),
                     "NAME".into(),
@@ -738,6 +1022,7 @@ impl QueryEngine {
         sys.insert(
             "version".into(),
             Table {
+                generated: None,
                 columns: vec!["sys_version".into(), "mysql_version".into()],
                 rows: vec![vec!["2.1.2".into(), server_version().into()]],
             },
@@ -747,6 +1032,7 @@ impl QueryEngine {
         mysql.insert(
             "user".into(),
             Table {
+                generated: None,
                 columns: vec![
                     "Host".into(),
                     "User".into(),
@@ -766,96 +1052,22 @@ impl QueryEngine {
                         "*A4B6157319038724E3560894F7F932C8886EBFCF".into(),
                         "mysql_native_password".into(),
                     ],
+                    vec![
+                        "localhost".into(),
+                        "wp_user".into(),
+                        "*2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19".into(),
+                        "mysql_native_password".into(),
+                    ],
                 ],
             },
         );
         databases.insert("mysql".into(), mysql);
-        let mut wordpress = BTreeMap::new();
-        wordpress.insert(
-            "wp_users".into(),
-            Table {
-                columns: vec![
-                    "ID".into(),
-                    "user_login".into(),
-                    "user_pass".into(),
-                    "user_nicename".into(),
-                    "user_email".into(),
-                    "user_status".into(),
-                ],
-                rows: vec![
-                    vec![
-                        "1".into(),
-                        "admin".into(),
-                        "$P$B4xJq4jC0X9fR4tE7QxWb8pK3n2L5A/".into(),
-                        "admin".into(),
-                        "admin@example.com".into(),
-                        "0".into(),
-                    ],
-                    vec![
-                        "2".into(),
-                        "editor".into(),
-                        "$P$BhT2mVQ0e8yZr1LwKx6dUo9cNf3aGs.".into(),
-                        "editor".into(),
-                        "editor@example.com".into(),
-                        "0".into(),
-                    ],
-                ],
-            },
-        );
-        wordpress.insert(
-            "wp_options".into(),
-            Table {
-                columns: vec![
-                    "option_id".into(),
-                    "option_name".into(),
-                    "option_value".into(),
-                    "autoload".into(),
-                ],
-                rows: vec![
-                    vec![
-                        "1".into(),
-                        "siteurl".into(),
-                        "http://wordpress.local".into(),
-                        "yes".into(),
-                    ],
-                    vec![
-                        "2".into(),
-                        "blogname".into(),
-                        "My WordPress Site".into(),
-                        "yes".into(),
-                    ],
-                ],
-            },
-        );
-        databases.insert("wordpress".into(), wordpress);
-        let mut shop = BTreeMap::new();
-        shop.insert(
-            "customers".into(),
-            Table {
-                columns: vec![
-                    "id".into(),
-                    "name".into(),
-                    "email".into(),
-                    "password".into(),
-                ],
-                rows: vec![
-                    vec![
-                        "1".into(),
-                        "Alice Johnson".into(),
-                        "alice@example.com".into(),
-                        "Summer2024!".into(),
-                    ],
-                    vec![
-                        "2".into(),
-                        "Bob Smith".into(),
-                        "bob@example.com".into(),
-                        "welcome1".into(),
-                    ],
-                ],
-            },
-        );
-        databases.insert("shop".into(), shop);
+        // Their tables are the catalog's, generated as they are read; rows
+        // a client inserts are kept here.
+        databases.insert("wordpress".into(), BTreeMap::new());
+        databases.insert("shop".into(), BTreeMap::new());
         Self {
+            catalog: crate::sqli::Catalog::new(seed_name),
             hostname,
             port,
             current_db: None,
@@ -957,6 +1169,7 @@ impl QueryEngine {
                     columns,
                     rows: vec![row],
                     affected: 0,
+                    tail: None,
                 });
             }
             let table = self.table_data(&db, &table_name).ok_or_else(|| {
@@ -967,26 +1180,60 @@ impl QueryEngine {
             let filters = where_index
                 .map(|index| parse_filters(&tokens[index + 1..limit_index.unwrap_or(tokens.len())]))
                 .unwrap_or_default();
-            let limit = limit_index
-                .and_then(|index| tokens.get(index + 1))
-                .and_then(|token| token.text.parse::<usize>().ok())
-                .unwrap_or(usize::MAX);
+            let number = |index: usize| {
+                tokens
+                    .get(index)
+                    .and_then(|token| token.text.parse::<usize>().ok())
+            };
+            // `LIMIT n`, `LIMIT skip, n` and `LIMIT n OFFSET skip`.
+            let (skip, limit) = match limit_index {
+                Some(index) if tokens.get(index + 2).is_some_and(|token| token.text == ",") => (
+                    number(index + 1).unwrap_or(0),
+                    number(index + 3).unwrap_or(usize::MAX),
+                ),
+                Some(index)
+                    if tokens
+                        .get(index + 2)
+                        .is_some_and(|token| token.is_word("offset")) =>
+                {
+                    (
+                        number(index + 3).unwrap_or(0),
+                        number(index + 1).unwrap_or(usize::MAX),
+                    )
+                }
+                Some(index) => (0, number(index + 1).unwrap_or(usize::MAX)),
+                None => (0, usize::MAX),
+            };
             if expression_groups.len() == 1
                 && expression_groups[0]
                     .first()
                     .is_some_and(|token| token.is_word("count"))
                 && expression_groups[0].iter().any(|token| token.text == "*")
             {
+                let mut count = table
+                    .rows
+                    .iter()
+                    .filter(|row| row_matches(&table, row, &filters))
+                    .count() as u64;
+                if let Some((database, name, rows)) = &table.generated {
+                    let mut all = Tail {
+                        database: database.clone(),
+                        table: name.clone(),
+                        columns: Vec::new(),
+                        filters: filters.clone(),
+                        next: 0,
+                        end: *rows,
+                        remaining: u64::MAX,
+                    };
+                    count += if filters.is_empty() {
+                        *rows
+                    } else {
+                        self.tail_rows(&mut all, u64::MAX).len() as u64
+                    };
+                }
                 return Ok(ResultSet::rows(
                     vec!["COUNT(*)".into()],
-                    vec![vec![
-                        table
-                            .rows
-                            .iter()
-                            .filter(|row| row_matches(&table, row, &filters))
-                            .count()
-                            .to_string(),
-                    ]],
+                    vec![vec![count.to_string()]],
                 ));
             }
             let indices = if expression_groups.len() == 1
@@ -1025,10 +1272,16 @@ impl QueryEngine {
                         .unwrap_or_else(|| table.columns[*index].clone())
                 })
                 .collect();
-            let rows = table
+            let matched = table
                 .rows
                 .iter()
                 .filter(|row| row_matches(&table, row, &filters))
+                .count();
+            let kept: Vec<Vec<String>> = table
+                .rows
+                .iter()
+                .filter(|row| row_matches(&table, row, &filters))
+                .skip(skip)
                 .take(limit)
                 .map(|row| {
                     indices
@@ -1037,7 +1290,38 @@ impl QueryEngine {
                         .collect()
                 })
                 .collect();
-            return Ok(ResultSet::rows(columns, rows));
+            let mut result = ResultSet::rows(columns, kept);
+            if let Some((database, name, count)) = table.generated {
+                // Rows a client added come first; the generated ones follow,
+                // the first of them now and the rest as the result is sent.
+                let wanted = limit.saturating_sub(result.rows.len()) as u64;
+                let skipped = skip.saturating_sub(matched) as u64;
+                let mut tail = Tail {
+                    database,
+                    table: name,
+                    columns: indices
+                        .iter()
+                        .map(|index| table.columns[*index].clone())
+                        .collect(),
+                    filters,
+                    next: 0,
+                    end: count,
+                    remaining: wanted,
+                };
+                if skipped > 0 && tail.filters.is_empty() {
+                    tail.next = skipped.min(count);
+                } else if skipped > 0 {
+                    tail.remaining = skipped;
+                    let passed = self.tail_rows(&mut tail, skipped).len() as u64;
+                    tail.remaining = if passed < skipped { 0 } else { wanted };
+                }
+                let room = MAX_HELD_ROWS.saturating_sub(result.rows.len()) as u64;
+                result.rows.extend(self.tail_rows(&mut tail, room));
+                if tail.next < tail.end && tail.remaining > 0 {
+                    result.tail = Some(tail);
+                }
+            }
+            return Ok(result);
         }
         let mut columns = Vec::new();
         let mut row = Vec::new();
@@ -1049,6 +1333,7 @@ impl QueryEngine {
             columns,
             rows: vec![row],
             affected: 0,
+            tail: None,
         })
     }
 
@@ -1134,19 +1419,25 @@ impl QueryEngine {
                             ]
                         })
                         .collect(),
+                    generated: None,
                 }),
                 "tables" => {
                     let rows = self
                         .databases
-                        .iter()
-                        .flat_map(|(schema, tables)| {
-                            tables.keys().map(move |name| {
+                        .keys()
+                        .flat_map(|schema| {
+                            self.table_names(schema).into_iter().map(move |name| {
+                                let count = self.table_data(schema, &name).map_or(0, |table| {
+                                    table.rows.len() as u64
+                                        + table.generated.map_or(0, |(_, _, count)| count)
+                                });
                                 vec![
                                     "def".into(),
                                     schema.clone(),
-                                    name.clone(),
+                                    name,
                                     "BASE TABLE".into(),
                                     "InnoDB".into(),
+                                    count.to_string(),
                                 ]
                             })
                         })
@@ -1158,17 +1449,73 @@ impl QueryEngine {
                             "TABLE_NAME".into(),
                             "TABLE_TYPE".into(),
                             "ENGINE".into(),
+                            "TABLE_ROWS".into(),
                         ],
                         rows,
+                        generated: None,
                     })
                 }
                 _ => None,
             };
         }
-        self.databases
-            .get(db)
-            .and_then(|tables| tables.get(table))
-            .cloned()
+        let kept = self.databases.get(db).and_then(|tables| tables.get(table));
+        match self.catalog.data_table(db, table) {
+            Some((columns, count)) => Some(Table {
+                columns,
+                rows: kept.map(|table| table.rows.clone()).unwrap_or_default(),
+                generated: Some((db.to_string(), table.to_string(), count)),
+            }),
+            None => kept.cloned(),
+        }
+    }
+
+    /// Every table of `db`: the generated ones and those clients made.
+    fn table_names(&self, db: &str) -> Vec<String> {
+        let mut names = self.catalog.table_names(db);
+        if db == "mysql" {
+            names.clear();
+        }
+        if let Some(tables) = self.databases.get(db) {
+            names.extend(tables.keys().cloned());
+        }
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Row `index` of a generated table, if it passes the tail's filters.
+    fn generated_row(&self, tail: &Tail, index: u64) -> Option<Vec<Option<String>>> {
+        let cell = |column: &str| {
+            self.catalog.text(
+                &tail.database,
+                &tail.table,
+                &column.to_ascii_lowercase(),
+                index,
+            )
+        };
+        let passes = tail
+            .filters
+            .iter()
+            .all(|(column, value)| cell(column).eq_ignore_ascii_case(value));
+        passes.then(|| {
+            tail.columns
+                .iter()
+                .map(|column| Some(cell(column)))
+                .collect()
+        })
+    }
+
+    /// The next rows of a tail, at most `batch` of them.
+    fn tail_rows(&self, tail: &mut Tail, batch: u64) -> Vec<Vec<Option<String>>> {
+        let mut rows = Vec::new();
+        while tail.next < tail.end && tail.remaining > 0 && (rows.len() as u64) < batch {
+            if let Some(row) = self.generated_row(tail, tail.next) {
+                rows.push(row);
+                tail.remaining -= 1;
+            }
+            tail.next += 1;
+        }
+        rows
     }
 
     fn show(&self, tokens: &[SqlToken]) -> Result<ResultSet, DbError> {
@@ -1179,8 +1526,10 @@ impl QueryEngine {
             "databases" | "schemas" => Ok(ResultSet::rows(vec!["Database".into()], self.databases.keys().map(|db| vec![db.clone()]).collect())),
             "tables" => {
                 let db = tokens.iter().position(|token| token.is_word("from") || token.is_word("in")).and_then(|index| tokens.get(index + 1)).map(|token| token.text.to_ascii_lowercase()).or_else(|| self.current_db.clone()).ok_or_else(|| DbError::new(1046, "No database selected"))?;
-                let tables = self.databases.get(&db).ok_or_else(|| DbError::new(1049, format!("Unknown database '{db}'")))?;
-                Ok(ResultSet::rows(vec![format!("Tables_in_{db}")], tables.keys().map(|table| vec![table.clone()]).collect()))
+                if !self.databases.contains_key(&db) {
+                    return Err(DbError::new(1049, format!("Unknown database '{db}'")));
+                }
+                Ok(ResultSet::rows(vec![format!("Tables_in_{db}")], self.table_names(&db).into_iter().map(|table| vec![table]).collect()))
             }
             "variables" | "global" | "session" => {
                 let variables = vec![
@@ -1329,7 +1678,7 @@ impl QueryEngine {
                     table_name,
                     Table {
                         columns,
-                        rows: Vec::new(),
+                        ..Table::default()
                     },
                 );
                 Ok(ResultSet::ok(0))
@@ -1374,6 +1723,16 @@ impl QueryEngine {
 
     fn insert(&mut self, tokens: &[SqlToken]) -> Result<ResultSet, DbError> {
         let (db, table_name) = self.table_name_at(tokens, 2)?;
+        if let Some((columns, _)) = self.catalog.data_table(&db, &table_name) {
+            self.databases
+                .entry(db.clone())
+                .or_default()
+                .entry(table_name.clone())
+                .or_insert_with(|| Table {
+                    columns,
+                    ..Table::default()
+                });
+        }
         let table = self
             .databases
             .get_mut(&db)
@@ -1678,14 +2037,14 @@ mod tests {
         let scramble = [7u8; 20];
         let response = native_password_response(b"password", &scramble);
         assert_eq!(
-            crack_native_password(&scramble, &response).as_deref(),
+            crack_native_password(&scramble, &response, &[]).as_deref(),
             Some("password")
         );
         assert_eq!(
-            crack_native_password(&scramble, &[0; 20]).as_deref(),
+            crack_native_password(&scramble, &[0; 20], &[]).as_deref(),
             Some("")
         );
-        assert_eq!(crack_native_password(&scramble, &[1; 20]), None);
+        assert_eq!(crack_native_password(&scramble, &[1; 20], &[]), None);
     }
 
     #[test]
@@ -1718,7 +2077,15 @@ mod tests {
         assert_eq!(inserted.rows[0][0].as_deref(), Some("newuser"));
 
         let count = engine.execute("SELECT COUNT(*) FROM wp_users");
-        assert_eq!(count[0].as_ref().unwrap().rows[0][0].as_deref(), Some("3"));
+        let generated = engine
+            .catalog
+            .data_table("wordpress", "wp_users")
+            .unwrap()
+            .1;
+        assert_eq!(
+            count[0].as_ref().unwrap().rows[0][0].as_deref(),
+            Some((generated + 1).to_string().as_str())
+        );
         let schemas = engine.execute(
             "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = 'wordpress'",
         );
@@ -1773,6 +2140,7 @@ mod tests {
                 "dbhost".into(),
                 3306,
                 Arc::new(Mutex::new(HashMap::new())),
+                Arc::new(DbExtras::default()),
             )
             .await
             .unwrap();
