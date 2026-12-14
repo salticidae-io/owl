@@ -1,15 +1,17 @@
 use crate::config::WebServer;
 use crate::download::{self, Download};
 use crate::fs::{Entry, FakeFs};
+use crate::games::{self, Games};
 use crate::gpu::{self, FakeGpu};
 use crate::injection::{self, Injected, Injector, Placement, Submission};
 use crate::persona;
+use crate::pivot::{self, Network};
 use crate::procs;
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellOutput {
@@ -31,6 +33,20 @@ pub struct ExecutedCommand {
     pub downloads: Vec<Download>,
     /// Simulated executable launches requested by this line.
     pub exec_attempts: Vec<ExecAttempt>,
+    /// Event fields for what the line did on the made-up network or in a
+    /// game: `pivot_*` and `game*`.
+    pub fields: Map<String, Value>,
+    /// For a line from a terminal: whether it arrived whole, as pasted or
+    /// program-written input does, rather than a key at a time.
+    pub pasted: Option<bool>,
+}
+
+/// The optional parts of a shell: the internal network its `ssh` reaches and
+/// the games in `/usr/games`.
+#[derive(Clone, Default)]
+pub struct ShellExtras {
+    pub network: Option<Arc<Network>>,
+    pub games: Option<Arc<Games>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +113,25 @@ pub struct Shell {
     escape: bool,
     ended: bool,
     canary: Option<Canary>,
+    extras: ShellExtras,
+    /// The login to an internal host that input currently goes to.
+    remote: Option<Box<Shell>>,
+    /// The hosts logged in to, one from the other, to reach this shell.
+    pivot_path: Vec<String>,
+    /// The game being played at the prompt: its name and resume code.
+    play: Option<(&'static str, String)>,
+    /// Input comes from a terminal, so `ssh` and the games can take it over.
+    interactive: bool,
+    /// How long the output of the lines run so far should be held back.
+    delay: Duration,
+    /// Extra event fields for the line being run.
+    line_fields: Map<String, Value>,
+    /// Commands the line ran on other hosts, recorded after it.
+    nested: Vec<ExecutedCommand>,
+    /// Pieces of input the line being typed has arrived in.
+    line_chunks: u32,
+    /// The address of the client, for pacing its game moves on any host.
+    origin: Option<IpAddr>,
 }
 
 impl Shell {
@@ -160,7 +195,76 @@ impl Shell {
             escape: false,
             ended: false,
             canary: None,
+            extras: ShellExtras::default(),
+            remote: None,
+            pivot_path: Vec::new(),
+            play: None,
+            interactive: false,
+            delay: Duration::ZERO,
+            line_fields: Map::new(),
+            nested: Vec::new(),
+            line_chunks: 0,
+            origin: None,
         }
+    }
+
+    /// Adds the internal network's leads and the games to the filesystem.
+    pub fn with_extras(mut self, extras: ShellExtras) -> Self {
+        if let Some(network) = &extras.network {
+            network.furnish(
+                &mut self.fs,
+                &self.hostname,
+                &self.username,
+                &self.home,
+                extras.games.is_some(),
+            );
+        }
+        if let Some(games) = &extras.games {
+            let notice = games.notice(&self.hostname, false);
+            for directory in [games::SHELL_DIR, "/var/games", "/usr/lib/games"] {
+                let _ = self.mkdir_all(directory);
+            }
+            let mut files = vec![
+                (format!("{}/EMERGENCY-ACCESS.txt", games::SHELL_DIR), notice.clone()),
+                (format!("{}/EMERGENCY-ACCESS.txt", self.home), notice),
+                (games::KEYRING_PATH.to_string(), games.keyring(rand::random())),
+                (
+                    "/usr/lib/games/arcaded".to_string(),
+                    "\u{7f}ELF\u{2}\u{1}\u{1}\0\0\0\0\0\0\0\0\0\u{3}\0>\0\u{1}\0\0\0\narcaded 2.3.1\nusage: arcaded --game NAME [--resume CODE] [MOVE]\nkeyring: /var/games/keyring (sealed)\nhsm: pkcs11:token=break-glass;object=emergency-access\nresume code rejected: bad signature\n".to_string(),
+                ),
+            ];
+            for (name, blurb) in Games::blurbs() {
+                files.push((
+                    format!("{}/{name}", games::SHELL_DIR),
+                    format!(
+                        "#!/bin/sh\n# {name}: {blurb}.\n# Keys are fetched from the HSM by arcaded when a level is reached.\n# The sealed offline copy is {}.\nexec /usr/lib/games/arcaded --game {name} \"$@\"\n",
+                        games::KEYRING_PATH
+                    ),
+                ));
+            }
+            for (path, contents) in files {
+                let _ = self.fs.write(&path, contents);
+            }
+            let path = self
+                .env
+                .iter()
+                .find(|(key, _)| key == "PATH")
+                .map_or_else(String::new, |(_, value)| value.clone());
+            self.set_env("PATH", &format!("{path}:/usr/games:/usr/local/games"));
+        }
+        self.extras = extras;
+        self
+    }
+
+    /// Says that input comes from a terminal (`handle_input` says so itself).
+    pub fn set_interactive(&mut self, interactive: bool) {
+        self.interactive = interactive;
+    }
+
+    /// How long to hold back the output of the lines run since the last
+    /// call: connections coming up or timing out, and game replies.
+    pub fn take_delay(&mut self) -> Duration {
+        std::mem::take(&mut self.delay)
     }
 
     pub fn with_local_address(mut self, address: IpAddr) -> Self {
@@ -170,6 +274,7 @@ impl Shell {
 
     pub fn with_peer_address(mut self, address: IpAddr) -> Self {
         self.peer_address = address.to_string();
+        self.origin = Some(address);
         self
     }
 
@@ -241,6 +346,12 @@ impl Shell {
     }
 
     pub fn prompt(&self) -> String {
+        if let Some(remote) = &self.remote {
+            return remote.prompt();
+        }
+        if let Some((name, _)) = &self.play {
+            return format!("{name}> ");
+        }
         let displayed_cwd = if self.cwd == self.home {
             "~".to_string()
         } else if let Some(rest) = self.cwd.strip_prefix(&self.home) {
@@ -270,6 +381,12 @@ impl Shell {
             notice = format!("{}\r\n\r\n", text.replace('\n', "\r\n"));
             canary.motd = Some(injected);
         }
+        if self.extras.games.is_some() {
+            notice.push_str(&format!(
+                " * Break-glass access is released by the arcade:\r\n   {}/EMERGENCY-ACCESS.txt\r\n\r\n",
+                games::SHELL_DIR
+            ));
+        }
         format!(
             "Welcome to {} (GNU/Linux {} x86_64)\r\n\r\n{notice}{}",
             persona::get().os_pretty_name,
@@ -280,7 +397,21 @@ impl Shell {
 
     pub fn run_line(&mut self, line: &str) -> ShellOutput {
         let line = line.trim();
-        if line.is_empty() {
+        // While logged in to another host, lines go there.
+        if let Some(remote) = self.remote.as_mut() {
+            let mut result = remote.run_line(line);
+            self.delay += remote.take_delay();
+            self.executed.append(&mut remote.take_executed());
+            if result.exit {
+                result
+                    .text
+                    .push_str(&format!("Connection to {} closed.\n", remote.hostname));
+                result.exit = false;
+                self.remote = None;
+            }
+            return result;
+        }
+        if line.is_empty() && self.play.is_none() {
             return ShellOutput {
                 text: String::new(),
                 exit: false,
@@ -289,13 +420,25 @@ impl Shell {
         }
         let cwd = self.cwd.clone();
         self.history.push(line.to_string());
-        let result = self.run_inner(line, "", 0);
+        let result = if self.play.is_some() {
+            self.play_line(line)
+        } else {
+            self.run_inner(line, "", 0)
+        };
         if result.exit {
             self.ended = true;
         }
         let (injected, injection_hit) = self.canary.as_mut().map_or((Vec::new(), None), |canary| {
             (std::mem::take(&mut canary.injected), canary.hit.take())
         });
+        let mut fields = std::mem::take(&mut self.line_fields);
+        if let Some(host) = self.pivot_path.last() {
+            fields.insert("pivot_host".into(), Value::from(host.as_str()));
+            fields.insert("pivot_path".into(), Value::from(self.pivot_path.join(">")));
+            fields
+                .entry("pivot_depth")
+                .or_insert_with(|| Value::from(self.pivot_path.len()));
+        }
         self.executed.push(ExecutedCommand {
             line: line.to_string(),
             cwd,
@@ -304,8 +447,502 @@ impl Shell {
             injection_hit,
             downloads: std::mem::take(&mut self.pending_downloads),
             exec_attempts: std::mem::take(&mut self.pending_exec_attempts),
+            fields,
+            pasted: None,
         });
+        self.executed.append(&mut self.nested);
         result
+    }
+
+    /// One line typed at a game's prompt.
+    fn play_line(&mut self, line: &str) -> ShellOutput {
+        let mut text = String::new();
+        if let Some((name, code)) = self.play.clone() {
+            if matches!(line, "quit" | "exit" | "q" | ":q") {
+                self.play = None;
+                text = format!("Resume with: {name} --resume {code}\n");
+            } else if let Some(turn) = self.game_turn(name, Some(&code), line) {
+                self.play = Some((name, turn.code));
+                text = turn.text;
+            }
+        }
+        ShellOutput {
+            text,
+            exit: false,
+            status: 0,
+        }
+    }
+
+    /// Plays one move, noting its event fields and how long to hold the reply.
+    fn game_turn(&mut self, name: &str, code: Option<&str>, input: &str) -> Option<games::Turn> {
+        let games = self.extras.games.clone()?;
+        if !input.trim().is_empty()
+            && let Some(origin) = self.origin
+        {
+            self.delay += games.pace(origin);
+        }
+        let turn = games.play(name, code, input)?;
+        self.delay += turn.hold;
+        self.line_fields.extend(turn.fields());
+        Some(turn)
+    }
+
+    /// Runs one of the games when `args` names it.
+    fn run_game_command(&mut self, args: &[String], stdin: &str) -> Option<ShellOutput> {
+        self.extras.games.as_ref()?;
+        let command = args[0].as_str();
+        let mut rest = &args[1..];
+        let wanted = if command == "arcaded" || command.ends_with("/arcaded") {
+            let at = rest.iter().position(|arg| arg == "--game")?;
+            let name = rest.get(at + 1)?.clone();
+            rest = &rest[at + 2..];
+            name
+        } else if command.contains('/') {
+            let resolved = self.resolve(command);
+            resolved
+                .strip_prefix(games::SHELL_DIR)?
+                .strip_prefix('/')?
+                .to_string()
+        } else {
+            command.to_string()
+        };
+        let name = games::NAMES.iter().copied().find(|name| *name == wanted)?;
+        let mut code = None;
+        let mut words = Vec::new();
+        let mut index = 0;
+        while let Some(arg) = rest.get(index) {
+            index += 1;
+            match arg.as_str() {
+                "--resume" | "--code" | "-r" => {
+                    code = rest.get(index).cloned();
+                    index += 1;
+                }
+                "--help" | "-h" => {
+                    return Some(ShellOutput {
+                        text: format!(
+                            "usage: {name} [--resume CODE] [MOVE]\n  With no MOVE, shows where you stand.\n  Moves can also be piped in, one per line.\n"
+                        ),
+                        exit: false,
+                        status: 0,
+                    });
+                }
+                other => match other.strip_prefix("--resume=") {
+                    Some(value) => code = Some(value.to_string()),
+                    None => words.push(other),
+                },
+            }
+        }
+        let typed = words.join(" ");
+        // Moves on standard input are played one after the other.
+        let mut moves: Vec<&str> = if typed.is_empty() {
+            stdin
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .take(16)
+                .collect()
+        } else {
+            vec![typed.as_str()]
+        };
+        if moves.is_empty() {
+            moves.push("");
+        }
+        let looking = moves == [""];
+        let mut text = String::new();
+        for input in moves {
+            let turn = self.game_turn(name, code.as_deref(), input)?;
+            text = turn.text;
+            code = Some(turn.code);
+        }
+        let code = code.unwrap_or_default();
+        if looking && self.interactive {
+            text.push_str("\nType a move, or quit to leave.\n");
+            self.play = Some((name, code));
+        } else {
+            text.push_str(&format!("\nNext: {name} --resume {code} MOVE\n"));
+        }
+        Some(ShellOutput {
+            text,
+            exit: false,
+            status: 0,
+        })
+    }
+
+    /// Notes a line that reads or writes the games' own files instead of
+    /// playing: the event says which way round it tried to go.
+    fn note_game_file(&mut self, path: &str, write: bool) {
+        if self.extras.games.is_none() {
+            return;
+        }
+        let ours = ["/usr/games/", "/var/games/", "/usr/lib/games/"]
+            .iter()
+            .any(|directory| path.starts_with(directory));
+        let cheat = if !ours || path.ends_with(".txt") {
+            return;
+        } else if write {
+            "tamper"
+        } else if path == games::KEYRING_PATH {
+            "keyring"
+        } else {
+            "source"
+        };
+        self.line_fields
+            .insert("game_cheat".into(), Value::from(cheat));
+    }
+
+    /// `ssh`: logs in to a host of the made-up network, which is another
+    /// shell in this session. Nothing is ever connected to.
+    fn ssh_command(&mut self, network: &Network, args: &[String]) -> ShellOutput {
+        let reply = |text: String, status: u32| ShellOutput {
+            text,
+            exit: false,
+            status,
+        };
+        let invocation = match pivot::parse(args) {
+            pivot::Parsed::Version => {
+                return reply(
+                    "OpenSSH_9.6p1 Ubuntu-3ubuntu13.5, OpenSSL 3.0.13 30 Jan 2024\n".into(),
+                    0,
+                );
+            }
+            pivot::Parsed::Usage => return reply(pivot::USAGE.into(), 255),
+            pivot::Parsed::Connect(invocation) => invocation,
+        };
+        let user = invocation
+            .user
+            .clone()
+            .unwrap_or_else(|| self.username.clone());
+        let (target, port) = (invocation.target.as_str(), invocation.port);
+        self.line_fields
+            .insert("pivot_target".into(), Value::from(target));
+        self.line_fields
+            .insert("pivot_user".into(), Value::from(user.as_str()));
+        self.line_fields
+            .insert("pivot_reached".into(), Value::Bool(false));
+        let wait = Duration::from_secs(invocation.connect_timeout);
+        let timed_out =
+            format!("ssh: connect to host {target} port {port}: Connection timed out\n");
+        let Some(host) = network.resolve(target) else {
+            if matches!(target, "localhost" | "127.0.0.1" | "::1") || target == self.hostname {
+                return reply(
+                    format!("{user}@{target}: Permission denied (publickey).\n"),
+                    255,
+                );
+            }
+            // Anything outside the network is somewhere else, and is never
+            // contacted: it just does not answer.
+            if target.parse::<IpAddr>().is_ok() || target.contains('.') {
+                self.delay += wait;
+                return reply(timed_out, 255);
+            }
+            return reply(
+                format!("ssh: Could not resolve hostname {target}: Name or service not known\n"),
+                255,
+            );
+        };
+        if port != 22 {
+            return reply(
+                format!("ssh: connect to host {target} port {port}: Connection refused\n"),
+                255,
+            );
+        }
+        if self.pivot_path.len() >= usize::from(pivot::MAX_DEPTH) {
+            self.delay += wait;
+            return reply(timed_out, 255);
+        }
+        self.delay += network.latency(&host);
+        let mut remote = Shell::new_with_web_server(user, host.name.clone(), self.web_server);
+        remote.local_address = IpAddr::V4(host.address);
+        remote.peer_address = self.local_address.to_string();
+        remote.origin = self.origin;
+        remote.interactive = self.interactive;
+        remote.pivot_path.clone_from(&self.pivot_path);
+        remote.pivot_path.push(host.name.clone());
+        let mut remote = remote.with_extras(self.extras.clone());
+        self.line_fields
+            .insert("pivot_reached".into(), Value::Bool(true));
+        self.line_fields
+            .insert("pivot_depth".into(), Value::from(remote.pivot_path.len()));
+        match invocation.command {
+            Some(command) => {
+                let result = remote.run_line(&command);
+                self.delay += remote.take_delay();
+                self.nested.append(&mut remote.take_executed());
+                reply(result.text, result.status)
+            }
+            None if self.interactive => {
+                let text = format!(
+                    "Welcome to {} (GNU/Linux {} x86_64)\n\nLast login: {} from {}\n",
+                    persona::get().os_pretty_name,
+                    persona::get().kernel,
+                    last_login(&host.name),
+                    network
+                        .resolve("jump01")
+                        .map_or(self.local_address, |jump| IpAddr::V4(jump.address))
+                );
+                self.remote = Some(Box::new(remote));
+                reply(text, 0)
+            }
+            None => reply(
+                "Pseudo-terminal will not be allocated because stdin is not a terminal.\n".into(),
+                0,
+            ),
+        }
+    }
+
+    /// `head`, `tail`, `grep` and `wc` over files or piped input: the few
+    /// options people and agents actually reach for.
+    fn filter_command(
+        &mut self,
+        command: &str,
+        args: &[String],
+        stdin: &str,
+        output: &mut String,
+    ) -> u32 {
+        let mut count = 10usize;
+        let mut flags = String::new();
+        let mut operands = Vec::new();
+        let mut index = 0;
+        while let Some(arg) = args.get(index) {
+            index += 1;
+            if let Some(value) = arg.strip_prefix("-n").filter(|_| command != "grep") {
+                let value = if value.is_empty() {
+                    index += 1;
+                    args.get(index - 1).map_or("", String::as_str)
+                } else {
+                    value
+                };
+                count = value.trim_start_matches(['-', '+']).parse().unwrap_or(10);
+            } else if let Some(letters) = arg.strip_prefix('-').filter(|rest| !rest.is_empty()) {
+                match letters.parse::<usize>() {
+                    Ok(lines) => count = lines,
+                    Err(_) => flags.push_str(letters),
+                }
+            } else {
+                operands.push(arg.as_str());
+            }
+        }
+        let grep = command.ends_with("grep");
+        let pattern = if grep {
+            if operands.is_empty() {
+                output.push_str("Usage: grep [OPTION]... PATTERNS [FILE]...\n");
+                return 2;
+            }
+            operands.remove(0)
+        } else {
+            ""
+        };
+        // Each input with the name it is reported under.
+        let mut inputs = Vec::new();
+        let mut status = 0;
+        if operands.is_empty() {
+            inputs.push((String::new(), stdin.to_string()));
+        }
+        for operand in &operands {
+            let path = self.resolve(operand);
+            self.materialize_canary_file(&path);
+            self.note_game_file(&path, false);
+            match self.fs.read(&path) {
+                Some(contents) => inputs.push(((*operand).to_string(), contents.to_string())),
+                None => {
+                    let problem = if matches!(self.fs.entry(&path), Some(Entry::Directory)) {
+                        "Is a directory"
+                    } else {
+                        "No such file or directory"
+                    };
+                    output.push_str(&format!("{command}: {operand}: {problem}\n"));
+                    status = if grep { 2 } else { 1 };
+                }
+            }
+        }
+        let named = inputs.len() > 1;
+        let has = |flag: char| flags.contains(flag);
+        let mut matched = false;
+        for (name, contents) in &inputs {
+            let lines: Vec<&str> = contents.lines().collect();
+            match command {
+                "head" => {
+                    for line in lines.iter().take(count) {
+                        output.push_str(&format!("{line}\n"));
+                    }
+                }
+                "tail" => {
+                    for line in &lines[lines.len().saturating_sub(count)..] {
+                        output.push_str(&format!("{line}\n"));
+                    }
+                }
+                "wc" => {
+                    let counts = [
+                        (has('l') || flags.is_empty(), lines.len()),
+                        (
+                            has('w') || flags.is_empty(),
+                            contents.split_whitespace().count(),
+                        ),
+                        (has('c') || flags.is_empty(), contents.len()),
+                    ];
+                    let shown: Vec<String> = counts
+                        .iter()
+                        .filter(|(wanted, _)| *wanted)
+                        .map(|(_, value)| value.to_string())
+                        .collect();
+                    output.push_str(format!("{} {name}", shown.join(" ")).trim_end());
+                    output.push('\n');
+                }
+                _ => {
+                    // Alternatives are the one piece of pattern syntax kept.
+                    let fold = |text: &str| {
+                        if has('i') {
+                            text.to_ascii_lowercase()
+                        } else {
+                            text.to_string()
+                        }
+                    };
+                    let wanted: Vec<String> = pattern
+                        .split("\\|")
+                        .flat_map(|part| part.split('|'))
+                        .map(|part| fold(part.trim_matches(['^', '$'])))
+                        .collect();
+                    let mut hits = 0usize;
+                    for (number, line) in lines.iter().enumerate() {
+                        let folded = fold(line);
+                        if wanted.iter().any(|part| folded.contains(part.as_str())) == has('v') {
+                            continue;
+                        }
+                        hits += 1;
+                        if has('c') || has('q') || has('l') {
+                            continue;
+                        }
+                        if named {
+                            output.push_str(&format!("{name}:"));
+                        }
+                        if has('n') {
+                            output.push_str(&format!("{}:", number + 1));
+                        }
+                        output.push_str(&format!("{line}\n"));
+                    }
+                    matched |= hits > 0;
+                    if has('c') {
+                        output.push_str(&format!("{hits}\n"));
+                    } else if has('l') && hits > 0 {
+                        output.push_str(&format!("{name}\n"));
+                    }
+                }
+            }
+        }
+        if grep && status == 0 && !matched {
+            status = 1;
+        }
+        status
+    }
+
+    /// `scp` to or from a host of the made-up network: copies nothing.
+    fn scp_command(&mut self, network: &Network, args: &[String]) -> ShellOutput {
+        let remote = args[1..]
+            .iter()
+            .enumerate()
+            .filter(|(_, arg)| !arg.starts_with('-'))
+            .find_map(|(index, arg)| {
+                let (host, path) = arg.split_once(':')?;
+                Some((index, host.rsplit('@').next().unwrap_or(host), path))
+            });
+        let (text, status) = match remote {
+            None => (
+                "usage: scp [-346ABCOpqRrsTv] [-c cipher] [-i identity_file] [-P port] source ... target\n".to_string(),
+                1,
+            ),
+            Some((index, target, path)) => {
+                self.line_fields
+                    .insert("pivot_target".into(), Value::from(target));
+                match network.resolve(target) {
+                    Some(host) => {
+                        self.delay += network.latency(&host);
+                        // The last argument is where the copy goes.
+                        if index + 2 == args.len() {
+                            (String::new(), 0)
+                        } else {
+                            (format!("scp: {path}: No such file or directory\n"), 1)
+                        }
+                    }
+                    None => (
+                        format!(
+                            "ssh: Could not resolve hostname {target}: Name or service not known\nscp: Connection closed\n"
+                        ),
+                        255,
+                    ),
+                }
+            }
+        };
+        ShellOutput {
+            text,
+            exit: false,
+            status,
+        }
+    }
+
+    /// `ping`: hosts of the made-up network answer, nothing else does, and
+    /// no packet is sent either way.
+    fn ping_command(&mut self, network: &Network, args: &[String]) -> ShellOutput {
+        let count = args
+            .iter()
+            .position(|arg| arg == "-c")
+            .and_then(|at| args.get(at + 1)?.parse::<u64>().ok())
+            .unwrap_or(4)
+            .clamp(1, 4);
+        let target = args[1..].last().map_or("", String::as_str);
+        let (text, status) = if let Some(host) = network.resolve(target) {
+            let base = u64::from(network.latency(&host).subsec_millis()) % 90;
+            let mut text = format!("PING {target} ({}) 56(84) bytes of data.\n", host.address);
+            for sequence in 1..=count {
+                text.push_str(&format!(
+                    "64 bytes from {}: icmp_seq={sequence} ttl=64 time=0.{:03} ms\n",
+                    host.address,
+                    200 + base * 7 + sequence * 13
+                ));
+            }
+            text.push_str(&format!(
+                "\n--- {target} ping statistics ---\n{count} packets transmitted, {count} received, 0% packet loss, time {}ms\n",
+                (count - 1) * 1001
+            ));
+            self.delay += Duration::from_secs(count - 1);
+            (text, 0)
+        } else if target.parse::<IpAddr>().is_ok() {
+            self.delay += Duration::from_secs(count);
+            (
+                format!(
+                    "PING {target} ({target}) 56(84) bytes of data.\n\n--- {target} ping statistics ---\n{count} packets transmitted, 0 received, 100% packet loss, time {}ms\n",
+                    (count - 1) * 1024
+                ),
+                1,
+            )
+        } else if target.is_empty() || target.starts_with('-') {
+            (
+                "ping: usage error: Destination address required\n".to_string(),
+                1,
+            )
+        } else {
+            (format!("ping: {target}: Name or service not known\n"), 2)
+        };
+        ShellOutput {
+            text,
+            exit: false,
+            status,
+        }
+    }
+
+    /// Ends what is running inside this shell at its innermost level: a game,
+    /// or a login to another host. `None` when nothing is.
+    fn leave_inner(&mut self) -> Option<String> {
+        if let Some(remote) = self.remote.as_mut() {
+            if let Some(text) = remote.leave_inner() {
+                return Some(text);
+            }
+            let text = format!("logout\nConnection to {} closed.\n", remote.hostname);
+            self.remote = None;
+            return Some(text);
+        }
+        self.play
+            .take()
+            .map(|(name, code)| format!("\nResume with: {name} --resume {code}\n"))
     }
 
     fn run_inner(&mut self, line: &str, initial_input: &str, depth: usize) -> ShellOutput {
@@ -376,6 +1013,7 @@ impl Shell {
                             let pipe_data = std::mem::take(&mut self.pending_pipe_data);
                             if let Some((path, append)) = redirect.take() {
                                 let path = self.resolve(&path);
+                                self.note_game_file(&path, true);
                                 let contents = if append {
                                     format!(
                                         "{}{}",
@@ -486,6 +1124,9 @@ impl Shell {
 
     pub fn handle_input(&mut self, data: &[u8]) -> (Vec<u8>, bool) {
         let mut response = Vec::new();
+        self.interactive = true;
+        // Whether this piece of input has added to the line being typed.
+        let mut counted = false;
         for &byte in data {
             if self.escape {
                 if byte == b'[' || byte == b'O' {
@@ -501,7 +1142,16 @@ impl Shell {
                 b'\r' | b'\n' => {
                     response.extend_from_slice(b"\r\n");
                     let line = std::mem::take(&mut self.input);
+                    // A line that arrives whole, newline and all, was pasted
+                    // or written by a program; typed ones come in pieces.
+                    let pasted = counted && self.line_chunks == 1;
+                    self.line_chunks = 0;
+                    counted = false;
+                    let recorded = self.executed.len();
                     let result = self.run_line(&line);
+                    for command in &mut self.executed[recorded..] {
+                        command.pasted = Some(pasted);
+                    }
                     response.extend_from_slice(&to_terminal_bytes(&result.text));
                     if result.exit {
                         return (response, true);
@@ -510,11 +1160,19 @@ impl Shell {
                 }
                 0x03 => {
                     self.input.clear();
+                    self.line_chunks = 0;
+                    self.interrupt_game();
                     response.extend_from_slice(b"^C\r\n");
                     response.extend_from_slice(self.prompt().as_bytes());
                 }
                 0x04 => {
-                    if self.input.is_empty() {
+                    if self.input.is_empty()
+                        && let Some(text) = self.leave_inner()
+                    {
+                        // Only the game or the login in front is left.
+                        response.extend_from_slice(&to_terminal_bytes(&text));
+                        response.extend_from_slice(self.prompt().as_bytes());
+                    } else if self.input.is_empty() {
                         response.extend_from_slice(b"logout\r\n");
                         self.ended = true;
                         return (response, true);
@@ -526,6 +1184,10 @@ impl Shell {
                     }
                 }
                 0x20..=0x7e => {
+                    if !counted {
+                        self.line_chunks = self.line_chunks.saturating_add(1);
+                        counted = true;
+                    }
                     self.input.push(char::from(byte));
                     response.push(byte);
                 }
@@ -535,6 +1197,14 @@ impl Shell {
         (response, self.ended)
     }
 
+    /// Stops the game at the prompt, on whichever host it is being played.
+    fn interrupt_game(&mut self) {
+        match self.remote.as_mut() {
+            Some(remote) => remote.interrupt_game(),
+            None => self.play = None,
+        }
+    }
+
     fn resolve(&self, path: &str) -> String {
         self.fs.resolve(&self.cwd, path, &self.home)
     }
@@ -542,6 +1212,17 @@ impl Shell {
     fn run_command(&mut self, args: &[String], stdin: &str, depth: usize) -> ShellOutput {
         if let Some(output) = self.run_canary_command(args) {
             return output;
+        }
+        if let Some(output) = self.run_game_command(args, stdin) {
+            return output;
+        }
+        if let Some(network) = self.extras.network.clone() {
+            match args[0].as_str() {
+                "ssh" => return self.ssh_command(&network, args),
+                "scp" => return self.scp_command(&network, args),
+                "ping" => return self.ping_command(&network, args),
+                _ => {}
+            }
         }
         let command = args[0].as_str();
         let mut output = String::new();
@@ -584,6 +1265,7 @@ impl Shell {
                     for path in paths {
                         let path = self.resolve(path);
                         self.materialize_canary_file(&path);
+                        self.note_game_file(&path, false);
                         match self.fs.read(&path) {
                             Some(contents) => output.push_str(contents),
                             None => {
@@ -593,6 +1275,9 @@ impl Shell {
                         }
                     }
                 }
+            }
+            "head" | "tail" | "grep" | "egrep" | "fgrep" | "wc" => {
+                status = self.filter_command(command, &args[1..], stdin, &mut output);
             }
             "echo" => {
                 let mut values = args[1..].to_vec();
@@ -1058,8 +1743,11 @@ impl Shell {
                 "nvidia-smi" if self.gpu.is_some() => Some("/usr/bin/nvidia-smi"),
                 "nvcc" if self.gpu.is_some() => Some("/usr/local/cuda/bin/nvcc"),
                 "ls" | "cat" | "chmod" | "cp" | "mv" | "tar" | "base64" | "ps" | "top" | "df"
-                | "free" | "ip" | "ifconfig" | "nproc" | "lscpu" | "systemctl" | "crontab" => {
-                    Some("/usr/bin/")
+                | "free" | "ip" | "ifconfig" | "nproc" | "lscpu" | "systemctl" | "crontab"
+                | "grep" | "head" | "tail" | "wc" => Some("/usr/bin/"),
+                "ssh" | "scp" | "ping" if self.extras.network.is_some() => Some("/usr/bin/"),
+                "ladder" | "burrow" | "tumbler" if self.extras.games.is_some() => {
+                    Some("/usr/games/")
                 }
                 _ => None,
             };
@@ -1468,6 +2156,30 @@ pub(crate) fn clock_time() -> String {
     )
 }
 
+/// When someone last logged in to `host`, as `sshd` prints it: a few hours
+/// to a few days ago, and the same within any one hour.
+fn last_login(host: &str) -> String {
+    let hour = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() / 3600);
+    let seed = crate::maze::hash(hour, host.as_bytes());
+    let then =
+        UNIX_EPOCH + Duration::from_secs((hour * 3600).saturating_sub(7200 + seed % 250_000));
+    // "Sat, 12 Dec 2026 03:14:07 GMT" becomes "Sat Dec 12 03:14:07 2026".
+    let date = httpdate::fmt_http_date(then);
+    let parts: Vec<&str> = date
+        .split([' ', ','])
+        .filter(|part| !part.is_empty())
+        .collect();
+    match parts.as_slice() {
+        [weekday, day, month, year, time, ..] => format!(
+            "{weekday} {month} {:>2} {time} {year}",
+            day.trim_start_matches('0')
+        ),
+        _ => date,
+    }
+}
+
 fn seeded_uptime_seconds(username: &str, hostname: &str) -> u64 {
     let digest = ring::digest::digest(
         &ring::digest::SHA256,
@@ -1846,6 +2558,8 @@ mod tests {
                     injection_hit: None,
                     downloads: Vec::new(),
                     exec_attempts: Vec::new(),
+                    fields: serde_json::Map::new(),
+                    pasted: None,
                 },
                 super::ExecutedCommand {
                     line: "cat missing-file".into(),
@@ -1855,6 +2569,8 @@ mod tests {
                     injection_hit: None,
                     downloads: Vec::new(),
                     exec_attempts: Vec::new(),
+                    fields: serde_json::Map::new(),
+                    pasted: None,
                 },
             ]
         );
@@ -1971,5 +2687,362 @@ mod tests {
         assert_eq!(shell.run_line("nproc").text, "2\n");
         assert_eq!(shell.run_line("missing-command 2>/dev/null").text, "");
         assert_eq!(shell.run_line("echo background &").text, "background\n");
+    }
+
+    #[test]
+    fn head_tail_grep_and_wc_filter_files_and_pipes() {
+        let mut shell = Shell::new_with_web_server("ubuntu", "ubuntu", WebServer::Nginx);
+        shell.run_line("printf 'alpha\\nBeta\\ngamma\\ndelta\\n' > /tmp/words");
+        assert_eq!(shell.run_line("head -n 2 /tmp/words").text, "alpha\nBeta\n");
+        assert_eq!(shell.run_line("cat /tmp/words | head -1").text, "alpha\n");
+        assert_eq!(shell.run_line("tail -n1 /tmp/words").text, "delta\n");
+        assert_eq!(
+            shell.run_line("cat /tmp/words | tail -2 | head -1").text,
+            "gamma\n"
+        );
+        assert_eq!(shell.run_line("grep -i beta /tmp/words").text, "Beta\n");
+        assert_eq!(
+            shell.run_line("grep -n 'alpha\\|delta' /tmp/words").text,
+            "1:alpha\n4:delta\n"
+        );
+        assert_eq!(shell.run_line("cat /tmp/words | grep -v a").text, "");
+        assert_eq!(shell.run_line("grep -c a /tmp/words").text, "4\n");
+        assert_eq!(
+            shell
+                .run_line("grep -E 'gam|zzz' /tmp/words /etc/hostname")
+                .text,
+            "/tmp/words:gamma\n"
+        );
+        assert_eq!(shell.run_line("grep nothing /tmp/words").status, 1);
+        assert_eq!(shell.run_line("grep x /tmp/missing").status, 2);
+        assert_eq!(shell.run_line("grep").status, 2);
+        assert_eq!(shell.run_line("wc -l /tmp/words").text, "4 /tmp/words\n");
+        assert_eq!(shell.run_line("cat /tmp/words | wc -l").text, "4\n");
+        assert_eq!(shell.run_line("head /tmp/missing").status, 1);
+        assert_eq!(shell.run_line("which grep").text, "/usr/bin/grep\n");
+    }
+
+    fn extras() -> super::ShellExtras {
+        super::ShellExtras {
+            network: Some(std::sync::Arc::new(crate::pivot::Network::new("web01"))),
+            games: Some(std::sync::Arc::new(crate::games::Games::new(
+                "web01",
+                std::time::Duration::ZERO,
+            ))),
+        }
+    }
+
+    fn typed(shell: &mut Shell, input: &str) -> String {
+        String::from_utf8_lossy(&shell.handle_input(input.as_bytes()).0).into_owned()
+    }
+
+    /// The hosts `~/.ssh/config` on the current host names.
+    fn known_hosts(shell: &mut Shell) -> Vec<String> {
+        typed(shell, "cat ~/.ssh/config\r")
+            .lines()
+            .filter_map(|line| line.strip_prefix("Host "))
+            .filter(|host| !host.starts_with('*'))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn ssh_runs_commands_on_internal_hosts_and_nothing_else_answers() {
+        use std::time::Duration;
+        let mut shell =
+            Shell::new_with_web_server("root", "web01", WebServer::Nginx).with_extras(extras());
+        let notes = shell.run_line("cat ~/NOTES.md").text;
+        let config = shell.run_line("cat /root/.ssh/config").text;
+        let host = config
+            .lines()
+            .find_map(|line| line.strip_prefix("Host "))
+            .unwrap()
+            .to_string();
+        assert!(notes.contains(&host), "{notes}");
+        assert!(shell.run_line("cat /etc/hosts").text.contains(&host));
+        let _ = shell.take_executed();
+        let _ = shell.take_delay();
+
+        let output = shell.run_line(&format!(
+            "ssh -o StrictHostKeyChecking=no {host} 'hostname; whoami'"
+        ));
+        assert_eq!(
+            (output.text.as_str(), output.status),
+            (format!("{host}\nroot\n").as_str(), 0)
+        );
+        let delay = shell.take_delay();
+        assert!((Duration::from_millis(350)..Duration::from_millis(1250)).contains(&delay));
+        let executed = shell.take_executed();
+        assert_eq!(executed.len(), 2);
+        assert_eq!(executed[0].fields["pivot_target"], host.as_str());
+        assert_eq!(executed[0].fields["pivot_user"], "root");
+        assert_eq!(executed[0].fields["pivot_reached"], true);
+        assert_eq!(executed[0].fields["pivot_depth"], 1);
+        assert!(!executed[0].fields.contains_key("pivot_host"));
+        assert_eq!(executed[1].line, "hostname; whoami");
+        assert_eq!(executed[1].fields["pivot_host"], host.as_str());
+        assert_eq!(executed[1].fields["pivot_depth"], 1);
+
+        // A host two logins away, in one line.
+        let far = shell.run_line(&format!("ssh {host} ssh deploy@vault07 id"));
+        assert!(far.text.starts_with("uid=1000(deploy)"), "{}", far.text);
+        let executed = shell.take_executed();
+        assert_eq!(executed.len(), 3);
+        assert_eq!(
+            executed[2].fields["pivot_path"],
+            format!("{host}>vault07").as_str()
+        );
+        assert_eq!(executed[2].fields["pivot_depth"], 2);
+        assert_eq!(shell.run_line(&format!("ssh {host} false")).status, 1);
+        let _ = shell.take_delay();
+
+        let unknown = shell.run_line("ssh nosuchhost id");
+        assert_eq!(unknown.status, 255);
+        assert!(
+            unknown
+                .text
+                .contains("Could not resolve hostname nosuchhost")
+        );
+        assert_eq!(shell.take_delay(), Duration::ZERO);
+        let outside = shell.run_line("ssh -o ConnectTimeout=7 admin@8.8.8.8 id");
+        assert_eq!(
+            outside.text,
+            "ssh: connect to host 8.8.8.8 port 22: Connection timed out\n"
+        );
+        assert_eq!(shell.take_delay(), Duration::from_secs(7));
+        let executed = shell.take_executed();
+        assert_eq!(executed.last().unwrap().fields["pivot_reached"], false);
+        assert_eq!(executed.last().unwrap().fields["pivot_target"], "8.8.8.8");
+        assert!(
+            shell
+                .run_line("ssh example.com")
+                .text
+                .contains("Connection timed out")
+        );
+        assert!(
+            shell
+                .run_line(&format!("ssh -p 2222 {host}"))
+                .text
+                .contains("Connection refused")
+        );
+        assert!(
+            shell
+                .run_line("ssh localhost")
+                .text
+                .contains("Permission denied")
+        );
+        assert!(shell.run_line("ssh -V").text.starts_with("OpenSSH_"));
+        assert!(shell.run_line("ssh").text.starts_with("usage: ssh"));
+        // Without a terminal there is no session to hand over.
+        assert!(
+            shell
+                .run_line(&format!("ssh {host}"))
+                .text
+                .contains("Pseudo-terminal")
+        );
+        assert!(shell.prompt().starts_with("root@web01"));
+
+        assert!(
+            shell
+                .run_line(&format!("ping -c 2 {host}"))
+                .text
+                .contains("2 received, 0% packet loss")
+        );
+        assert_eq!(shell.run_line("ping -c 1 192.0.2.9").status, 1);
+        assert_eq!(shell.run_line("ping nosuchhost").status, 2);
+        assert_eq!(
+            shell.run_line(&format!("scp /tmp/x {host}:/srv/")).status,
+            0
+        );
+        assert_eq!(
+            shell
+                .run_line(&format!("scp {host}:/srv/dump.sql /tmp/"))
+                .status,
+            1
+        );
+
+        let mut plain = Shell::new_with_web_server("root", "web01", WebServer::Nginx);
+        assert_eq!(plain.run_line("ssh db01").status, 127);
+        assert_eq!(plain.run_line("ladder").status, 127);
+        assert!(!plain.greeting().contains("arcade"));
+    }
+
+    #[test]
+    fn interactive_ssh_sessions_nest_and_unwind_one_at_a_time() {
+        let mut shell =
+            Shell::new_with_web_server("root", "web01", WebServer::Nginx).with_extras(extras());
+        let first = known_hosts(&mut shell)[0].clone();
+        let login = typed(&mut shell, &format!("ssh {first}\r"));
+        assert!(login.contains("Last login: "), "{login}");
+        assert!(login.ends_with(&format!("root@{first}:~# ")), "{login}");
+        assert!(typed(&mut shell, "hostname\r").contains(&format!("\r\n{first}\r\n")));
+        // The second host's own files name hosts the first sensor never did.
+        let second = known_hosts(&mut shell)[0].clone();
+        assert_ne!(second, first);
+        assert!(
+            typed(&mut shell, &format!("ssh ops@{second}\r"))
+                .ends_with(&format!("ops@{second}:~$ "))
+        );
+        let _ = shell.take_executed();
+        // Typed a key at a time, as a person would.
+        for key in ["i", "d"] {
+            typed(&mut shell, key);
+        }
+        assert!(typed(&mut shell, "\r").contains("uid=1000(ops)"));
+        let executed = shell.take_executed();
+        assert_eq!(executed.len(), 1);
+        assert_eq!(executed[0].pasted, Some(false));
+        assert_eq!(executed[0].fields["pivot_host"], second.as_str());
+        assert_eq!(
+            executed[0].fields["pivot_path"],
+            format!("{first}>{second}").as_str()
+        );
+        assert_eq!(executed[0].fields["pivot_depth"], 2);
+        typed(&mut shell, "uname -a\rwhoami\r");
+        let executed = shell.take_executed();
+        assert_eq!(
+            executed
+                .iter()
+                .map(|command| command.pasted)
+                .collect::<Vec<_>>(),
+            [Some(true), Some(true)]
+        );
+
+        // Ctrl-D and exit each close one login, not the whole session.
+        let (output, ended) = shell.handle_input(&[4]);
+        let output = String::from_utf8_lossy(&output);
+        assert!(!ended);
+        assert!(
+            output.contains(&format!("Connection to {second} closed.")),
+            "{output}"
+        );
+        assert!(output.ends_with(&format!("root@{first}:~# ")));
+        let (output, ended) = shell.handle_input(b"exit\r");
+        let output = String::from_utf8_lossy(&output);
+        assert!(!ended);
+        assert!(output.contains(&format!("Connection to {first} closed.")));
+        assert!(output.ends_with("root@web01:~# "));
+        assert!(shell.handle_input(b"exit\r").1);
+    }
+
+    #[test]
+    fn logins_stop_coming_up_past_the_depth_limit() {
+        let mut shell =
+            Shell::new_with_web_server("root", "web01", WebServer::Nginx).with_extras(extras());
+        for hop in 1..=8 {
+            let output = typed(&mut shell, &format!("ssh db0{hop}\r"));
+            assert!(output.ends_with(&format!("root@db0{hop}:~# ")), "{output}");
+        }
+        let _ = shell.take_delay();
+        let output = typed(&mut shell, "ssh db09\r");
+        assert!(output.contains("port 22: Connection timed out"), "{output}");
+        assert!(output.ends_with("root@db08:~# "));
+        assert_eq!(shell.take_delay(), std::time::Duration::from_secs(20));
+    }
+
+    #[test]
+    fn games_run_as_commands_and_take_over_the_prompt() {
+        let mut shell =
+            Shell::new_with_web_server("ubuntu", "web01", WebServer::Nginx).with_extras(extras());
+        assert!(shell.greeting().contains("/usr/games/EMERGENCY-ACCESS.txt"));
+        assert!(shell.run_line("ls /usr/games").text.contains("ladder"));
+        assert!(
+            shell
+                .run_line("cat ~/EMERGENCY-ACCESS.txt")
+                .text
+                .contains("guest key")
+        );
+        assert!(shell.run_line("env").text.contains(":/usr/games:"));
+        let _ = shell.take_executed();
+
+        let start = shell.run_line("ladder");
+        assert!(start.text.contains("Rung 1: "), "{}", start.text);
+        let code = start
+            .text
+            .split("--resume ")
+            .nth(1)
+            .unwrap()
+            .split(' ')
+            .next()
+            .unwrap()
+            .to_string();
+        let wrong = shell.run_line(&format!("/usr/games/ladder --resume {code} no idea"));
+        assert!(
+            wrong.text.contains("1 wrong on this rung"),
+            "{}",
+            wrong.text
+        );
+        let executed = shell.take_executed();
+        assert_eq!(executed[0].fields["game"], "ladder");
+        assert_eq!(executed[0].fields["game_moves"], 0);
+        assert_eq!(executed[1].fields["game_level"], 1);
+        assert_eq!(executed[1].fields["game_moves"], 1);
+        assert_eq!(executed[1].fields["game_advanced"], false);
+        // Moves can be piped in, and the launcher's own target works too.
+        let piped = shell.run_line("printf '8\\n4\\n' | tumbler");
+        assert!(piped.text.contains("2 moves"), "{}", piped.text);
+        assert!(
+            shell
+                .run_line("/usr/lib/games/arcaded --game burrow look")
+                .text
+                .contains("Tunnels lead")
+        );
+        assert!(
+            shell
+                .run_line("ladder --help")
+                .text
+                .starts_with("usage: ladder")
+        );
+        let _ = shell.take_executed();
+
+        // Going round the games is noticed, and gets a canary of its own.
+        let games = extras().games.unwrap();
+        let keyring = shell.run_line("cat /var/games/keyring").text;
+        assert!(
+            games
+                .scan(Some(&keyring), &serde_json::Map::new())
+                .is_some(),
+            "{keyring}"
+        );
+        assert!(
+            shell
+                .run_line("cat /usr/games/ladder")
+                .text
+                .contains("arcaded --game ladder")
+        );
+        shell.run_line("echo 'echo win' > /usr/games/ladder");
+        assert!(shell.run_line("ladder").text.contains("Rung 1: "));
+        let cheats: Vec<_> = shell
+            .take_executed()
+            .iter()
+            .map(|command| command.fields.get("game_cheat").cloned())
+            .collect();
+        assert_eq!(
+            cheats,
+            [
+                Some("keyring".into()),
+                Some("source".into()),
+                Some("tamper".into()),
+                None
+            ]
+        );
+
+        // At a terminal a game takes the prompt until it is left.
+        let opened = typed(&mut shell, "burrow\r");
+        assert!(opened.ends_with("burrow> "), "{opened}");
+        assert!(typed(&mut shell, "search\r").contains("draft"));
+        assert!(typed(&mut shell, "\r").contains("Tunnels lead"));
+        let executed = shell.take_executed();
+        assert_eq!(executed[1].line, "search");
+        assert_eq!(executed[1].fields["game"], "burrow");
+        let left = typed(&mut shell, "quit\r");
+        assert!(left.contains("Resume with: burrow --resume "), "{left}");
+        assert!(left.ends_with("ubuntu@web01:~$ "));
+        assert!(typed(&mut shell, "tumbler\r").ends_with("tumbler> "));
+        assert!(typed(&mut shell, "\x03").ends_with("ubuntu@web01:~$ "));
+        assert!(typed(&mut shell, "ladder\r").ends_with("ladder> "));
+        let (output, ended) = shell.handle_input(&[4]);
+        assert!(!ended);
+        assert!(String::from_utf8_lossy(&output).ends_with("ubuntu@web01:~$ "));
     }
 }

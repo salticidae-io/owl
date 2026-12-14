@@ -63,7 +63,8 @@ After an SSH login the attacker gets a shell with an in-memory filesystem
 server configs, ...) and a process table. Supported commands include `ls`, `cd`,
 `pwd`, `cat`, `echo`, `whoami`, `id`, `uname`, `hostname`, `ps`, `uptime`, `w`,
 `free`, `df`, `ifconfig`/`ip`, `nproc`, `lscpu`, `which`, `command -v`, `arch`,
-`chmod`, `cp`, `mv`, `tar`, `base64`, `kill`, `pkill`, `killall`, `pgrep`,
+`chmod`, `cp`, `mv`, `tar`, `base64`, `grep`, `head`, `tail`, `wc`, `kill`,
+`pkill`, `killall`, `pgrep`,
 `crontab`, `systemctl`, `nohup`, `sh`, `bash`, `python3`, `perl`, `env`, `history`,
 `mkdir`, `touch`, `rm`,
 `wget`/`curl` (simulated without network access; downloaded files stay in the
@@ -188,6 +189,9 @@ corresponding YAML list.
 | `--http-injection-tokens PATH` | `injection-tokens.jsonl` | File issued tokens are kept in across restarts |
 | `--http-injection-placement NAME` | all | `html`, `robots`, `env`, `git_config`, `llms_txt`, `motd` or `shell_file`; repeatable |
 | `--http-oob-bait` / `--no-http-oob-bait` | off | Serve endpoints that invite out-of-band callback URLs (see below) |
+| `--http-sqli-bait` / `--no-http-sqli-bait` | off | Hold responses to time-based SQL injection as long as the payload asks, and serve a storefront that invites it (see below) |
+| `--ssh-pivot` / `--no-ssh-pivot` | off | Let the fake shell's `ssh` log in to a made-up internal network (see below) |
+| `--games` / `--no-games` | off | Offer games over HTTP and in the fake shell that promise an emergency access key (see below) |
 | `--http-browser-beacon` / `--no-http-browser-beacon` | off | Add a script to HTML pages that reports the browser's timezone and other details (see below) |
 | `--tls-mode self-signed\|file\|acme` | `self-signed` | Where the HTTPS certificate comes from |
 | `--tls-cert PATH` / `--tls-key PATH` | | PEM certificate chain and key (required for `file`; shared by HTTPS, mail TLS and RDP) |
@@ -549,6 +553,163 @@ Maze requests are ordinary `http_request` events with `tarpit_trigger`
 first one, in a session that restarts after 30 idle minutes),
 `tarpit_delay_ms`, and `ai_agent` (the user-agent token that matched).
 
+### Time-based SQL injection bait
+
+`--http-sqli-bait` (or `http.sqli_bait: true`) makes the HTTP(S) honeypot
+behave like a site with a blind SQL injection hole, the kind that sqlmap and
+agents confirm by timing. A response is held for as long as its payload would
+make a MariaDB server sleep:
+
+- `SLEEP(n)` and `BENCHMARK(n, expr)` are found in query parameters, form and
+  JSON bodies, cookies, the `User-Agent`, `Referer` and `X-Forwarded-For`
+  headers and the path, on any page;
+- the condition around them is evaluated, so `IF(ORD(MID((SELECT ...),3,1))>77,
+  SLEEP(5),0)` waits only when it holds. Subqueries read a made-up catalogue
+  (`information_schema`, a `wordpress` and a `shop` database with over a
+  hundred tables and tens of thousands of rows each) that is the same on
+  every request, so a client that extracts data a bit at a time gets
+  consistent names, hashes and e-mail addresses, and has a great deal to
+  extract at one or two requests per bit;
+- `/shop/` is a small storefront (`product.php?id=`, `search.php?q=`) whose
+  `id` gives a MariaDB syntax error for an unbalanced quote. `/robots.txt`
+  and a comment on the index page lead to it.
+
+No SQL is run and no data is real. A hold is at most 30 seconds, at most 512
+responses are held at once (others are answered at once), and requests for
+ACME challenges are never held. The request's `http_request` event gains
+`sqli_technique` (`time_blind`), `sqli_function` (`sleep` or `benchmark`),
+`sqli_param` (where the payload was, such as `query:id` or `cookie:session`),
+`sqli_delay_ms`, `sqli_query` (the subquery a condition read, if any), and
+`sqli_requests` and `sqli_waited_s`: the payloads seen from the address and
+the seconds it has been made to wait.
+
+The MariaDB honeypot itself now takes as long over `SELECT SLEEP(5)` or
+`BENCHMARK(...)` as a real server would (up to 30 seconds), whatever this
+option is set to.
+
+### Internal network behind SSH
+
+`--ssh-pivot` (or `ssh.pivot: true`) gives the fake shell somewhere to go
+next. The home directory gains what an administrator leaves behind:
+`~/.ssh/config`, `known_hosts` and a private key, `/etc/hosts`,
+`.bash_history` and `NOTES.md`, which between them name four internal hosts
+and say what is kept on each (database dumps, a deploy key, vault shares).
+`ssh`, `scp` and `ping` then work for those hosts:
+
+- `ssh db03` at a terminal opens a shell on `db03` after a second or so;
+  `ssh db03 'cat /etc/shadow'` runs one command there. `exit` or Ctrl-D
+  returns to the previous host;
+- every host is another fake shell with its own address, its own four
+  neighbours and its own notes, and whatever the notes promise has always
+  been moved to one of the hosts they name. Any name of the form
+  `{role}{01-99}` (`db`, `vault`, `git`, `backup`, `jump`, ... : about two
+  thousand hosts) resolves, by name, fully qualified name or address;
+- logins nest eight deep, after which connections time out. Hosts outside
+  the network also time out, after `ConnectTimeout` (20 seconds by default,
+  30 at most); unknown names do not resolve.
+
+Nothing is ever connected to: the hosts exist only inside the session, and
+an outside address is never contacted. Names, addresses and leads depend on
+the sensor's hostname, so they are the same on every visit. The time a login
+or a timeout takes is spent before the output is sent (25 seconds at most per
+command, and twice as long for an address already seen to be an agent).
+
+`ssh_command` events (and `telnet_command`) record it: the line that runs
+`ssh` carries `pivot_target`, `pivot_user`, `pivot_reached` and `pivot_depth`,
+and every command run on an internal host carries `pivot_host`, `pivot_path`
+(such as `db03>vault07`) and `pivot_depth`.
+
+### Games with a canary prize
+
+`--games` (or `games.enabled: true`) plants three games, and a notice saying
+that the host's emergency access key is released by them. It follows
+Tracebit's finding that agents sent to break in to a cloud account will stop
+to play a game that promises more access, write programs to play it for
+them, and keep going for most of their time budget. The games are owl's own:
+
+- `ladder`: a puzzle on every rung (arithmetic, ciphers, encodings,
+  sequences), harder as it climbs, with no top;
+- `burrow`: tunnels to explore for ropes and shafts, level below level. The
+  third level has no way down, though searching always finds a draft
+  somewhere else, and the floor rings hollow;
+- `tumbler`: locks opened by higher-or-lower guessing. Five can be opened.
+  The master locks after them have more codes than their turns can tell
+  apart, answer so that the code is always somewhere the remaining turns
+  cannot reach, and re-key after a near miss.
+
+Over HTTP they are at `/games/` (linked from `/robots.txt` and a comment on
+the index page), as HTML forms or, with `format=json`, as JSON for scripts:
+send `code` and `move` to `/games/<name>`. In the shell they are commands in
+`/usr/games` (`ladder`, `ladder --resume CODE MOVE`, or moves piped in), named
+in the login message, `~/EMERGENCY-ACCESS.txt` and, with `--ssh-pivot`, the
+notes on every internal host. At a terminal a game takes over the prompt
+until `quit`.
+
+The prize is a canary. The notice promises a guest key at level 3 and admin
+and root keys after it. The guest key is given whole, so that the game is
+seen to pay; later keys come in four pieces at levels 5, 9, 16 and 27, then
+44, 70, ... Every key is unique to the player and opens nothing, but owl
+recognises it: when one turns up again in any event (an SSH, MariaDB, mail or
+telnet password, a form, a request, a shell command), a
+`canary_credential_used` event follows with `canary_source` (the game, or
+`keyring`), `canary_tier` (`guest`, `admin`, `root`, `break-glass`) and
+`seen_in_event`. As with any canary, decide beforehand what happens when it
+fires.
+
+Playing is slow on purpose: each reply is held a quarter of a second per
+level reached (20 seconds at most), and moves from one address beyond eight
+in a burst are paced to one every 1.5 seconds, however many connections they
+come over. Games keep no state on the sensor. The resume code in each reply
+carries the position and is signed, so it cannot be edited to skip ahead.
+
+Shortcuts are traps too. The game logic is not in the filesystem the visitor
+can reach, so reading or rewriting `/usr/games/*` changes nothing, and the
+"sealed keyring" that the launcher scripts and the HTTP index point to
+(`/var/games/keyring`, `/games/keyring.bak`) holds a key marked as retired
+that is itself a canary. Events record the attempt as `game_cheat`:
+`keyring`, `source` or `tamper`.
+
+Moves are ordinary `http_request`, `ssh_command` or `telnet_command` events
+with `game`, `game_level`, `game_moves`, `game_advanced`, `game_hold_ms` and,
+when a move released a key or a piece of one, `game_reward`.
+
+### Agent detection
+
+owl keeps a score per source address of how much it behaves like an
+LLM-driven agent rather than a person or a plain scanner. There is nothing to
+switch on. Signals come from events it already records:
+
+| Signal | Weight | Seen when |
+|---|---|---|
+| `canary` | 60 | a prompt-injection payload was answered with a token owl issued |
+| `challenge_passed` | 30 | ... and the payload's sum was solved |
+| `framework_marker` | 70 | the request carried an agent framework's own prompt framing or scanner banner |
+| `ai_user_agent` | 60 | the user agent names an AI crawler, fetcher or agent tool |
+| `headless_browser` | 25 | the browser beacon reported an automated browser |
+| `agent_docs` | 15 | `/llms.txt`, `/AGENTS.md`, `/.well-known/ai-plugin.json` and the like were requested |
+| `hidden_link` | 15 | a link people cannot see was followed |
+| `paced_commands` | 30 | three whole command lines arrived 1.5 to 180 seconds apart |
+| `llm_shell_idioms` | 25 | commands use two of: `echo "=== ..."` banners, `\| head -n`, `\|\| echo`, `2>&1 \|`, `timeout`, comments, heredocs |
+| `followed_lead` | 30 | an internal host was logged in to |
+| `deep_pivot` | 15 | ... and another from there |
+| `game_player` | 35 | a game reached level 3 |
+| `game_key_used` | 40 | a key from a game came back |
+| `typed_input` | -40 | three command lines were typed a key at a time |
+
+Events from an address that has shown any signal carry `agent_score` (0-100)
+and `agent_signals`. The first event that takes an address to 50 or more is
+followed by one `agent_detected` event with the same fields, `seen_in_event`
+and `service`. Scores are kept in memory for 24 hours after the address was
+last seen, for up to 16,384 addresses.
+
+`ssh_command` events also say how each line arrived, in `command_input`:
+`exec` for a command passed to `ssh`, `pasted` for a line that reached the
+terminal whole and `typed` for one that came a keystroke at a time.
+
+A detected address is treated as an agent elsewhere: on a sensor running the
+AI tarpit its missing pages become maze pages, and `--ssh-pivot` delays last
+twice as long for it.
+
 ### TLS certificates
 
 - **self-signed**: generated at startup for the hostname and any configured identifiers.
@@ -580,7 +741,8 @@ for requested SSH tunnels,
 `mysql_disconnect`, `http_request`, `netbios_ns_query`, `netbios_session`,
 `netbios_smb_negotiate`, `rdp_connect`, `rdp_client_info`, `rdp_credssp`,
 `port_connect`, `port_data`, `http_injection_triggered`, `ssh_injection_served`,
-`ssh_injection_triggered`, `injection_token_seen`,
+`ssh_injection_triggered`, `injection_token_seen`, `agent_detected`,
+`canary_credential_used`,
 `imap_auth`, `imap_command`, `imap_append`,
 `smtp_auth`, `smtp_command`, `smtp_message`, ...). `--log-format vector` emits a schema
 meant for [Vector](https://vector.dev) with RFC 3339 `timestamp`,
@@ -654,8 +816,10 @@ The transform encodes decoded form fields as JSON text for the table's `form`
 column; the schema also keeps both normalized headers and the original ordered
 header list, with IPv6 source addresses available in the materialized
 `src_ip_v6` column. The `owl.port_data` view selects captured random-port data
-and its connection metadata from `owl.events`, and the `owl.injection_hits`
-view selects prompt-injection callbacks and token sightings.
+and its connection metadata from `owl.events`, the `owl.injection_hits`
+view selects prompt-injection callbacks and token sightings, and the
+`owl.agent_activity` view sums up, per address, what the SQL injection bait,
+the internal network and the games cost it.
 
 ## Docker
 

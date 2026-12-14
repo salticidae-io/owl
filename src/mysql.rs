@@ -77,6 +77,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     persona::jitter().await;
+    let sleep_hostname = hostname.clone();
     let peer_text = peer.ip().to_string();
     let mut scramble = [0u8; 20];
     rand::rng().fill(&mut scramble);
@@ -242,6 +243,12 @@ where
                     fields,
                 );
                 let results = engine.execute(&query);
+                // SLEEP() and BENCHMARK() take as long as they would on a
+                // real server, so timing attacks on the database work.
+                let delay = crate::sqli::statement_delay(&query, &sleep_hostname);
+                if !delay.is_zero() && !cfg!(any(test, feature = "fuzzing")) {
+                    tokio::time::sleep(delay).await;
+                }
                 let mut sequence = 1;
                 for (index, result) in results.iter().enumerate() {
                     let more = index + 1 < results.len();
@@ -787,7 +794,7 @@ impl QueryEngine {
                     vec![
                         "2".into(),
                         "editor".into(),
-                        "$P$B1fakeWordPressHash".into(),
+                        "$P$BhT2mVQ0e8yZr1LwKx6dUo9cNf3aGs.".into(),
                         "editor".into(),
                         "editor@example.com".into(),
                         "0".into(),
@@ -1082,6 +1089,7 @@ impl QueryEngine {
                     .map_or("", |token| token.text.as_str());
                 self.fs.read(path).unwrap_or("").to_string()
             }
+            _ if upper.starts_with("SLEEP") || upper.starts_with("BENCHMARK") => "0".to_string(),
             _ if upper.contains('(') => {
                 return Err(DbError::new(
                     1305,

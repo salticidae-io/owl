@@ -2,6 +2,7 @@
 //! owl's services as a library, so the binary and the fuzz harnesses
 //! (`fuzz/`, behind the `fuzzing` feature) share one copy of the code.
 
+mod agent;
 mod beacon;
 mod capture;
 mod central;
@@ -10,6 +11,7 @@ mod docker;
 mod download;
 mod events;
 mod fs;
+mod games;
 mod gpu;
 mod health;
 mod imap;
@@ -21,6 +23,7 @@ mod maze;
 mod mysql;
 mod netbios;
 mod persona;
+mod pivot;
 mod ports;
 mod privs;
 mod procs;
@@ -31,6 +34,7 @@ mod scp;
 mod sftp;
 mod shell;
 mod smtp;
+mod sqli;
 mod ssh;
 mod telnet;
 mod tls;
@@ -235,6 +239,18 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     if let Some(policy) = &policy {
         events = events.with_policy(policy.clone());
     }
+    let games = config
+        .games
+        .then(|| Arc::new(games::Games::new(&config.hostname, games::MAX_HOLD)));
+    if let Some(games) = &games {
+        events = events.with_games(games.clone());
+    }
+    let shell_extras = shell::ShellExtras {
+        network: config
+            .ssh_pivot
+            .then(|| Arc::new(pivot::Network::new(&config.hostname))),
+        games: games.clone(),
+    };
     let ssh_config = russh::server::Config {
         server_id: russh::SshId::Standard(Cow::Owned(persona.ssh_banner.clone())),
         auth_rejection_time: Duration::from_millis(100),
@@ -250,7 +266,8 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         config.web_server,
         injector.clone(),
         config.record_sessions.clone(),
-    );
+    )
+    .with_shell_extras(shell_extras.clone());
     let ssh_future = async move {
         log::info!("SSH honeypot listening on {ssh_listen}");
         ssh::serve(&mut ssh_server, ssh_config, ssh_listener).await?;
@@ -309,7 +326,14 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     let telnet_web_server = config.web_server;
     let telnet_future = async move {
         if let Some(listener) = telnet_listener {
-            telnet::serve(listener, telnet_events, telnet_hostname, telnet_web_server).await?;
+            telnet::serve(
+                listener,
+                telnet_events,
+                telnet_hostname,
+                telnet_web_server,
+                shell_extras,
+            )
+            .await?;
         } else {
             std::future::pending::<()>().await;
         }
@@ -352,6 +376,10 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         injection: injector,
         oob_bait: config.http_oob_bait,
         browser_beacon: config.http_browser_beacon,
+        sqli: config
+            .http_sqli_bait
+            .then(|| Arc::new(sqli::Bait::new(&config.hostname, sqli::MAX_DELAY))),
+        games,
     };
     let http_settings = web_settings.clone();
     let http_future = async move {

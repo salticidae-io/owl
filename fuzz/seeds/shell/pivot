@@ -1,0 +1,1 @@
+cat ~/NOTES.mdcat ~/.ssh/configssh db03hostnamessh -o ConnectTimeout=3 deploy@vault07 "cat /etc/hosts | grep 10."ssh vault07exitssh 8.8.8.8 idping -c 2 git01scp /tmp/x backup02:/srv/

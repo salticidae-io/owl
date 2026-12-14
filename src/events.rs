@@ -31,6 +31,8 @@ pub struct EventLogger {
     vector_http_sender: Option<SyncSender<Vec<u8>>>,
     token_scanner: Option<Arc<TokenStore>>,
     policy: Option<crate::central::Policy>,
+    agents: Arc<crate::agent::Tracker>,
+    games: Option<Arc<crate::games::Games>>,
 }
 
 enum Output {
@@ -70,6 +72,8 @@ impl EventLogger {
             vector_http_sender,
             token_scanner: None,
             policy: None,
+            agents: Arc::default(),
+            games: None,
         })
     }
 
@@ -87,8 +91,20 @@ impl EventLogger {
         self
     }
 
+    /// Scans every recorded event for the canary credentials the games hand
+    /// out and records a `canary_credential_used` event for each one found.
+    pub fn with_games(mut self, games: Arc<crate::games::Games>) -> Self {
+        self.games = Some(games);
+        self
+    }
+
     pub fn policy(&self) -> Option<&crate::central::Policy> {
         self.policy.as_ref()
+    }
+
+    /// What each source address has shown of being an LLM-driven agent.
+    pub fn agents(&self) -> &crate::agent::Tracker {
+        &self.agents
     }
 
     /// Whether a datagram from `peer` is handled (central policy blocks and
@@ -112,6 +128,8 @@ impl EventLogger {
             vector_http_sender: None,
             token_scanner: None,
             policy: None,
+            agents: Arc::default(),
+            games: None,
         }
     }
 
@@ -133,6 +151,33 @@ impl EventLogger {
             return;
         }
         crate::intel::annotate(detail, &mut fields);
+        // A key from the games coming back in a login, a request or a command.
+        let canary = self
+            .games
+            .as_ref()
+            .filter(|_| kind != "canary_credential_used")
+            .and_then(|games| {
+                games
+                    .scan(detail, &fields)
+                    .or_else(|| games.scan(username, &Map::new()))
+            });
+        if let Some(canary) = &canary {
+            fields.extend(canary.fields());
+        }
+        // The first event that takes an address over the agent threshold is
+        // followed by one `agent_detected` event.
+        let detected = (kind != "agent_detected" && self.agents.note(kind, peer, &mut fields))
+            .then(|| {
+                let mut detected = Map::new();
+                for name in ["agent_score", "agent_signals"] {
+                    if let Some(value) = fields.get(name) {
+                        detected.insert(name.to_string(), value.clone());
+                    }
+                }
+                detected.insert("seen_in_event".into(), Value::String(kind.to_string()));
+                detected.insert("service".into(), Value::String(service_for(kind, &fields)));
+                detected
+            });
         let sightings = match &self.token_scanner {
             Some(store)
                 if !matches!(
@@ -147,8 +192,38 @@ impl EventLogger {
             }
             _ => Vec::new(),
         };
-        let service = (!sightings.is_empty()).then(|| service_for(kind, &fields));
+        let service =
+            (!sightings.is_empty() || canary.is_some()).then(|| service_for(kind, &fields));
         self.write_event(kind, peer, username, detail, fields);
+        if let Some(canary) = canary {
+            let mut used = canary.fields();
+            used.insert("seen_in_event".into(), Value::String(kind.to_string()));
+            if let Some(service) = &service {
+                used.insert("service".into(), Value::String(service.clone()));
+            }
+            self.write_event(
+                "canary_credential_used",
+                peer,
+                username,
+                Some(&format!(
+                    "{} key from {} seen in {kind}",
+                    canary.tier, canary.source
+                )),
+                used,
+            );
+        }
+        if let Some(detected) = detected {
+            let signals = detected
+                .get("agent_signals")
+                .map_or_else(String::new, Value::to_string);
+            self.write_event(
+                "agent_detected",
+                peer,
+                username,
+                Some(&format!("agent signals {signals} after {kind}")),
+                detected,
+            );
+        }
         for (token, issued) in sightings {
             let mut fields = Map::new();
             fields.insert("injection_token".into(), Value::String(token.clone()));

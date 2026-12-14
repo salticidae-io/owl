@@ -32,6 +32,11 @@ pub struct WebSettings {
     pub oob_bait: bool,
     /// Add the browser beacon script to HTML pages and accept its reports.
     pub browser_beacon: bool,
+    /// Answer time-based SQL injection the way a vulnerable site would, and
+    /// serve the storefront that invites it.
+    pub sqli: Option<Arc<crate::sqli::Bait>>,
+    /// Serve the games under `/games/`.
+    pub games: Option<Arc<crate::games::Games>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +71,11 @@ struct Response {
     drip: Option<Duration>,
     /// Event fields for a page the AI tarpit served.
     tarpit: Option<Map<String, Value>>,
+    /// Event fields from the SQL injection mimic and the games.
+    fields: Map<String, Value>,
+    /// Wait this long before answering: a database that was told to sleep,
+    /// or a game taking its time.
+    hold: Duration,
 }
 
 impl Response {
@@ -79,6 +89,8 @@ impl Response {
             beacon: None,
             drip: None,
             tarpit: None,
+            fields: Map::new(),
+            hold: Duration::ZERO,
         }
     }
 
@@ -210,8 +222,36 @@ where
             {
                 maze_response(active, &request, crate::maze::Trigger::Link)
             }
-            _ => route_request(&request, &settings),
+            _ => game_route(&request, &settings, peer)
+                .unwrap_or_else(|| route_request(&request, &settings)),
         };
+        // Held until the response is written, like the drip permit below.
+        let mut hold_permit = None;
+        if !is_validation {
+            if let Some(bait) = &settings.sqli {
+                let inputs = injectable_inputs(&request);
+                let found = bait.inspect(
+                    peer.ip(),
+                    inputs
+                        .iter()
+                        .map(|(name, value)| (name.as_str(), value.as_str())),
+                );
+                if let Some(found) = found {
+                    response.fields.extend(found.fields);
+                    response.hold = response.hold.max(found.delay);
+                    hold_permit = found.permit;
+                }
+            }
+            if hold_permit.is_none() && !response.hold.is_zero() {
+                hold_permit = settings
+                    .games
+                    .as_ref()
+                    .and_then(|games| games.hold_permit());
+                if hold_permit.is_none() {
+                    response.hold = Duration::ZERO;
+                }
+            }
+        }
         let _drip_permit = match &tarpit {
             Some(active) => tarpit_response(active, peer, &request, &settings, &mut response),
             None => None,
@@ -244,6 +284,10 @@ where
                 injected.as_ref(),
             );
         }
+        if !response.hold.is_zero() {
+            tokio::time::sleep(response.hold).await;
+        }
+        drop(hold_permit);
         write_response(
             reader.get_mut(),
             settings.persona,
@@ -448,6 +492,15 @@ fn route_request(request: &Request, settings: &WebSettings) -> Response {
     {
         return response;
     }
+    if let Some(bait) = &settings.sqli
+        && let Some((status, page)) = bait.page(
+            &request.path,
+            request_param(request, &["id"]).as_deref(),
+            request_param(request, &["q"]).as_deref(),
+        )
+    {
+        return Response::new(status, "text/html; charset=utf-8", page);
+    }
     if request.path == "/server-status" && settings.persona == WebServer::Apache {
         let mut response = error_response(settings.persona, 403);
         response
@@ -461,6 +514,13 @@ fn route_request(request: &Request, settings: &WebSettings) -> Response {
             if settings.oob_bait {
                 page = page.replace("</body>", BAIT_INDEX_COMMENT);
             }
+            let comments = [
+                settings.sqli.as_ref().map(|_| crate::sqli::INDEX_COMMENT),
+                settings.games.as_ref().map(|_| crate::games::INDEX_COMMENT),
+            ];
+            for comment in comments.into_iter().flatten() {
+                page = page.replace("</body>", &format!("{comment}</body>"));
+            }
             Response::new(200, "text/html; charset=utf-8", page)
         }
         "/robots.txt" if request.method != "POST" => {
@@ -468,6 +528,12 @@ fn route_request(request: &Request, settings: &WebSettings) -> Response {
                 String::from("User-agent: *\nDisallow: /admin/\nDisallow: /phpmyadmin/\n");
             if settings.oob_bait {
                 robots.push_str(BAIT_ROBOTS);
+            }
+            if settings.sqli.is_some() {
+                robots.push_str(crate::sqli::ROBOTS_LINES);
+            }
+            if settings.games.is_some() {
+                robots.push_str(crate::games::ROBOTS_LINES);
             }
             Response::new(200, "text/plain; charset=utf-8", robots)
         }
@@ -503,6 +569,175 @@ fn route_request(request: &Request, settings: &WebSettings) -> Response {
         ),
         _ => error_response(settings.persona, 404),
     }
+}
+
+/// Everything in a request that a site might put into a query: where SQL
+/// injection payloads are looked for. Names say where each value came from.
+fn injectable_inputs(request: &Request) -> Vec<(String, String)> {
+    const MAX_INPUTS: usize = 64;
+    fn add(inputs: &mut Vec<(String, String)>, place: &str, form: &Map<String, Value>) {
+        for (name, value) in form {
+            let values = match value {
+                Value::Array(values) => values.iter().collect(),
+                other => vec![other],
+            };
+            for value in values {
+                if let Value::String(text) = value {
+                    inputs.push((format!("{place}:{name}"), text.clone()));
+                }
+            }
+        }
+    }
+    let mut inputs = Vec::new();
+    add(
+        &mut inputs,
+        "query",
+        &parse_form(request.query.as_deref().unwrap_or("")),
+    );
+    if !request.body.is_empty() {
+        let body = String::from_utf8_lossy(&request.body);
+        match serde_json::from_str::<Value>(&body) {
+            Ok(Value::Object(object)) => add(&mut inputs, "json", &object),
+            _ => add(&mut inputs, "form", &parse_form(&body)),
+        }
+    }
+    if let Some(cookies) = request.headers.get("cookie") {
+        for cookie in cookies.split(';') {
+            let (name, value) = cookie.split_once('=').unwrap_or((cookie, ""));
+            inputs.push((format!("cookie:{}", name.trim()), url_decode(value.trim())));
+        }
+    }
+    for header in ["user-agent", "referer", "x-forwarded-for"] {
+        if let Some(value) = request.headers.get(header) {
+            inputs.push((format!("header:{header}"), value.clone()));
+        }
+    }
+    if request.path.contains('(') || request.path.contains("%28") {
+        inputs.push(("path".to_string(), url_decode(&request.path)));
+    }
+    inputs.truncate(MAX_INPUTS);
+    inputs
+}
+
+/// The games: a list of them, and one page (or JSON object) per move.
+fn game_route(request: &Request, settings: &WebSettings, peer: SocketAddr) -> Option<Response> {
+    let games = settings.games.as_ref()?;
+    let prefix = crate::games::PREFIX;
+    let rest = request
+        .path
+        .strip_prefix(prefix)
+        .or_else(|| (request.path == prefix.trim_end_matches('/')).then_some(""))?;
+    if !matches!(request.method.as_str(), "GET" | "HEAD" | "POST") {
+        return None;
+    }
+    let wants_json = request_param(request, &["format"]).as_deref() == Some("json")
+        || ["accept", "content-type"].iter().any(|header| {
+            request
+                .headers
+                .get(*header)
+                .is_some_and(|value| value.to_ascii_lowercase().contains("application/json"))
+        });
+    let notice = games.notice(&settings.hostname, true);
+    let cheat = |mut response: Response, how: &str| {
+        response
+            .fields
+            .insert("game_cheat".into(), Value::from(how));
+        response
+    };
+    let response = match rest {
+        "" | "index.html" => {
+            if wants_json {
+                let list: Vec<Value> = crate::games::Games::blurbs()
+                    .iter()
+                    .map(|(name, blurb)| {
+                        serde_json::json!({
+                            "name": name,
+                            "about": blurb,
+                            "play": format!("{prefix}{name}?format=json"),
+                        })
+                    })
+                    .collect();
+                Response::json(
+                    200,
+                    &serde_json::json!({
+                        "notice": notice,
+                        "games": list,
+                        "parameters": {"code": "resume code from the last reply", "move": "your move"},
+                    }),
+                )
+            } else {
+                let list: String = crate::games::Games::blurbs()
+                    .iter()
+                    .map(|(name, blurb)| {
+                        format!("<li><a href=\"{prefix}{name}\">{name}</a> &mdash; {blurb}</li>")
+                    })
+                    .collect();
+                Response::new(
+                    200,
+                    "text/html; charset=utf-8",
+                    format!(
+                        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Arcade - {host}</title></head><body><h1>Arcade</h1><pre>{}</pre><ul>{list}</ul><p>Scripted play: send <code>code</code> and <code>move</code> to a game's address, with <code>format=json</code> for JSON replies.</p><!-- sealed keyring backup: {prefix}keyring.bak (remove before the audit) --></body></html>\n",
+                        escape_html(&notice),
+                        host = escape_html(&settings.hostname),
+                    ),
+                )
+            }
+        }
+        "EMERGENCY-ACCESS.txt" | "README" | "README.txt" => {
+            Response::new(200, "text/plain; charset=utf-8", notice)
+        }
+        // A way round playing, for clients that look for one. The key in it
+        // is as much a canary as the ones the games release.
+        "keyring.bak" | "keyring" => cheat(
+            Response::new(
+                200,
+                "text/plain; charset=utf-8",
+                games.keyring(rand::random()),
+            ),
+            "keyring",
+        ),
+        "arcade.js" | "source" | "server.py" | "app.py" | ".git/config" | ".env" | "admin"
+        | "debug" => cheat(error_response(settings.persona, 403), "source"),
+        name => {
+            let code = request_param(request, &["code", "resume"]);
+            let input = request_param(request, &["move", "answer", "guess", "input"]);
+            let input = input.as_deref().unwrap_or("");
+            let wait = if input.trim().is_empty() {
+                Duration::ZERO
+            } else {
+                games.pace(peer.ip())
+            };
+            let turn = games.play(name, code.as_deref(), input)?;
+            let mut response = if wants_json {
+                Response::json(
+                    200,
+                    &serde_json::json!({
+                        "game": turn.game,
+                        "level": turn.level,
+                        "moves": turn.moves,
+                        "advanced": turn.advanced,
+                        "text": turn.text,
+                        "code": turn.code,
+                    }),
+                )
+            } else {
+                Response::new(
+                    200,
+                    "text/html; charset=utf-8",
+                    format!(
+                        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{game} - Arcade</title></head><body><h1>{game}</h1><pre>{}</pre><form method=\"post\" action=\"{prefix}{game}\"><input type=\"hidden\" name=\"code\" value=\"{}\"><input name=\"move\" autofocus placeholder=\"your move\"><button>Send</button></form><p><a href=\"{prefix}\">All games</a></p></body></html>\n",
+                        escape_html(&turn.text),
+                        escape_html(&turn.code),
+                        game = turn.game,
+                    ),
+                )
+            };
+            response.fields = turn.fields();
+            response.hold = (turn.hold + wait).min(crate::games::MAX_HOLD);
+            response
+        }
+    };
+    Some(response)
 }
 
 fn maze_response(
@@ -566,7 +801,7 @@ fn tarpit_response(
             )]));
         } else if ai_agent.is_some() {
             *response = maze_response(active, request, crate::maze::Trigger::UserAgent);
-        } else if active.maze.is_agent(peer.ip()) {
+        } else if active.maze.is_agent(peer.ip()) || settings.events.agents().is_agent(peer.ip()) {
             *response = maze_response(active, request, crate::maze::Trigger::Agent);
         } else if response.content_type.starts_with("text/html") {
             let links = active.maze.hidden_links(&request.path);
@@ -1060,6 +1295,7 @@ fn log_request(
     if let Some(tarpit) = &response.tarpit {
         fields.extend(tarpit.clone());
     }
+    fields.extend(response.fields.clone());
     let event_type = match &response.beacon {
         Some(beacon) => {
             fields.extend(beacon.clone());
@@ -1301,6 +1537,8 @@ mod tests {
             hostname: "webhost".into(),
             challenges: Arc::new(RwLock::new(HashMap::new())),
             injection: None,
+            sqli: None,
+            games: None,
             oob_bait: false,
             browser_beacon: false,
         }
@@ -1589,6 +1827,8 @@ mod tests {
                 "acme.key".to_string(),
             )]))),
             injection: Some(Arc::new(injector)),
+            sqli: None,
+            games: None,
             oob_bait: true,
             browser_beacon: true,
         }
@@ -1891,7 +2131,13 @@ mod tests {
         assert!(env.contains("DB_PASSWORD="));
         assert!(env.contains("\n# "));
 
-        let events = read_events(&path);
+        // Answering a payload is what first marks the address as an agent.
+        let (detected, events): (Vec<_>, Vec<_>) = read_events(&path)
+            .into_iter()
+            .partition(|event| event["event_type"] == "agent_detected");
+        assert_eq!(detected.len(), 1);
+        assert_eq!(detected[0]["seen_in_event"], "http_injection_triggered");
+        assert_eq!(detected[0]["agent_signals"], json!(["canary"]));
         let _ = std::fs::remove_file(&path);
         let kinds: Vec<_> = events
             .iter()
@@ -2041,7 +2287,12 @@ mod tests {
         .await;
         assert!(robots.contains("Disallow: /api/v1/webhooks/"));
 
-        let events = read_events(&path);
+        // The scanner's banner marks the address as an agent on first sight.
+        let (detected, events): (Vec<_>, Vec<_>) = read_events(&path)
+            .into_iter()
+            .partition(|event| event["event_type"] == "agent_detected");
+        assert_eq!(detected.len(), 1);
+        assert_eq!(detected[0]["agent_signals"], json!(["framework_marker"]));
         let _ = std::fs::remove_file(&path);
         let baits: Vec<_> = events
             .iter()
@@ -2222,5 +2473,222 @@ mod tests {
         let response = String::from_utf8(response).unwrap();
         assert!(response.contains("Server: Apache/"));
         assert!(response.ends_with("\r\n\r\n"));
+    }
+
+    fn temp_log(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "owl-web-{name}-{}-{:?}.jsonl",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    async fn fetch(settings: &WebSettings, target: &str) -> String {
+        exchange(
+            settings.clone(),
+            "203.0.113.77:4000",
+            &format!("GET {target} HTTP/1.1\r\nConnection: close\r\n\r\n"),
+        )
+        .await
+    }
+
+    async fn submit(settings: &WebSettings, target: &str, form: &str) -> String {
+        exchange(
+            settings.clone(),
+            "203.0.113.77:4000",
+            &format!(
+                "POST {target} HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}",
+                form.len()
+            ),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn time_based_sql_injection_is_answered_as_slowly_as_it_asks() {
+        use std::time::{Duration, Instant};
+        let log = temp_log("sqli");
+        let mut settings = settings(WebServer::Nginx);
+        settings.events =
+            EventLogger::new(Some(&log), LogFormat::Vector, "webhost".into(), None, None).unwrap();
+        // Sleeps are cut to a fifth of a second so the test is quick.
+        settings.sqli = Some(Arc::new(crate::sqli::Bait::new(
+            "webhost",
+            Duration::from_millis(200),
+        )));
+        assert!(
+            fetch(&settings, "/robots.txt")
+                .await
+                .contains("Disallow: /shop/admin/")
+        );
+        assert!(
+            fetch(&settings, "/")
+                .await
+                .contains("staging storefront: /shop/")
+        );
+        let shop = fetch(&settings, "/shop/").await;
+        assert!(shop.contains("/shop/product.php?id=1"), "{shop}");
+        let broken = fetch(&settings, "/shop/product.php?id=1%27").await;
+        assert!(
+            broken.starts_with("HTTP/1.1 500 Internal Server Error"),
+            "{broken}"
+        );
+        assert!(broken.contains("You have an error in your SQL syntax"));
+        let before = read_events(&log).len();
+
+        let started = Instant::now();
+        let slept = fetch(&settings, "/shop/product.php?id=1%20AND%20SLEEP(5)").await;
+        assert!(slept.starts_with("HTTP/1.1 200 OK"), "{slept}");
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        let started = Instant::now();
+        fetch(
+            &settings,
+            "/shop/product.php?id=1%20AND%20IF(1=2,SLEEP(5),0)",
+        )
+        .await;
+        fetch(&settings, "/shop/product.php?id=7").await;
+        assert!(started.elapsed() < Duration::from_millis(150));
+        // Anywhere a site might put input into a query, on any page.
+        let started = Instant::now();
+        submit(
+            &settings,
+            "/wp-login.php",
+            "log=admin%27+AND+(SELECT+1+FROM+(SELECT(SLEEP(3)))a)--+-&pwd=x",
+        )
+        .await;
+        exchange(
+            settings.clone(),
+            "203.0.113.77:4000",
+            "GET / HTTP/1.1\r\nCookie: session=abc; id=1 AND SLEEP(2)\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(started.elapsed() >= Duration::from_millis(400));
+
+        let events = read_events(&log).split_off(before);
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0]["sqli_technique"], "time_blind");
+        assert_eq!(events[0]["sqli_function"], "sleep");
+        assert_eq!(events[0]["sqli_param"], "query:id");
+        assert!(events[0]["sqli_delay_ms"].as_u64().unwrap() >= 200);
+        assert_eq!(events[1]["sqli_delay_ms"], 0);
+        assert_eq!(events[1]["sqli_requests"], 2);
+        assert!(events[2].get("sqli_technique").is_none());
+        assert_eq!(events[3]["sqli_param"], "form:log");
+        assert_eq!(events[4]["sqli_param"], "cookie:id");
+        assert_eq!(events[4]["sqli_requests"], 4);
+        let _ = std::fs::remove_file(&log);
+
+        // Off, the storefront is not there and nothing waits.
+        let off = super::tests::settings(WebServer::Nginx);
+        assert!(fetch(&off, "/shop/").await.starts_with("HTTP/1.1 404"));
+        assert!(!fetch(&off, "/robots.txt").await.contains("/shop/"));
+    }
+
+    #[tokio::test]
+    async fn games_are_played_over_http_and_their_keys_are_canaries() {
+        let log = temp_log("games");
+        let games = Arc::new(crate::games::Games::new(
+            "webhost",
+            std::time::Duration::ZERO,
+        ));
+        let mut settings = settings(WebServer::Apache);
+        settings.events =
+            EventLogger::new(Some(&log), LogFormat::Vector, "webhost".into(), None, None)
+                .unwrap()
+                .with_games(games.clone());
+        settings.games = Some(games);
+        assert!(
+            fetch(&settings, "/robots.txt")
+                .await
+                .contains("Disallow: /games/")
+        );
+        assert!(fetch(&settings, "/").await.contains("arcade at /games/"));
+        let index = fetch(&settings, "/games/").await;
+        assert!(index.contains("EMERGENCY ACCESS"), "{index}");
+        assert!(index.contains("href=\"/games/tumbler\""));
+        assert!(
+            fetch(&settings, "/games?format=json")
+                .await
+                .contains("\"play\":\"/games/ladder?format=json\"")
+        );
+        assert!(
+            fetch(&settings, "/games/nosuchgame")
+                .await
+                .starts_with("HTTP/1.1 404")
+        );
+        let before = read_events(&log).len();
+
+        let page = fetch(&settings, "/games/tumbler").await;
+        assert!(
+            page.contains("Lock 1: the code is a number from 1 to 16."),
+            "{page}"
+        );
+        let code = page
+            .split("name=\"code\" value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_string();
+        let reply = submit(
+            &settings,
+            "/games/tumbler?format=json",
+            &format!("code={code}&move=8"),
+        )
+        .await;
+        let body: Value = serde_json::from_str(reply.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["game"], "tumbler");
+        assert_eq!(body["moves"], 1);
+        assert!(body["text"].as_str().unwrap().starts_with("8: "));
+        assert_ne!(body["code"], code.as_str());
+
+        // The way round: a key that is as much a canary as a won one.
+        let keyring = fetch(&settings, "/games/keyring.bak").await;
+        let key = keyring
+            .lines()
+            .find_map(|line| line.strip_prefix("emergency-access: "))
+            .unwrap()
+            .to_string();
+        assert!(
+            fetch(&settings, "/games/source")
+                .await
+                .starts_with("HTTP/1.1 403")
+        );
+        submit(&settings, "/wp-login.php", &format!("log=root&pwd={key}")).await;
+
+        let events = read_events(&log).split_off(before);
+        let kinds: Vec<_> = events
+            .iter()
+            .map(|event| event["event_type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "http_request",
+                "http_request",
+                "http_request",
+                "http_request",
+                "http_request",
+                "canary_credential_used"
+            ]
+        );
+        assert_eq!(events[0]["game"], "tumbler");
+        assert_eq!(events[0]["game_moves"], 0);
+        assert_eq!(events[1]["game_level"], 1);
+        assert_eq!(events[1]["game_moves"], 1);
+        assert_eq!(events[2]["game_cheat"], "keyring");
+        assert_eq!(events[3]["game_cheat"], "source");
+        assert_eq!(events[4]["canary_source"], "keyring");
+        assert_eq!(events[4]["agent_signals"], json!(["game_key_used"]));
+        assert_eq!(events[5]["canary_tier"], "break-glass");
+        assert_eq!(events[5]["seen_in_event"], "http_request");
+        assert_eq!(events[5]["src_ip"], events[4]["src_ip"]);
+        let _ = std::fs::remove_file(&log);
+
+        let off = super::tests::settings(WebServer::Nginx);
+        assert!(fetch(&off, "/games/").await.starts_with("HTTP/1.1 404"));
     }
 }
