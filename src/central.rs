@@ -9,7 +9,7 @@
 //! - force or suppress prompt-injection payloads, overriding the rate.
 //!
 //! Besides rules, the document designates the sensors that run the AI tarpit
-//! (see `crate::maze`): it is off on every sensor the document does not name,
+//! (see `crate::lures::maze`): it is off on every sensor the document does not name,
 //! and there is no way to turn it on for all of them at once.
 //!
 //! The document is an envelope `{"payload": "<base64>", "signature":
@@ -296,7 +296,7 @@ pub struct Policy {
     rules: Arc<RwLock<Arc<RuleSet>>>,
     hostname: Arc<str>,
     tarpits: Arc<Semaphore>,
-    maze: Arc<crate::maze::Maze>,
+    maze: Arc<crate::lures::maze::Maze>,
 }
 
 impl Policy {
@@ -305,15 +305,15 @@ impl Policy {
             rules: Arc::new(RwLock::new(Arc::new(RuleSet::default()))),
             hostname: Arc::from(hostname),
             tarpits: Arc::new(Semaphore::new(MAX_TARPITS)),
-            maze: Arc::new(crate::maze::Maze::new(hostname)),
+            maze: Arc::new(crate::lures::maze::Maze::new(hostname)),
         }
     }
 
     /// The AI tarpit, when the policy in force names this sensor for it.
-    pub fn ai_tarpit(&self) -> Option<crate::maze::Active> {
+    pub fn ai_tarpit(&self) -> Option<crate::lures::maze::Active> {
         self.current()
             .ai_tarpit
-            .map(|page_delay| crate::maze::Active {
+            .map(|page_delay| crate::lures::maze::Active {
                 maze: self.maze.clone(),
                 page_delay,
             })
@@ -738,9 +738,16 @@ pub fn tool(args: &[String]) -> Result<(), String> {
                 .mode_0600()
                 .open(path)
                 .map_err(|error| format!("{path}: {error}"))?;
-            writeln!(file, "{}", crate::web::base64_encode(pkcs8.as_ref()))
-                .map_err(|error| format!("{path}: {error}"))?;
-            println!("{}", crate::web::base64_encode(pair.public_key().as_ref()));
+            writeln!(
+                file,
+                "{}",
+                crate::services::web::base64_encode(pkcs8.as_ref())
+            )
+            .map_err(|error| format!("{path}: {error}"))?;
+            println!(
+                "{}",
+                crate::services::web::base64_encode(pair.public_key().as_ref())
+            );
             eprintln!("private key (PKCS#8, base64) written to {path}; public key above");
             Ok(())
         }
@@ -754,8 +761,8 @@ pub fn tool(args: &[String]) -> Result<(), String> {
             println!(
                 "{}",
                 serde_json::json!({
-                    "payload": crate::web::base64_encode(&payload),
-                    "signature": crate::web::base64_encode(signature.as_ref()),
+                    "payload": crate::services::web::base64_encode(&payload),
+                    "signature": crate::services::web::base64_encode(signature.as_ref()),
                 })
             );
             Ok(())
@@ -808,8 +815,8 @@ mod tests {
     fn sign(pair: &Ed25519KeyPair, document: &Value) -> Vec<u8> {
         let payload = document.to_string().into_bytes();
         json!({
-            "payload": crate::web::base64_encode(&payload),
-            "signature": crate::web::base64_encode(pair.sign(&payload).as_ref()),
+            "payload": crate::services::web::base64_encode(&payload),
+            "signature": crate::services::web::base64_encode(pair.sign(&payload).as_ref()),
         })
         .to_string()
         .into_bytes()
@@ -911,7 +918,7 @@ mod tests {
         );
 
         let mut tampered: Value = serde_json::from_slice(&good(12)).unwrap();
-        tampered["payload"] = Value::from(crate::web::base64_encode(
+        tampered["payload"] = Value::from(crate::services::web::base64_encode(
             document(12, json!([])).to_string().as_bytes(),
         ));
         assert!(
@@ -943,7 +950,7 @@ mod tests {
     #[test]
     fn base64_round_trips_and_rejects_garbage() {
         for input in [&b""[..], b"f", b"fo", b"foo", b"foob", b"\x00\xff\x10"] {
-            let encoded = crate::web::base64_encode(input);
+            let encoded = crate::services::web::base64_encode(input);
             assert_eq!(base64_decode(&encoded).unwrap(), input);
         }
         assert!(base64_decode("a$b").is_none());

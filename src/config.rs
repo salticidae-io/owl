@@ -1,4 +1,4 @@
-use crate::injection::{InjectionConfig, Placement};
+use crate::lures::injection::{InjectionConfig, Placement};
 use clap::Parser;
 use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr};
@@ -696,7 +696,7 @@ impl Config {
         let mut loot = false;
         let mut decoys = false;
         let mut decoy_names: Vec<String> = Vec::new();
-        let mut decoy_count = crate::decoys::DEFAULT_COUNT;
+        let mut decoy_count = crate::lures::decoys::DEFAULT_COUNT;
         let mut imap_listen = "0.0.0.0:1143".parse().expect("static socket address");
         let mut imaps_listen = "0.0.0.0:1993".parse().expect("static socket address");
         let mut smtp_listen = "0.0.0.0:2525".parse().expect("static socket address");
@@ -1173,11 +1173,11 @@ impl Config {
         }
         if let Some(unknown) = decoy_names
             .iter()
-            .find(|name| !crate::decoys::NAMES.contains(&name.as_str()))
+            .find(|name| !crate::lures::decoys::NAMES.contains(&name.as_str()))
         {
             return Err(format!(
                 "unknown decoy {unknown:?}: expected one of {}",
-                crate::decoys::NAMES.join(", ")
+                crate::lures::decoys::NAMES.join(", ")
             ));
         }
         if cli.http_browser_beacon {
@@ -1481,26 +1481,26 @@ impl Config {
                 return Err("HTTP injection rate must be greater than 0 and at most 1".into());
             }
             if let Some(path) = &injection.callback_path {
-                crate::injection::validate_callback_path(path)?;
+                crate::lures::injection::validate_callback_path(path)?;
             }
             let explicit = injection_responses_file.is_some();
             let responses_file = injection_responses_file
-                .unwrap_or_else(|| PathBuf::from(crate::injection::DEFAULT_RESPONSES_FILE));
+                .unwrap_or_else(|| PathBuf::from(crate::lures::injection::DEFAULT_RESPONSES_FILE));
             let responses =
-                crate::injection::load_responses(&responses_file).map_err(|error| {
+                crate::lures::injection::load_responses(&responses_file).map_err(|error| {
                     if explicit {
                         error
                     } else {
                         format!(
                             "{error}; HTTP injection needs a responses file: create {} in the working directory or set --http-injection-responses / http.injection.responses_file",
-                            crate::injection::DEFAULT_RESPONSES_FILE
+                            crate::lures::injection::DEFAULT_RESPONSES_FILE
                         )
                     }
                 })?;
             injection.set_responses(responses);
             injection
                 .tokens_file
-                .get_or_insert_with(|| PathBuf::from(crate::injection::DEFAULT_TOKENS_FILE));
+                .get_or_insert_with(|| PathBuf::from(crate::lures::injection::DEFAULT_TOKENS_FILE));
             Some(injection)
         } else {
             None
@@ -1514,11 +1514,11 @@ impl Config {
             return Err("GPU count must be between 1 and 8".into());
         }
         if let Some(model) = gpu_model.as_deref()
-            && !crate::gpu::is_supported_model(model)
+            && !crate::shell::gpu::is_supported_model(model)
         {
             return Err(format!(
                 "unsupported GPU model '{model}'; supported models: {}",
-                crate::gpu::supported_models().join(", ")
+                crate::shell::gpu::supported_models().join(", ")
             ));
         }
         if !(1..=1_073_741_824).contains(&capture_max_bytes) {
@@ -2063,7 +2063,7 @@ mod tests {
         };
         let defaults = decoys(&[]).unwrap();
         assert!(!defaults.decoys && defaults.no_ollama && defaults.no_kube);
-        assert_eq!(defaults.decoy_count, crate::decoys::DEFAULT_COUNT);
+        assert_eq!(defaults.decoy_count, crate::lures::decoys::DEFAULT_COUNT);
         let chosen = decoys(&["--decoy", "git", "--decoy", "llm", "--ollama", "--kube"]).unwrap();
         // Naming a decoy turns the decoys on.
         assert!(chosen.decoys && !chosen.no_ollama && !chosen.no_kube && chosen.needs_tls());
@@ -2241,7 +2241,7 @@ mod tests {
 
     #[test]
     fn http_injection_is_off_by_default_and_configurable() {
-        use crate::injection::Placement;
+        use crate::lures::injection::Placement;
         assert!(
             Config::parse_args(["owl".to_string()])
                 .unwrap()

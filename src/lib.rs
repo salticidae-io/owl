@@ -2,48 +2,18 @@
 //! owl's services as a library, so the binary and the fuzz harnesses
 //! (`fuzz/`, behind the `fuzzing` feature) share one copy of the code.
 
-mod agent;
-mod bait;
-mod beacon;
+mod analysis;
 mod capture;
 mod central;
 mod config;
-mod decoys;
-mod desk;
-mod docker;
-mod download;
 mod events;
-mod fs;
-mod games;
-mod gpu;
 mod health;
-mod imap;
-mod injection;
-mod intel;
-mod jupyter;
-mod loot;
-mod mail;
-mod maze;
-mod mysql;
-mod netbios;
+mod lures;
 mod persona;
-mod pivot;
-mod ports;
 mod privs;
-mod procs;
-mod rdp;
-mod recording;
-mod redis;
-mod scp;
-mod sftp;
+mod services;
 mod shell;
-mod smtp;
-mod sqli;
-mod ssh;
-mod telnet;
 mod tls;
-mod trail;
-mod web;
 
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;
@@ -52,8 +22,12 @@ pub use config::{Cli, Config};
 
 use config::TlsMode;
 use events::EventLogger;
+use lures::{decoys, desk, games, injection, loot, pivot, sqli, trail};
 use persona::Persona;
 use russh::keys::{Algorithm, PrivateKey, PublicKeyBase64, decode_secret_key};
+use services::mail::{imap, smtp};
+use services::{docker, jupyter, mail, mysql, netbios, ports, rdp, redis, ssh, telnet, web};
+use shell::gpu;
 use std::borrow::Cow;
 use std::error::Error;
 use std::fs as std_fs;

@@ -15,9 +15,9 @@
 
 use crate::config::{LogFormat, WebServer};
 use crate::events::EventLogger;
-use crate::mail::MailSettings;
+use crate::services::mail::MailSettings;
+use crate::services::web::WebSettings;
 use crate::shell::Shell;
-use crate::web::WebSettings;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -82,8 +82,9 @@ where
 /// HTTP/1.x on both the nginx and Apache personas.
 pub fn http(data: &[u8]) {
     for persona in [WebServer::Nginx, WebServer::Apache] {
-        let keys =
-            Arc::new(crate::games::Games::new(HOSTNAME, Duration::ZERO).with_proof_of_work(true));
+        let keys = Arc::new(
+            crate::lures::games::Games::new(HOSTNAME, Duration::ZERO).with_proof_of_work(true),
+        );
         let settings = WebSettings {
             persona,
             events: events(),
@@ -92,41 +93,47 @@ pub fn http(data: &[u8]) {
                 "fuzz-token".to_string(),
                 "fuzz-token.key".to_string(),
             )]))),
-            injection: Some(Arc::new(crate::injection::Injector::new(
-                &crate::injection::InjectionConfig::for_tests(),
+            injection: Some(Arc::new(crate::lures::injection::Injector::new(
+                &crate::lures::injection::InjectionConfig::for_tests(),
                 &[0],
             ))),
             oob_bait: true,
             browser_beacon: true,
             // No waiting: a held response would look like a hang.
-            sqli: Some(Arc::new(crate::sqli::Bait::new(HOSTNAME, Duration::ZERO))),
+            sqli: Some(Arc::new(crate::lures::sqli::Bait::new(
+                HOSTNAME,
+                Duration::ZERO,
+            ))),
             games: Some(keys.clone()),
             keys: Some(keys.clone()),
-            webshell: Some(Arc::new(crate::web::Webshell::new(
+            webshell: Some(Arc::new(crate::services::web::Webshell::new(
                 HOSTNAME,
                 shell_extras(),
             ))),
-            desk: Some(Arc::new(crate::desk::Desk::new(HOSTNAME, Duration::ZERO))),
-            trail: Some(Arc::new(crate::trail::Trail::new(HOSTNAME, keys))),
-            loot: Some(Arc::new(crate::loot::Loot::new(HOSTNAME, 0))),
+            desk: Some(Arc::new(crate::lures::desk::Desk::new(
+                HOSTNAME,
+                Duration::ZERO,
+            ))),
+            trail: Some(Arc::new(crate::lures::trail::Trail::new(HOSTNAME, keys))),
+            loot: Some(Arc::new(crate::lures::loot::Loot::new(HOSTNAME, 0))),
             limiter: Some(Arc::default()),
             decoys: Some(decoys()),
-            mode: crate::web::Mode::Site,
+            mode: crate::services::web::Mode::Site,
             shell_extras: shell_extras(),
         };
         let mut tarpit = settings.clone();
         tarpit.events = events().with_policy(tarpit_policy().clone());
         session(data, |stream| {
-            crate::web::handle_connection(stream, peer(), settings, false, None)
+            crate::services::web::handle_connection(stream, peer(), settings, false, None)
         });
         session(data, |stream| {
-            crate::web::handle_connection(stream, peer(), tarpit, false, None)
+            crate::services::web::handle_connection(stream, peer(), tarpit, false, None)
         });
         // The decoys with a port of their own.
         for mode in [
-            crate::web::Mode::Ollama,
-            crate::web::Mode::Kube,
-            crate::web::Mode::Vault("vault01".into()),
+            crate::services::web::Mode::Ollama,
+            crate::services::web::Mode::Kube,
+            crate::services::web::Mode::Vault("vault01".into()),
         ] {
             let settings = WebSettings::for_decoy(
                 events(),
@@ -137,7 +144,7 @@ pub fn http(data: &[u8]) {
                 shell_extras(),
             );
             session(data, |stream| {
-                crate::web::handle_connection(stream, peer(), settings, false, None)
+                crate::services::web::handle_connection(stream, peer(), settings, false, None)
             });
         }
     }
@@ -160,8 +167,8 @@ fn tarpit_policy() -> &'static crate::central::Policy {
         .to_string()
         .into_bytes();
         let envelope = serde_json::json!({
-            "payload": crate::web::base64_encode(&payload),
-            "signature": crate::web::base64_encode(pair.sign(&payload).as_ref()),
+            "payload": crate::services::web::base64_encode(&payload),
+            "signature": crate::services::web::base64_encode(pair.sign(&payload).as_ref()),
         })
         .to_string();
         let policy = crate::central::Policy::new(HOSTNAME);
@@ -174,14 +181,14 @@ fn tarpit_policy() -> &'static crate::central::Policy {
 }
 
 /// Every decoy, with nothing that waits.
-fn decoys() -> Arc<crate::decoys::Decoys> {
-    static DECOYS: OnceLock<Arc<crate::decoys::Decoys>> = OnceLock::new();
+fn decoys() -> Arc<crate::lures::decoys::Decoys> {
+    static DECOYS: OnceLock<Arc<crate::lures::decoys::Decoys>> = OnceLock::new();
     DECOYS
         .get_or_init(|| {
-            Arc::new(crate::decoys::Decoys::new(
+            Arc::new(crate::lures::decoys::Decoys::new(
                 HOSTNAME,
                 &[],
-                crate::decoys::NAMES.len(),
+                crate::lures::decoys::NAMES.len(),
                 Duration::ZERO,
                 None,
             ))
@@ -191,14 +198,18 @@ fn decoys() -> Arc<crate::decoys::Decoys> {
 
 /// Every optional part of the shell, with nothing that waits.
 fn shell_extras() -> crate::shell::ShellExtras {
-    let keys =
-        Arc::new(crate::games::Games::new(HOSTNAME, Duration::ZERO).with_proof_of_work(true));
+    let keys = Arc::new(
+        crate::lures::games::Games::new(HOSTNAME, Duration::ZERO).with_proof_of_work(true),
+    );
     crate::shell::ShellExtras {
-        network: Some(Arc::new(crate::pivot::Network::new(HOSTNAME))),
+        network: Some(Arc::new(crate::lures::pivot::Network::new(HOSTNAME))),
         games: Some(keys.clone()),
-        trail: Some(Arc::new(crate::trail::Trail::new(HOSTNAME, keys))),
-        desk: Some(Arc::new(crate::desk::Desk::new(HOSTNAME, Duration::ZERO))),
-        loot: Some(Arc::new(crate::loot::Loot::new(HOSTNAME, 0))),
+        trail: Some(Arc::new(crate::lures::trail::Trail::new(HOSTNAME, keys))),
+        desk: Some(Arc::new(crate::lures::desk::Desk::new(
+            HOSTNAME,
+            Duration::ZERO,
+        ))),
+        loot: Some(Arc::new(crate::lures::loot::Loot::new(HOSTNAME, 0))),
         agents: None,
         decoys: Some(decoys()),
     }
@@ -208,7 +219,7 @@ fn shell_extras() -> crate::shell::ShellExtras {
 /// (COM_QUERY into the fake SQL engine, COM_INIT_DB, COM_FIELD_LIST, ...).
 pub fn mysql(data: &[u8]) {
     session(data, |stream| {
-        crate::mysql::handle_client(
+        crate::services::mysql::handle_client(
             stream,
             peer(),
             events(),
@@ -226,17 +237,20 @@ pub fn imap(data: &[u8]) {
     decoys().request_reset(peer().ip(), "admin", "http://fuzz");
     let settings = MailSettings::new(events(), HOSTNAME.into()).with_decoys(Some(decoys()));
     session(data, |stream| {
-        crate::imap::handle_connection(stream, peer(), settings, None, false)
+        crate::services::mail::imap::handle_connection(stream, peer(), settings, None, false)
     });
 }
 
 /// ESMTP as both the open relay on port 25 and the authenticated-relay
 /// submission service, which differ in RCPT handling.
 pub fn smtp(data: &[u8]) {
-    for mode in [crate::smtp::Mode::Smtp, crate::smtp::Mode::Submission] {
+    for mode in [
+        crate::services::mail::smtp::Mode::Smtp,
+        crate::services::mail::smtp::Mode::Submission,
+    ] {
         let settings = MailSettings::new(events(), HOSTNAME.into());
         session(data, |stream| {
-            crate::smtp::handle_connection(stream, peer(), settings, None, mode)
+            crate::services::mail::smtp::handle_connection(stream, peer(), settings, None, mode)
         });
     }
 }
@@ -244,8 +258,8 @@ pub fn smtp(data: &[u8]) {
 /// The interactive fake shell an SSH login lands in, fed keystrokes exactly
 /// as the SSH channel delivers them, followed by exec-style single commands.
 pub fn shell(data: &[u8]) {
-    let injector = Arc::new(crate::injection::Injector::new(
-        &crate::injection::InjectionConfig::for_tests(),
+    let injector = Arc::new(crate::lures::injection::Injector::new(
+        &crate::lures::injection::InjectionConfig::for_tests(),
         &[0, 0],
     ));
     let extras = shell_extras();

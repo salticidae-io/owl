@@ -1,5 +1,5 @@
 use crate::config::{Config, TlsMode};
-use crate::web::ChallengeMap;
+use crate::services::web::ChallengeMap;
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, NewAccount,
     NewOrder, RetryPolicy,
