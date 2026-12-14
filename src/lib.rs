@@ -99,7 +99,17 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         None => None,
     };
 
-    let host_key = load_or_create_host_key(&config.host_key)?;
+    let host_key = load_or_create_host_key(&config.host_key, Algorithm::Ed25519)?;
+    let ecdsa_host_key = load_or_create_host_key(
+        &host_key_with_suffix(&config.host_key, "_ecdsa"),
+        Algorithm::Ecdsa {
+            curve: russh::keys::EcdsaCurve::NistP256,
+        },
+    )?;
+    let rsa_host_key = load_or_create_host_key(
+        &host_key_with_suffix(&config.host_key, "_rsa"),
+        Algorithm::Rsa { hash: None },
+    )?;
     let persona = if config.persona_randomize {
         if let Some(seed) = &config.persona_seed {
             Persona::from_seed(seed.as_bytes())
@@ -292,13 +302,16 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     };
     let webshell_extras = shell_extras.clone();
     let decoy_shell_extras = shell_extras.clone();
-    let ssh_config = russh::server::Config {
+    let mut ssh_config = russh::server::Config {
         server_id: russh::SshId::Standard(Cow::Owned(persona.ssh_banner.clone())),
-        auth_rejection_time: Duration::from_millis(100),
-        auth_rejection_time_initial: Some(Duration::from_millis(0)),
-        keys: vec![host_key],
+        auth_rejection_time: Duration::ZERO,
+        auth_rejection_time_initial: Some(Duration::ZERO),
+        max_auth_attempts: 6,
+        keys: vec![rsa_host_key, ecdsa_host_key, host_key],
+        preferred: ssh::openssh_preferred(),
         ..Default::default()
     };
+    ssh::configure_openssh_auth_methods(&mut ssh_config);
     let ssh_config = Arc::new(ssh_config);
     let ssh_listen = config.ssh_listen;
     let mut ssh_server = ssh::SshServer::new(
@@ -594,28 +607,120 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn load_or_create_host_key(path: &std::path::Path) -> Result<PrivateKey, Box<dyn Error>> {
-    if path.exists() {
+fn host_key_with_suffix(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let mut path = path.as_os_str().to_os_string();
+    path.push(suffix);
+    path.into()
+}
+
+fn load_or_create_host_key(
+    path: &std::path::Path,
+    algorithm: Algorithm,
+) -> Result<PrivateKey, Box<dyn Error>> {
+    let key = if path.exists() {
         let contents = std_fs::read_to_string(path)?;
-        return Ok(decode_secret_key(&contents, None)?);
+        decode_secret_key(&contents, None)?
+    } else {
+        let key = generate_host_key(algorithm.clone())?;
+        let mut options = std_fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        std::io::Write::write_all(
+            &mut file,
+            key.to_openssh(russh::keys::ssh_key::LineEnding::LF)?
+                .as_bytes(),
+        )?;
+        log::info!("generated SSH host key at {}", path.display());
+        key
+    };
+    let found_algorithm = key.algorithm();
+    if found_algorithm != algorithm {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "SSH host key {} uses {}, expected {}",
+                path.display(),
+                found_algorithm,
+                algorithm
+            ),
+        )
+        .into());
     }
-    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
-    std_fs::write(
-        path,
-        key.to_openssh(russh::keys::ssh_key::LineEnding::LF)?
-            .as_bytes(),
-    )?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std_fs::set_permissions(path, std_fs::Permissions::from_mode(0o600))?;
-    }
-    log::info!("generated SSH host key at {}", path.display());
     Ok(key)
+}
+
+fn generate_host_key(algorithm: Algorithm) -> Result<PrivateKey, Box<dyn Error>> {
+    let mut rng = rand::rng();
+    match algorithm {
+        Algorithm::Rsa { .. } => {
+            let keypair = russh::keys::ssh_key::private::RsaKeypair::random(&mut rng, 3072)?;
+            Ok(PrivateKey::try_from(
+                russh::keys::ssh_key::private::KeypairData::Rsa(keypair),
+            )?)
+        }
+        algorithm => Ok(PrivateKey::random(&mut rng, algorithm)?),
+    }
 }
 
 /// The `owl-policy` operator tool: key generation, signing, verification.
 #[doc(hidden)]
 pub fn policy_tool(args: &[String]) -> Result<(), String> {
     central::tool(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Algorithm, generate_host_key, load_or_create_host_key};
+    use russh::keys::EcdsaCurve;
+    use std::error::Error;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_HOST_KEY_TEST: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn ecdsa_host_key_is_created_reloaded_and_kept_private() -> Result<(), Box<dyn Error>> {
+        let directory = std::env::temp_dir().join(format!(
+            "owl-host-key-{}-{}",
+            std::process::id(),
+            NEXT_HOST_KEY_TEST.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory)?;
+        let path = directory.join("ssh_host_ecdsa");
+        let algorithm = Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP256,
+        };
+
+        let created = load_or_create_host_key(&path, algorithm.clone())?;
+        let loaded = load_or_create_host_key(&path, algorithm.clone())?;
+
+        assert_eq!(created.algorithm(), algorithm);
+        assert_eq!(created.public_key(), loaded.public_key());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path)?.permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn generated_rsa_host_key_is_3072_bits() -> Result<(), Box<dyn Error>> {
+        let key = generate_host_key(Algorithm::Rsa { hash: None })?;
+        let keypair = key
+            .key_data()
+            .rsa()
+            .ok_or("generated host key is not RSA")?;
+        assert_eq!(keypair.key_size(), 3072);
+        Ok(())
+    }
 }

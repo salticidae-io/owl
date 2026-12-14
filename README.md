@@ -8,7 +8,7 @@ per-deployment persona is stable across restarts but can vary across deployments
 
 | Service | Default port | What it emulates |
 |---------|--------------|------------------|
-| SSH     | `2222`       | OpenSSH-style banner with password and public-key auth, then an interactive fake Linux shell |
+| SSH     | `2222`       | OpenSSH-style banner with password auth and logged/rejected public keys, then an interactive fake Linux shell |
 | MariaDB | `3306`       | MariaDB wire protocol (`mysql_native_password`, auth switch), with a fake catalog (`wordpress`, `shop`, `mysql`, `information_schema`, ...) |
 | HTTP    | `8080`       | nginx or Apache persona, bait routes (`/wp-login.php`, `/phpmyadmin/`, `/.git/config`, ...) and ACME HTTP-01 challenges |
 | HTTPS   | `8443`       | Same persona over TLS, using a self-signed, file-based, or Let's Encrypt certificate |
@@ -70,6 +70,12 @@ identity. Small seeded timing variations are added to service responses. RDP
 logs client metadata and whether an NTLMSSP message was observed, but does not
 capture or store RDP passwords.
 
+SSH keeps the Ed25519 key at `--host-key` for existing identity and persona
+seeding, and creates persistent `_ecdsa` (P-256) and `_rsa` (3072-bit) sibling
+keys with mode `0600`. The handshake advertises OpenSSH-style algorithm order
+for the KEX, host-key, cipher, MAC and compression algorithms supported by
+`russh`; unsupported algorithms such as UMAC are not offered.
+
 ### Fake Linux environment
 
 After an SSH login the attacker gets a shell with an in-memory filesystem
@@ -118,14 +124,23 @@ session.
 
 ### Authentication policy
 
-Public keys are always accepted and their fingerprints logged. Passwords from a
-built-in weak-password list are accepted immediately. Any other password is
-accepted after three failed attempts from the same IP address. MariaDB uses the
-same policy and logs a password whenever it can recover it from the native
-password scramble. IMAP and SMTP also use it; their attempt counters are per
+SSH offers `publickey,password`; keyboard-interactive authentication is disabled.
+Public-key offers are fingerprinted and logged, then rejected before signature
+verification, so the server never sends `PK_OK` for unknown keys. SSH accepts
+only passwords from the built-in weak-password list; once one is accepted for
+an IP-address/username pair, only that password is accepted for that pair on
+later connections. Rejected passwords wait 1.5–2.5 seconds plus a stable
+per-username delay of 5–9.29 ms; rejected key and keyboard-interactive requests
+wait for the per-username delay. Authentication failures continue to advertise
+`publickey,password`. The six-attempt server limit includes OpenSSH's initial
+`none` probe, so clients typically get five rejected credentials before the
+connection closes. MariaDB, IMAP, SMTP and the optional webshell retain the
+older policy: weak passwords are accepted immediately, and any password is
+accepted on the third attempt. MariaDB logs a password whenever it can recover
+it from the native password scramble. IMAP and SMTP attempt counters are per
 source address and kept for the life of the process (IMAP and IMAPS share one,
-and SMTP, submission and SMTPS share another).
-Plaintext authentication is offered with or without TLS.
+and SMTP, submission and SMTPS share another). Plaintext authentication is
+offered with or without TLS.
 
 ## Building
 
@@ -159,7 +174,7 @@ corresponding YAML list.
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--ssh-listen ADDR:PORT` | `0.0.0.0:2222` | SSH listener |
-| `--host-key PATH` | `owl_host_key` | SSH host key; an Ed25519 key is generated if the file is missing |
+| `--host-key PATH` | `owl_host_key` | Persistent Ed25519 SSH host key; P-256 ECDSA and 3072-bit RSA sibling keys are also generated |
 | `--hostname NAME` | `ubuntu` | Hostname shown in the fake system |
 | `--mysql-listen ADDR:PORT` | `0.0.0.0:3306` | MariaDB listener |
 | `--mysql` / `--no-mysql` | | Enable or disable MariaDB |
@@ -842,8 +857,8 @@ take nearly three days; 64 may run at once, and others get `503` with
 open, and shell commands that read one carry `loot_file`.
 
 **A webshell that works** (`--http-webshell`, or `http.webshell: true`).
-`/wp-login.php` accepts the weak passwords SSH does (and any password on the
-third try), and the admin pages behind it take plugin, theme and media
+`/wp-login.php` accepts the weak-password list (and any password on the third
+try), and the admin pages behind it take plugin, theme and media
 uploads. An uploaded file is hashed, logged (`webshell_upload`,
 `upload_sha256`, `upload_bytes`, `webshell_paths`) and never run. Requests
 for it with a command (`?cmd=`, `c`, `exec`, a POST body, ...) are answered
