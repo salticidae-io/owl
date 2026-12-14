@@ -6,3 +6,7 @@ injection-responses.yaml
 
 # Issued prompt-injection tokens, written at run time.
 injection-tokens.jsonl
+
+# Local Ansible inventory and pinned host keys for our honeypots.
+/ansible/inventory.yml
+/ansible/known_hosts
