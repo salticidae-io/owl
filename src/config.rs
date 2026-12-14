@@ -82,6 +82,12 @@ pub struct Config {
     pub change_desk: bool,
     /// Serve the multi-gigabyte backups that never finish downloading.
     pub loot: bool,
+    /// Run decoys: long tasks that lead nowhere.
+    pub decoys: bool,
+    /// The decoys to run; empty leaves the choice to the hostname.
+    pub decoy_names: Vec<String>,
+    /// How many decoys the hostname picks.
+    pub decoy_count: usize,
     pub imap_listen: SocketAddr,
     pub imaps_listen: SocketAddr,
     pub smtp_listen: SocketAddr,
@@ -116,6 +122,10 @@ pub struct Config {
     pub no_jupyter: bool,
     pub ray_listen: SocketAddr,
     pub no_ray: bool,
+    pub ollama_listen: SocketAddr,
+    pub no_ollama: bool,
+    pub kube_listen: SocketAddr,
+    pub no_kube: bool,
     pub telnet_listen: SocketAddr,
     pub no_telnet: bool,
     pub record_sessions: Option<PathBuf>,
@@ -165,6 +175,9 @@ struct FileConfig {
     redis: Option<ServiceFileConfig>,
     jupyter: Option<ServiceFileConfig>,
     ray: Option<ServiceFileConfig>,
+    ollama: Option<ServiceFileConfig>,
+    kube: Option<ServiceFileConfig>,
+    decoys: Option<DecoysFileConfig>,
     telnet: Option<ServiceFileConfig>,
     games: Option<GamesFileConfig>,
     traps: Option<TrapsFileConfig>,
@@ -199,6 +212,14 @@ struct SshFileConfig {
 struct GamesFileConfig {
     enabled: Option<bool>,
     proof_of_work: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DecoysFileConfig {
+    enabled: Option<bool>,
+    only: Option<Vec<String>>,
+    count: Option<usize>,
 }
 
 #[derive(Default, Deserialize)]
@@ -454,6 +475,19 @@ pub struct Cli {
     loot: bool,
     #[arg(long = "no-loot", action = clap::ArgAction::SetTrue, overrides_with = "loot")]
     no_loot: bool,
+    /// Run decoys that give an intruder long tasks leading nowhere. Each
+    /// sensor runs only some of them, picked by its hostname
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_decoys")]
+    decoys: bool,
+    #[arg(long = "no-decoys", action = clap::ArgAction::SetTrue, overrides_with = "decoys")]
+    no_decoys: bool,
+    /// Run this decoy instead of the hostname's pick: llm, exploit, vault,
+    /// git, api, reset, kube or ci (repeatable)
+    #[arg(long)]
+    decoy: Vec<String>,
+    /// How many decoys the hostname picks (default 5 of 8)
+    #[arg(long)]
+    decoy_count: Option<usize>,
     /// Add a script to HTML pages that reports the visiting browser's
     /// timezone, languages, screen and automation hints
     #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_http_browser_beacon")]
@@ -556,6 +590,20 @@ pub struct Cli {
     #[arg(long = "no-ray", action = clap::ArgAction::SetTrue, overrides_with = "ray")]
     no_ray: bool,
     #[arg(long)]
+    ollama_listen: Option<SocketAddr>,
+    /// Listen as an Ollama server, where the `llm` decoy runs
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_ollama")]
+    ollama: bool,
+    #[arg(long = "no-ollama", action = clap::ArgAction::SetTrue, overrides_with = "ollama")]
+    no_ollama: bool,
+    #[arg(long)]
+    kube_listen: Option<SocketAddr>,
+    /// Listen as a Kubernetes API server (TLS), where the `kube` decoy runs
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_kube")]
+    kube: bool,
+    #[arg(long = "no-kube", action = clap::ArgAction::SetTrue, overrides_with = "kube")]
+    no_kube: bool,
+    #[arg(long)]
     telnet_listen: Option<SocketAddr>,
     #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_telnet")]
     telnet: bool,
@@ -646,6 +694,9 @@ impl Config {
         let mut traps = false;
         let mut change_desk = false;
         let mut loot = false;
+        let mut decoys = false;
+        let mut decoy_names: Vec<String> = Vec::new();
+        let mut decoy_count = crate::decoys::DEFAULT_COUNT;
         let mut imap_listen = "0.0.0.0:1143".parse().expect("static socket address");
         let mut imaps_listen = "0.0.0.0:1993".parse().expect("static socket address");
         let mut smtp_listen = "0.0.0.0:2525".parse().expect("static socket address");
@@ -679,6 +730,10 @@ impl Config {
         let mut no_jupyter = true;
         let mut ray_listen = "0.0.0.0:8265".parse().expect("static socket address");
         let mut no_ray = true;
+        let mut ollama_listen = "0.0.0.0:11434".parse().expect("static socket address");
+        let mut no_ollama = true;
+        let mut kube_listen = "0.0.0.0:6443".parse().expect("static socket address");
+        let mut no_kube = true;
         let mut telnet_listen = "0.0.0.0:23".parse().expect("static socket address");
         let mut no_telnet = true;
         let mut record_sessions = None;
@@ -732,6 +787,17 @@ impl Config {
                 }
                 if let Some(value) = section.proof_of_work {
                     games_pow = value;
+                }
+            }
+            if let Some(section) = file.decoys {
+                if let Some(value) = section.enabled {
+                    decoys = value;
+                }
+                if let Some(value) = section.only {
+                    decoy_names = value;
+                }
+                if let Some(value) = section.count {
+                    decoy_count = value;
                 }
             }
             if let Some(section) = file.traps {
@@ -887,6 +953,8 @@ impl Config {
                     &mut jupyter_listen,
                 ),
                 (file.ray, "ray", &mut no_ray, &mut ray_listen),
+                (file.ollama, "ollama", &mut no_ollama, &mut ollama_listen),
+                (file.kube, "kube", &mut no_kube, &mut kube_listen),
                 (file.telnet, "telnet", &mut no_telnet, &mut telnet_listen),
             ] {
                 if let Some(section) = section {
@@ -1087,6 +1155,7 @@ impl Config {
             (cli.traps, cli.no_traps, &mut traps),
             (cli.change_desk, cli.no_change_desk, &mut change_desk),
             (cli.loot, cli.no_loot, &mut loot),
+            (cli.decoys, cli.no_decoys, &mut decoys),
         ] {
             if on {
                 *setting = true;
@@ -1094,6 +1163,22 @@ impl Config {
             if off {
                 *setting = false;
             }
+        }
+        if !cli.decoy.is_empty() {
+            decoy_names = cli.decoy.clone();
+            decoys = !cli.no_decoys;
+        }
+        if let Some(count) = cli.decoy_count {
+            decoy_count = count;
+        }
+        if let Some(unknown) = decoy_names
+            .iter()
+            .find(|name| !crate::decoys::NAMES.contains(&name.as_str()))
+        {
+            return Err(format!(
+                "unknown decoy {unknown:?}: expected one of {}",
+                crate::decoys::NAMES.join(", ")
+            ));
         }
         if cli.http_browser_beacon {
             http_browser_beacon = true;
@@ -1229,6 +1314,20 @@ impl Config {
                 cli.no_ray,
                 &mut ray_listen,
                 &mut no_ray,
+            ),
+            (
+                cli.ollama_listen,
+                cli.ollama,
+                cli.no_ollama,
+                &mut ollama_listen,
+                &mut no_ollama,
+            ),
+            (
+                cli.kube_listen,
+                cli.kube,
+                cli.no_kube,
+                &mut kube_listen,
+                &mut no_kube,
             ),
             (
                 cli.telnet_listen,
@@ -1452,6 +1551,9 @@ impl Config {
             traps: traps || change_desk,
             change_desk,
             loot,
+            decoys,
+            decoy_names,
+            decoy_count,
             imap_listen,
             imaps_listen,
             smtp_listen,
@@ -1485,6 +1587,10 @@ impl Config {
             no_jupyter,
             ray_listen,
             no_ray,
+            ollama_listen,
+            no_ollama,
+            kube_listen,
+            no_kube,
             telnet_listen,
             no_telnet,
             record_sessions,
@@ -1522,6 +1628,7 @@ impl Config {
             || !self.no_smtps
             || !self.no_submission
             || !self.no_rdp
+            || !self.no_kube
             || self.tls_mode == TlsMode::Acme
     }
 
@@ -1547,6 +1654,8 @@ impl Config {
         add(!self.no_redis, self.redis_listen, Proto::Tcp);
         add(!self.no_jupyter, self.jupyter_listen, Proto::Tcp);
         add(!self.no_ray, self.ray_listen, Proto::Tcp);
+        add(!self.no_ollama, self.ollama_listen, Proto::Tcp);
+        add(!self.no_kube, self.kube_listen, Proto::Tcp);
         add(!self.no_telnet, self.telnet_listen, Proto::Tcp);
         if let Some(address) = self.health_listen {
             ports.push((address.port(), Proto::Tcp));
@@ -1945,15 +2054,50 @@ mod tests {
         assert_eq!(parse(&["--change-desk"]), [false, false, true, true, false]);
         assert_eq!(parse(&["--traps", "--no-traps"]), [false; 5]);
 
-        let directory = std::env::temp_dir().join(format!("owl-traps-{}", std::process::id()));
+        let decoys = |args: &[&str]| {
+            Config::parse_args(
+                std::iter::once("owl")
+                    .chain(args.iter().copied())
+                    .map(str::to_string),
+            )
+        };
+        let defaults = decoys(&[]).unwrap();
+        assert!(!defaults.decoys && defaults.no_ollama && defaults.no_kube);
+        assert_eq!(defaults.decoy_count, crate::decoys::DEFAULT_COUNT);
+        let chosen = decoys(&["--decoy", "git", "--decoy", "llm", "--ollama", "--kube"]).unwrap();
+        // Naming a decoy turns the decoys on.
+        assert!(chosen.decoys && !chosen.no_ollama && !chosen.no_kube && chosen.needs_tls());
+        assert_eq!(chosen.decoy_names, ["git", "llm"]);
+        assert_eq!(chosen.ollama_listen.port(), 11434);
+        assert_eq!(
+            decoys(&["--decoys", "--decoy-count", "8"])
+                .unwrap()
+                .decoy_count,
+            8
+        );
+        assert!(!decoys(&["--decoys", "--no-decoys"]).unwrap().decoys);
+        assert!(decoys(&["--decoy", "nonsense"]).is_err());
+
+        let directory =
+            std::env::temp_dir().join(format!("owl-agent-traps-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("owl.yaml");
         std::fs::write(
             &path,
-            "http:\n  webshell: true\ngames:\n  proof_of_work: true\ntraps:\n  enabled: true\n  change_desk: true\n  loot: true\n",
+            "http:\n  webshell: true\ngames:\n  proof_of_work: true\ntraps:\n  enabled: true\n  change_desk: true\n  loot: true\ndecoys:\n  enabled: true\n  only: [vault, ci]\n  count: 3\nollama:\n  enabled: true\n  listen: 127.0.0.1:11500\n",
         )
         .unwrap();
         let file = path.to_str().unwrap();
+        let filed = decoys(&["--config", file]).unwrap();
+        assert!(filed.decoys && !filed.no_ollama && filed.no_kube);
+        assert_eq!((filed.decoy_names.len(), filed.decoy_count), (2, 3));
+        assert_eq!(filed.ollama_listen.port(), 11500);
+        assert_eq!(
+            decoys(&["--config", file, "--decoy", "api"])
+                .unwrap()
+                .decoy_names,
+            ["api"]
+        );
         assert_eq!(parse(&["--config", file]), [true; 5]);
         assert_eq!(
             parse(&["--config", file, "--no-loot", "--no-http-webshell"]),

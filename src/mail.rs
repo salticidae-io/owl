@@ -18,6 +18,8 @@ pub struct MailSettings {
     pub events: EventLogger,
     pub hostname: String,
     pub attempts: Attempts,
+    /// Where password-reset mail for the mailboxes comes from.
+    pub decoys: Option<Arc<crate::decoys::Decoys>>,
 }
 
 impl MailSettings {
@@ -26,7 +28,13 @@ impl MailSettings {
             events,
             hostname,
             attempts: Arc::new(Mutex::new(HashMap::new())),
+            decoys: None,
         }
+    }
+
+    pub fn with_decoys(mut self, decoys: Option<Arc<crate::decoys::Decoys>>) -> Self {
+        self.decoys = decoys.filter(|decoys| decoys.has("reset"));
+        self
     }
 
     /// Applies the honeypot password policy: weak passwords are accepted at once

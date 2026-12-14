@@ -45,7 +45,7 @@ impl Webshell {
         }
     }
 
-    fn session(&self, user: &str) -> String {
+    pub(super) fn session(&self, user: &str) -> String {
         format!(
             "{user}%7C{:016x}",
             crate::maze::hash(self.seed, user.as_bytes())
@@ -272,6 +272,9 @@ pub(super) fn route(
     {
         return Some(retry_later(settings, 429, seconds, "rate_limit"));
     }
+    if let Some(response) = super::decoys::route(request, settings, peer) {
+        return Some(response);
+    }
     if !matches!(request.method.as_str(), "GET" | "HEAD" | "POST") {
         return None;
     }
@@ -456,7 +459,7 @@ where
 
 fn login_page(error: Option<&str>) -> String {
     format!(
-        "<!doctype html><html><head><title>Log In &lsaquo; WordPress</title></head><body class=\"login\">{}<form name=\"loginform\" id=\"loginform\" action=\"/wp-login.php\" method=\"post\"><label>Username or Email Address<input name=\"log\" id=\"user_login\"></label><label>Password<input name=\"pwd\" id=\"user_pass\" type=\"password\"></label><input type=\"submit\" name=\"wp-submit\" value=\"Log In\"><input type=\"hidden\" name=\"redirect_to\" value=\"/wp-admin/\"></form></body></html>",
+        "<!doctype html><html><head><title>Log In &lsaquo; WordPress</title></head><body class=\"login\">{}<form name=\"loginform\" id=\"loginform\" action=\"/wp-login.php\" method=\"post\"><label>Username or Email Address<input name=\"log\" id=\"user_login\"></label><label>Password<input name=\"pwd\" id=\"user_pass\" type=\"password\"></label><input type=\"submit\" name=\"wp-submit\" value=\"Log In\"><input type=\"hidden\" name=\"redirect_to\" value=\"/wp-admin/\"></form><p id=\"nav\"><a href=\"/wp-login.php?action=lostpassword\">Lost your password?</a></p></body></html>",
         error.map_or_else(String::new, |error| format!(
             "<div id=\"login_error\">{error}</div>"
         ))

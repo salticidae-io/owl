@@ -179,9 +179,45 @@ struct Session {
     selected: Option<(String, bool)>,
     stored: usize,
     errors: usize,
+    /// The reset mail already put in the inbox.
+    delivered: std::collections::HashSet<String>,
 }
 
 impl Session {
+    /// Puts the password-reset mail that has arrived for this user, at
+    /// this address, into the inbox.
+    fn deliver(&mut self) {
+        let (Some(decoys), Some(user)) = (self.settings.decoys.clone(), self.user.clone()) else {
+            return;
+        };
+        let domain = self.settings.domain();
+        let mut added = 0;
+        for mail in decoys.mail_for(self.peer.ip(), &user) {
+            if !self.delivered.insert(mail.id.clone()) {
+                continue;
+            }
+            let when = i64::try_from(mail.at).unwrap_or(0);
+            let raw = format!(
+                "Return-Path: <wordpress@{domain}>\r\nDate: {}\r\nFrom: WordPress <wordpress@{domain}>\r\nTo: {}@{domain}\r\nSubject: {}\r\nMessage-ID: <{}@{domain}>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\n\r\n{}\r\n",
+                rfc5322_date(when),
+                mail.login,
+                mail.subject,
+                mail.id,
+                mail.body.replace('\n', "\r\n"),
+            );
+            if let Some(inbox) = self.mailboxes.first_mut() {
+                inbox.add(raw.into_bytes(), Vec::new(), imap_date(when));
+                added += 1;
+            }
+        }
+        if added > 0 {
+            let mut fields = Map::new();
+            fields.insert("decoy".into(), Value::from("reset"));
+            fields.insert("messages".into(), Value::from(added));
+            self.record("imap_reset_mail", None, fields);
+        }
+    }
+
     fn record(&self, kind: &str, detail: Option<&str>, extra: Map<String, Value>) {
         let mut fields = base_fields(self.service, self.tls);
         if let Some(sni) = &self.sni {
@@ -260,6 +296,7 @@ where
         selected: None,
         stored: 0,
         errors: 0,
+        delivered: std::collections::HashSet::new(),
     };
     session.record("imap_connect", None, Map::new());
     let result = async {
@@ -590,6 +627,7 @@ async fn execute<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    session.deliver();
     let mut out = Vec::new();
     let authenticated = session.user.is_some();
     let completion: String = match (name, authenticated) {
@@ -771,6 +809,7 @@ fn login(
     }
     session.mailboxes = default_mailboxes(&username, &session.settings.domain(), unix_now());
     session.user = Some(username);
+    session.deliver();
     format!(
         "OK [CAPABILITY {}] Logged in",
         session.capabilities(starttls)

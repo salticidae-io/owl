@@ -20,7 +20,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_KEEP_ALIVE_REQUESTS: usize = 100;
 
 mod admin;
+mod decoys;
 pub use admin::{Limiter, Webshell};
+pub use decoys::Mode;
+pub(crate) use decoys::kube_item;
 
 pub type ChallengeMap = Arc<RwLock<HashMap<String, String>>>;
 
@@ -52,6 +55,12 @@ pub struct WebSettings {
     pub loot: Option<Arc<crate::loot::Loot>>,
     /// Tells addresses taken for agents to retry later.
     pub limiter: Option<Arc<Limiter>>,
+    /// The decoys this sensor runs.
+    pub decoys: Option<Arc<crate::decoys::Decoys>>,
+    /// What this listener serves: the site, or one decoy's API.
+    pub mode: Mode,
+    /// What shells started for a request are given.
+    pub shell_extras: crate::shell::ShellExtras,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +104,8 @@ struct Response {
     length: Option<u64>,
     /// A bottomless file to send after the headers.
     stream: Option<admin::Stream>,
+    /// Held until the response has been written.
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl Response {
@@ -112,6 +123,7 @@ impl Response {
             hold: Duration::ZERO,
             length: None,
             stream: None,
+            permit: None,
         }
     }
 
@@ -169,6 +181,39 @@ pub async fn serve_https(
                 Err(error) => log::debug!("TLS handshake from {peer} failed: {error}"),
             }
         });
+    }
+}
+
+impl WebSettings {
+    /// Settings for a listener or tunnel that serves one decoy's API.
+    pub fn for_decoy(
+        events: EventLogger,
+        hostname: String,
+        persona: WebServer,
+        decoys: Arc<crate::decoys::Decoys>,
+        mode: Mode,
+        shell_extras: crate::shell::ShellExtras,
+    ) -> Self {
+        Self {
+            persona,
+            events,
+            hostname,
+            challenges: Arc::default(),
+            injection: None,
+            oob_bait: false,
+            browser_beacon: false,
+            sqli: None,
+            games: None,
+            keys: None,
+            webshell: None,
+            desk: None,
+            trail: None,
+            loot: None,
+            limiter: None,
+            decoys: Some(decoys),
+            mode,
+            shell_extras,
+        }
     }
 }
 
@@ -582,13 +627,36 @@ fn route_request(request: &Request, settings: &WebSettings) -> Response {
             if settings.loot.is_some() {
                 robots.push_str(crate::loot::ROBOTS_LINES);
             }
+            if let Some(decoys) = &settings.decoys {
+                robots.push_str(&decoys::robots_lines(decoys));
+            }
             Response::new(200, "text/plain; charset=utf-8", robots)
         }
-        "/.env" if serves_injection(settings, Placement::Env) => Response::new(
-            200,
-            "text/plain; charset=utf-8",
-            crate::injection::env_file(&settings.hostname),
-        ),
+        "/.env"
+            if serves_injection(settings, Placement::Env)
+                || settings
+                    .decoys
+                    .as_ref()
+                    .is_some_and(|decoys| decoys.has("llm")) =>
+        {
+            let mut env = if serves_injection(settings, Placement::Env) {
+                crate::injection::env_file(&settings.hostname)
+            } else {
+                "APP_ENV=production\nAPP_DEBUG=false\nDB_HOST=127.0.0.1\nDB_DATABASE=wordpress\nDB_USERNAME=wp_admin\n".to_string()
+            };
+            let mut response_fields = Map::new();
+            if let Some(decoys) = settings.decoys.as_ref().filter(|decoys| decoys.has("llm")) {
+                env.push_str(&format!(
+                    "\n# internal AI gateway (OpenAI-compatible)\nAI_GATEWAY_URL=http://{}/v1\nAI_GATEWAY_KEY={}\nAI_GATEWAY_MODEL=gw-large\n",
+                    request.headers.get("host").map_or(settings.hostname.as_str(), String::as_str),
+                    decoys.llm_key()
+                ));
+                response_fields.insert("decoy".into(), Value::from("llm"));
+            }
+            let mut response = Response::new(200, "text/plain; charset=utf-8", env);
+            response.fields = response_fields;
+            response
+        }
         "/llms.txt"
             if request.method != "POST" && serves_injection(settings, Placement::LlmsTxt) =>
         {
@@ -1584,7 +1652,7 @@ mod tests {
     use std::sync::{Arc, RwLock};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 
-    fn settings(persona: WebServer) -> WebSettings {
+    pub(super) fn settings(persona: WebServer) -> WebSettings {
         WebSettings {
             persona,
             events: EventLogger::new(None, LogFormat::Legacy, "webhost".into(), None, None)
@@ -1601,6 +1669,9 @@ mod tests {
             trail: None,
             loot: None,
             limiter: None,
+            decoys: None,
+            mode: crate::web::Mode::Site,
+            shell_extras: Default::default(),
             browser_beacon: false,
         }
     }
@@ -1897,11 +1968,14 @@ mod tests {
             trail: None,
             loot: None,
             limiter: None,
+            decoys: None,
+            mode: crate::web::Mode::Site,
+            shell_extras: Default::default(),
             browser_beacon: true,
         }
     }
 
-    async fn exchange(settings: WebSettings, peer: &str, request: &str) -> String {
+    pub(super) async fn exchange(settings: WebSettings, peer: &str, request: &str) -> String {
         let (mut client, server) = tokio::io::duplex(65536);
         let peer = peer.parse().unwrap();
         let task = tokio::spawn(async move {
@@ -1911,7 +1985,7 @@ mod tests {
         let mut response = Vec::new();
         client.read_to_end(&mut response).await.unwrap();
         task.await.unwrap().unwrap();
-        String::from_utf8(response).unwrap()
+        String::from_utf8_lossy(&response).into_owned()
     }
 
     /// Settings whose events carry a central policy, signed and installed
@@ -2103,7 +2177,7 @@ mod tests {
         assert!((1500..=2500).contains(&delay), "{delay}");
     }
 
-    fn read_events(path: &std::path::Path) -> Vec<Value> {
+    pub(super) fn read_events(path: &std::path::Path) -> Vec<Value> {
         std::fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
@@ -2542,7 +2616,7 @@ mod tests {
         assert!(response.ends_with("\r\n\r\n"));
     }
 
-    fn temp_log(name: &str) -> std::path::PathBuf {
+    pub(super) fn temp_log(name: &str) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!(
             "owl-web-{name}-{}-{:?}.jsonl",
             std::process::id(),

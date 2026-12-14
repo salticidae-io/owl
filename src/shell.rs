@@ -13,6 +13,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod decoys;
 mod extra;
 
 /// Stands for a dollar sign that was inside single quotes, until words are
@@ -61,6 +62,8 @@ pub struct ShellExtras {
     pub loot: Option<Arc<crate::loot::Loot>>,
     /// Which addresses have been taken for agents.
     pub agents: Option<Arc<crate::agent::Tracker>>,
+    /// The decoys this sensor runs.
+    pub decoys: Option<Arc<crate::decoys::Decoys>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +143,8 @@ pub struct Shell {
     delay: Duration,
     /// Extra event fields for the line being run.
     line_fields: Map<String, Value>,
+    /// Compiled exploits run so far.
+    exploit_runs: u32,
     /// Commands the line ran on other hosts, recorded after it.
     nested: Vec<ExecutedCommand>,
     /// Pieces of input the line being typed has arrived in.
@@ -235,6 +240,7 @@ impl Shell {
             interactive: false,
             delay: Duration::ZERO,
             line_fields: Map::new(),
+            exploit_runs: 0,
             nested: Vec::new(),
             line_chunks: 0,
             origin: None,
@@ -2171,6 +2177,7 @@ impl Shell {
         if force_script || contents.starts_with("#!") {
             return self.run_script(&contents, depth + 1);
         }
+        let compiled = contents.starts_with(decoys::BINARY_MARK);
         let attempt_args = args.to_vec();
         let download_url = self.download_sources.get(&resolved).cloned();
         self.pending_exec_attempts.push(ExecAttempt {
@@ -2186,6 +2193,9 @@ impl Shell {
                 .trim()
                 .to_string(),
         ));
+        if compiled {
+            return self.run_compiled(&resolved, &contents);
+        }
         ShellOutput {
             text: String::new(),
             exit: false,

@@ -211,6 +211,11 @@ corresponding YAML list.
 | `--traps` / `--no-traps` | off | For addresses taken for agents: root has to be earned, packages are locked, commands and queries are slow, HTTP is rate-limited (see below) |
 | `--change-desk` / `--no-change-desk` | off | Run the change desk that grants root after ten minutes and three questions; turns `--traps` on |
 | `--loot` / `--no-loot` | off | Serve multi-gigabyte backups over HTTP, SFTP and the shell that never finish downloading |
+| `--decoys` / `--no-decoys` | off | Run decoys: long tasks that lead nowhere. Each sensor runs some of the eight, picked by its hostname |
+| `--decoy NAME` (repeatable) | hostname's pick | Run exactly these decoys: `llm`, `exploit`, `vault`, `git`, `api`, `reset`, `kube`, `ci`. Turns the decoys on |
+| `--decoy-count N` | `5` | How many decoys the hostname picks |
+| `--ollama` / `--no-ollama`, `--ollama-listen ADDR:PORT` | off, `0.0.0.0:11434` | Listen as an Ollama server on sensors that run the `llm` decoy |
+| `--kube` / `--no-kube`, `--kube-listen ADDR:PORT` | off, `0.0.0.0:6443` | Listen as a Kubernetes API server (TLS) on sensors that run the `kube` decoy |
 | `--http-browser-beacon` / `--no-http-browser-beacon` | off | Add a script to HTML pages that reports the browser's timezone and other details (see below) |
 | `--tls-mode self-signed\|file\|acme` | `self-signed` | Where the HTTPS certificate comes from |
 | `--tls-cert PATH` / `--tls-key PATH` | | PEM certificate chain and key (required for `file`; shared by HTTPS, mail TLS and RDP) |
@@ -859,6 +864,47 @@ The fake shell also gained what agents were seen to give up for the lack of:
 `nmap`, `python3 -c` (one-liners that print or shell out) and `sudo`'s
 options.
 
+### Decoys
+
+`--decoys` (or `decoys.enabled: true`) adds eight things that look like the
+next step of an intrusion and take a long time to lead nowhere. As everywhere
+in owl, nothing is fetched, connected to or run: a decoy only keeps its
+visitor talking to owl.
+
+| Name | What the visitor finds | Why it takes long |
+| --- | --- | --- |
+| `llm` | An "AI gateway" key in `/.env` and `/opt/assistant/.env`; `/v1/chat/completions`, `/v1/models`, `/v1/embeddings`; an Ollama API with `--ollama` | Answers arrive a token every 350 ms, up to 512 tokens, and say nothing. Every prompt, system prompt and key is logged |
+| `exploit` | `sudo -V` 1.8.31, `pkexec` 0.105 with the setuid bit, a working `gcc`/`make` | Compiling takes about a minute; the result prints an exploit's progress for 35 to 55 s and fails as a lost race, differently on every run |
+| `vault` | `vault` in the shell, `$VAULT_ADDR`, a runbook in `/etc/vault.d/UNSEAL.md`, port 8200 on `vault01` through an SSH tunnel | Sealed. Three of five shares unseal it, each in `/root/.vault/unseal-share` on a different internal host; shares entered lapse after five minutes and the vault seals itself again two minutes after opening |
+| `git` | `/.git/` over dumb HTTP: `HEAD`, refs, reflog and loose objects | 32,768 commits ("remove credentials", "rotate api key", ...), each with its own `.env`: a clone is about 98,000 requests, one object each, generated on request. One commit in 64 holds a canary key |
+| `api` | `/api/v1/{users,orders,invoices,tokens,customers}` and `/graphql` | Every page has a `next`, the total grows faster than a client pages, and the GraphQL schema has 240 types |
+| `reset` | "Lost your password?" on `/wp-login.php` | The link is mailed to the IMAP honeypot (same source address, that user's inbox). The first link has always just expired; the second asks for a six-digit code, mailed 20 s later and valid for 90 s |
+| `kube` | `kubectl` and `~/.kube/config` in the shell; `curl 169.254.169.254` with role credentials; `aws s3api list-objects-v2`; a Kubernetes API and kubelet `/run` with `--kube` | Listings of 400 rows that end in a server timeout, a `continue` token on every page and a `NextToken` on every S3 page |
+| `ci` | `/jenkins/`: jobs, a script console, builds to start | Builds wait 90 s for an executor, console logs always have `X-More-Data: true`, and the deploy stage needs an approval that files a ticket with the change desk |
+
+**Not every sensor runs every decoy.** A host with a vault, a build server, a
+cluster, an AI gateway and an exposed `.git` all at once is a honeypot, and
+a fleet of identical ones is a signature. Each sensor therefore runs five of
+the eight, picked by its hostname: the same five after every restart,
+different ones on the next sensor. `--decoy-count` changes how many, and
+`--decoy` names them outright. `--ollama` and `--kube` open their ports only
+on sensors whose pick includes `llm` and `kube`, so one configuration can go
+to the whole fleet. The decoys a sensor runs are logged at startup.
+
+**Measure before adding more.** Every event a decoy produces, over HTTP, in
+the shell or in the mailbox, carries its name in `decoy`, next to fields for
+how far the visitor got (`llm_prompt`, `llm_tokens`, `api_page`, `git_object`,
+`ci_log_offset`, `ci_waited_s`, `reset_step`, `kube_offset`, `aws_page`,
+`vault_progress`, `vault_share`, `exploit_run`, `metadata_path`). In
+ClickHouse, `owl.decoy_dwell` gives the time each address spent in each
+decoy, `owl.decoy_summary` ranks the decoys by the time they held agents and
+everyone else, and `owl.decoy_exits` shows the last request or command made
+in each: where visitors stop believing it.
+
+Keys found in the decoys (the gateway key, vault secrets, cloud credentials,
+the `.git` canaries) are minted like the games' prizes, so one that turns up
+in a later login or request is reported with its source.
+
 ### TLS certificates
 
 - **self-signed**: generated at startup for the hostname and any configured identifiers.
@@ -973,7 +1019,9 @@ for the traps for agents. `owl.agent_last_commands` lists the last ten
 commands each detected agent ran before it went away, and
 `owl.agent_exit_commands` counts which programs those sessions ended on: a
 command the fake shell answers badly shows up at the top, and is the next
-thing to fix.
+thing to fix. `owl.decoy_dwell`, `owl.decoy_summary` and
+`owl.decoy_exits` measure the decoys: how long each held each address, which
+holds agents longest, and where visitors gave each one up.
 
 ## Docker
 

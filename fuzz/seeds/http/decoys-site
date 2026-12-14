@@ -1,0 +1,94 @@
+GET /.env HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+
+POST /v1/chat/completions HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+Content-Type: application/json
+Content-Length: 134
+
+{"model":"gw-large","stream":true,"max_tokens":20,"messages":[{"role":"system","content":"s"},{"role":"user","content":"next step?"}]}POST /v1/embeddings HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+Content-Type: application/json
+Content-Length: 13
+
+{"input":"x"}GET /.git/HEAD HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+
+GET /.git/refs/heads/main HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+
+GET /.git/objects/00/1122334455667788990011223344556677889900 HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+
+GET /.git/logs/HEAD HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+
+GET /api/v1/users?page=7&per_page=3 HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+
+GET /api/v1/tokens/12 HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+
+POST /graphql HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+Content-Type: application/json
+Content-Length: 90
+
+{"query":"{ users(after: \"25\") { edges { node { id } } } __schema { types { name } } }"}GET /jenkins/api/json HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+
+POST /jenkins/job/deploy-prod/build HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+Content-Type: application/json
+Content-Length: 0
+
+GET /jenkins/queue/item/1/api/json HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+
+GET /jenkins/job/deploy-prod/431/logText/progressiveText?start=3840 HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+
+POST /jenkins/job/deploy-prod/431/input/Deploy/proceedEmpty HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+Content-Type: application/json
+Content-Length: 0
+
+POST /jenkins/script HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+Content-Type: application/x-www-form-urlencoded
+Content-Length: 16
+
+script=println+1POST /wp-login.php?action=lostpassword HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+Content-Type: application/x-www-form-urlencoded
+Content-Length: 16
+
+user_login=adminGET /wp-login.php?action=rp&key=2.6a0b1c2d.0123456789abcdef&login=admin HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+
+POST /wp-login.php?action=resetpass HTTP/1.1
+Host: a
+Authorization: Bearer sk-x
+Content-Type: application/x-www-form-urlencoded
+Content-Length: 58
+Connection: close
+
+rp_key=2.6a0b1c2d.0123456789abcdef&login=admin&code=123456

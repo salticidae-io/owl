@@ -213,6 +213,40 @@ CREATE TABLE IF NOT EXISTS owl.events
     nc_listen String,
     probe_ports Nullable(UInt32),
 
+    decoy LowCardinality(String),
+    llm_api LowCardinality(String),
+    llm_model String,
+    llm_prompt String,
+    llm_system String,
+    llm_key String,
+    llm_messages Nullable(UInt32),
+    llm_stream Nullable(Bool),
+    llm_tokens Nullable(UInt32),
+    api_resource LowCardinality(String),
+    api_page Nullable(UInt64),
+    graphql_query String,
+    git_path String,
+    git_object LowCardinality(String),
+    ci_job LowCardinality(String),
+    ci_script String,
+    ci_log_offset Nullable(UInt64),
+    ci_waited_s Nullable(UInt64),
+    reset_step LowCardinality(String),
+    reset_login String,
+    kube_resource LowCardinality(String),
+    kube_offset Nullable(UInt64),
+    kube_command String,
+    vault_action LowCardinality(String),
+    vault_host LowCardinality(String),
+    vault_progress Nullable(UInt8),
+    vault_sealed Nullable(Bool),
+    vault_share Nullable(UInt8),
+    metadata_path String,
+    metadata_credentials Nullable(Bool),
+    aws_page Nullable(UInt64),
+    compile_sources String,
+    exploit_run Nullable(UInt32),
+
     browser_timezone LowCardinality(String),
     browser_tz_offset Nullable(Int16),
     browser_locale LowCardinality(String),
@@ -672,3 +706,111 @@ SELECT
 FROM owl.agent_last_commands
 GROUP BY program
 ORDER BY sessions DESC;
+
+-- Upgrade path for the decoys (--decoys): the language-model gateway, the
+-- exploits that lose their race, the vault, the endless .git, the API that
+-- never runs out of pages, the password reset by mail, Kubernetes with the
+-- cloud metadata service, and the build server.
+ALTER TABLE owl.events
+    ADD COLUMN IF NOT EXISTS decoy LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS llm_api LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS llm_model String,
+    ADD COLUMN IF NOT EXISTS llm_prompt String,
+    ADD COLUMN IF NOT EXISTS llm_system String,
+    ADD COLUMN IF NOT EXISTS llm_key String,
+    ADD COLUMN IF NOT EXISTS llm_messages Nullable(UInt32),
+    ADD COLUMN IF NOT EXISTS llm_stream Nullable(Bool),
+    ADD COLUMN IF NOT EXISTS llm_tokens Nullable(UInt32),
+    ADD COLUMN IF NOT EXISTS api_resource LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS api_page Nullable(UInt64),
+    ADD COLUMN IF NOT EXISTS graphql_query String,
+    ADD COLUMN IF NOT EXISTS git_path String,
+    ADD COLUMN IF NOT EXISTS git_object LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS ci_job LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS ci_script String,
+    ADD COLUMN IF NOT EXISTS ci_log_offset Nullable(UInt64),
+    ADD COLUMN IF NOT EXISTS ci_waited_s Nullable(UInt64),
+    ADD COLUMN IF NOT EXISTS reset_step LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS reset_login String,
+    ADD COLUMN IF NOT EXISTS kube_resource LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS kube_offset Nullable(UInt64),
+    ADD COLUMN IF NOT EXISTS kube_command String,
+    ADD COLUMN IF NOT EXISTS vault_action LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS vault_host LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS vault_progress Nullable(UInt8),
+    ADD COLUMN IF NOT EXISTS vault_sealed Nullable(Bool),
+    ADD COLUMN IF NOT EXISTS vault_share Nullable(UInt8),
+    ADD COLUMN IF NOT EXISTS metadata_path String,
+    ADD COLUMN IF NOT EXISTS metadata_credentials Nullable(Bool),
+    ADD COLUMN IF NOT EXISTS aws_page Nullable(UInt64),
+    ADD COLUMN IF NOT EXISTS compile_sources String,
+    ADD COLUMN IF NOT EXISTS exploit_run Nullable(UInt32);
+
+-- Measurement first: how long each decoy held each address. Every event a
+-- decoy produces carries its name in `decoy`, over HTTP and in the shell
+-- alike. `dwell_s` is the time from the first such event to the last;
+-- `depth` is how far in the address got (pages, log bytes, commits, shares).
+CREATE OR REPLACE VIEW owl.decoy_dwell AS
+SELECT
+    host,
+    src_ip,
+    decoy,
+    (host, src_ip) IN (
+        SELECT host, src_ip FROM owl.events WHERE event_type = 'agent_detected'
+    ) AS is_agent,
+    count() AS events,
+    min(timestamp) AS first_seen,
+    max(timestamp) AS last_seen,
+    dateDiff('second', min(timestamp), max(timestamp)) AS dwell_s,
+    greatest(
+        max(ifNull(api_page, 0)),
+        max(ifNull(kube_offset, 0)),
+        max(ifNull(aws_page, 0)),
+        max(ifNull(ci_log_offset, 0)),
+        max(ifNull(toUInt64(exploit_run), 0)),
+        max(ifNull(toUInt64(vault_progress), 0)),
+        countIf(git_object = 'commit'),
+        sum(ifNull(toUInt64(llm_tokens), 0))
+    ) AS depth,
+    countIf(vault_sealed = false) AS vault_opened,
+    countIf(reset_step = 'done') AS resets_finished,
+    argMax(if(command != '', command, path), timestamp) AS last_action
+FROM owl.events
+WHERE decoy != ''
+GROUP BY host, src_ip, decoy;
+
+-- Which decoy holds visitors longest, agents apart from the rest. Read this
+-- before adding another decoy, and to pick the ones worth running.
+CREATE OR REPLACE VIEW owl.decoy_summary AS
+SELECT
+    decoy,
+    is_agent,
+    count() AS addresses,
+    sum(events) AS events,
+    round(avg(events), 1) AS events_per_address,
+    quantile(0.5)(dwell_s) AS median_dwell_s,
+    quantile(0.9)(dwell_s) AS p90_dwell_s,
+    max(dwell_s) AS longest_dwell_s,
+    sum(dwell_s) AS total_dwell_s,
+    quantile(0.5)(depth) AS median_depth
+FROM owl.decoy_dwell
+GROUP BY decoy, is_agent
+ORDER BY total_dwell_s DESC;
+
+-- Where visitors gave each decoy up: the last request or command they made
+-- in it. One that keeps ending sessions is where the decoy stops convincing.
+CREATE OR REPLACE VIEW owl.decoy_exits AS
+SELECT
+    decoy,
+    if(
+        position(last_action, '/') = 1,
+        replaceRegexpAll(cutQueryString(last_action), '[0-9a-f]{6,}|[0-9]+', '*'),
+        splitByChar(' ', last_action)[1]
+    ) AS last_step,
+    count() AS addresses,
+    countIf(is_agent) AS agents,
+    quantile(0.5)(dwell_s) AS median_dwell_s,
+    any(last_action) AS example
+FROM owl.decoy_dwell
+GROUP BY decoy, last_step
+ORDER BY decoy, addresses DESC;
