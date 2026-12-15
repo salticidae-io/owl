@@ -1183,6 +1183,45 @@ fatal (they are reported but non-fatal by default). For user mode,
 unsupported Linux release, and `owl_user_require_linger` controls whether
 linger must be enabled.
 
+#### fwknop (SPA) for administrative SSH
+
+System-mode hosts can optionally protect their Ansible SSH port with fwknop
+Single Packet Authorization. Set `owl_fwknop_enabled: true`, provide
+`owl_fwknop_key` and `owl_fwknop_hmac_key` from `fwknop --key-gen`, and install
+the fwknop client and `wget` on the Ansible controller
+(`brew install fwknop wget` on macOS).
+The playbook sends an SPA packet before opening its SSH connection, using
+`-R` to resolve the controller's public address; keys are written only to a
+temporary mode-0600 client config and removed after the knock. Store key vars
+with Ansible Vault, not in a committed inventory: for example, encrypt
+`vault_owl_fwknop_key` and `vault_owl_fwknop_hmac_key` into
+`ansible/host_vars/<host>/vault.yml` (git-ignored) with
+`ansible-vault encrypt`, reference them from the inventory as shown in
+`inventory.example.yml`, and run the playbook with
+`--vault-password-file ~/.ansible/owl-vault-pass` (or set
+`ANSIBLE_VAULT_PASSWORD_FILE`).
+
+By default the playbook protects `ansible_port` (normally `22` or `2222`) and
+uses UDP `62201` for SPA. Ubuntu's `fwknopd` is built without libpcap, so it
+runs in UDP-server mode and binds that port itself: host and provider
+firewalls must allow inbound UDP to it, and owl must not listen on it.
+First deploy with `owl_fwknop_close_port: false`, then
+run the playbook again so the controller sends a knock to the active daemon.
+Confirm a matching temporary `FWKNOP_INPUT` rule before setting
+`owl_fwknop_close_port: true`; after that, new SSH connections need a knock,
+while established sessions are retained. The optional
+`owl_fwknop_allow_sources` list permanently allows the listed IPv4 addresses or
+CIDRs. `owl_fwknop_knock: false` skips the controller-side knock when another
+trusted route is managing access. fwknop remains disabled unless explicitly
+enabled, and the feature is not available in user install mode.
+
+If the firewall guard causes a lockout, use the provider console or another
+out-of-band root session to run `systemctl stop owl-ssh-guard`; its stop action
+removes only the rules it added and does not change firewall policies. The
+guard uses host-local iptables rules and does not configure a cloud firewall;
+ensure UDP `62201` reaches the host and preserve an out-of-band recovery path
+before enabling the port drop.
+
 The service starts as root to bind listeners and open its files, then drops to
 the system's `nobody` account by default. The package creates `/var/lib/owl` for
 root-owned keys and logs, and gives `nobody` access to `/var/lib/owl/acme` for

@@ -1,0 +1,12 @@
+[Unit]
+Description=Close administrative SSH until fwknop SPA authorization
+After=fwknop-server.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/owl-ssh-guard start
+ExecStop=/usr/local/sbin/owl-ssh-guard stop
+
+[Install]
+WantedBy=multi-user.target

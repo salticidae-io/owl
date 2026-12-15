@@ -1,0 +1,47 @@
+#!/bin/sh
+set -eu
+set -f
+
+PORT={{ owl_fwknop_protected_port_effective }}
+RULES_FILE=/run/owl-ssh-guard.rules
+
+remove_rules() {
+    if [ ! -f "$RULES_FILE" ]; then
+        return 0
+    fi
+
+    while IFS= read -r rule; do
+        [ -n "$rule" ] || continue
+        set -- $rule
+        iptables -D INPUT "$@" 2>/dev/null || true
+    done < "$RULES_FILE"
+    rm -f "$RULES_FILE"
+}
+
+add_rule() {
+    rule="$*"
+    if ! iptables -C INPUT "$@" 2>/dev/null; then
+        printf '%s\n' "$rule" >> "$RULES_FILE"
+        iptables -A INPUT "$@"
+    fi
+}
+
+case "${1:-start}" in
+    start)
+        remove_rules
+        umask 077
+        : > "$RULES_FILE"
+        add_rule -p tcp --dport "$PORT" -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment owl-ssh-guard -j ACCEPT
+{% for source in owl_fwknop_allow_sources | default([]) %}
+        add_rule -p tcp -s {{ source }} --dport "$PORT" -m conntrack --ctstate NEW -m comment --comment owl-ssh-guard -j ACCEPT
+{% endfor %}
+        add_rule -p tcp --dport "$PORT" -m conntrack --ctstate NEW -m comment --comment owl-ssh-guard -j DROP
+        ;;
+    stop)
+        remove_rules
+        ;;
+    *)
+        echo "Usage: $0 {start|stop}" >&2
+        exit 2
+        ;;
+esac

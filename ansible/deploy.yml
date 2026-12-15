@@ -1,4 +1,127 @@
 ---
+- name: Send fwknop SPA packets before connecting
+  hosts: owl
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Check that the fwknop client is available on the controller
+      ansible.builtin.command:
+        argv:
+          - fwknop
+          - --no-rc-file
+          - --no-save-args
+          - --version
+      delegate_to: localhost
+      check_mode: false
+      register: owl_fwknop_client_check
+      changed_when: false
+      failed_when: false
+      when:
+        - owl_fwknop_enabled | default(false) | bool
+        - owl_fwknop_knock | default(true) | bool
+
+    - name: Read the Ansible controller PATH
+      ansible.builtin.set_fact:
+        owl_fwknop_controller_path: "{{ lookup('ansible.builtin.env', 'PATH').split(':') }}"
+      delegate_to: localhost
+      when:
+        - owl_fwknop_enabled | default(false) | bool
+        - owl_fwknop_knock | default(true) | bool
+
+    - name: Check PATH entries for wget on the controller
+      ansible.builtin.stat:
+        path: "{{ item }}/wget"
+        follow: true
+      loop: "{{ owl_fwknop_controller_path }}"
+      delegate_to: localhost
+      check_mode: false
+      register: owl_fwknop_wget_checks
+      changed_when: false
+      when:
+        - owl_fwknop_enabled | default(false) | bool
+        - owl_fwknop_knock | default(true) | bool
+
+    - name: Select the controller wget executable
+      ansible.builtin.set_fact:
+        owl_fwknop_wget_dir: >-
+          {{ (owl_fwknop_wget_checks.results
+              | selectattr('stat.executable', 'defined')
+              | selectattr('stat.executable')
+              | map(attribute='item') | list | first) | default('') }}
+      when:
+        - owl_fwknop_enabled | default(false) | bool
+        - owl_fwknop_knock | default(true) | bool
+
+    - name: Require the fwknop client and wget on the controller
+      ansible.builtin.assert:
+        that:
+          - owl_fwknop_client_check.rc == 0
+          - owl_fwknop_wget_dir | length > 0
+        fail_msg: >-
+          fwknop is enabled for {{ inventory_hostname }}; install fwknop and wget on the Ansible controller.
+      when:
+        - owl_fwknop_enabled | default(false) | bool
+        - owl_fwknop_knock | default(true) | bool
+
+    - name: Send the SPA knock using a temporary private client config
+      when:
+        - owl_fwknop_enabled | default(false) | bool
+        - owl_fwknop_knock | default(true) | bool
+        - not ansible_check_mode
+      block:
+        - name: Create a temporary fwknop client config file
+          ansible.builtin.tempfile:
+            state: file
+            prefix: owl-fwknop-
+            suffix: .rc
+          delegate_to: localhost
+          register: owl_fwknop_client_config
+
+        - name: Write the temporary fwknop client config
+          ansible.builtin.copy:
+            dest: "{{ owl_fwknop_client_config.path }}"
+            content: |
+              [default]
+              USE_HMAC Y
+              KEY_BASE64 {{ owl_fwknop_key }}
+              HMAC_KEY_BASE64 {{ owl_fwknop_hmac_key }}
+            mode: "0600"
+          delegate_to: localhost
+          no_log: true
+
+        - name: Send an SPA packet to open the administrative SSH port
+          ansible.builtin.command:
+            argv:
+              - fwknop
+              - --rc-file
+              - "{{ owl_fwknop_client_config.path }}"
+              - --no-save-args
+              - --access
+              - "tcp/{{ owl_fwknop_protected_port | default(ansible_port | default(22)) }}"
+              - --resolve-ip-https
+              - --wget-cmd
+              - "{{ owl_fwknop_wget_dir }}/wget"
+              - --destination
+              - "{{ ansible_host | default(inventory_hostname) }}"
+              - --server-port
+              - "{{ owl_fwknop_spa_port | default(62201) }}"
+              - --server-proto
+              - udp
+              - --use-hmac
+          delegate_to: localhost
+          no_log: true
+          changed_when: true
+
+      always:
+        - name: Remove the temporary fwknop client config
+          ansible.builtin.file:
+            path: "{{ owl_fwknop_client_config.path }}"
+            state: absent
+          delegate_to: localhost
+          when:
+            - owl_fwknop_client_config is defined
+            - owl_fwknop_client_config.path is defined
+
 - name: Resolve the owl release on the controller
   hosts: localhost
   connection: local
@@ -80,7 +203,9 @@
       ansible.builtin.assert:
         that:
           - (owl_install_mode | default('system')) in ['system', 'user']
-        fail_msg: "owl_install_mode must be either 'system' or 'user'."
+          - not (owl_fwknop_enabled | default(false) | bool) or (owl_install_mode | default('system')) == 'system'
+        fail_msg: >-
+          owl_install_mode must be either 'system' or 'user'; fwknop protection is available only in system mode.
 
     - name: Deploy as a system service
       ansible.builtin.include_tasks: tasks/system.yml
@@ -89,6 +214,12 @@
     - name: Deploy as a user service
       ansible.builtin.include_tasks: tasks/user.yml
       when: (owl_install_mode | default('system')) == 'user'
+
+    - name: Configure fwknop protection for administrative SSH
+      ansible.builtin.include_tasks: tasks/fwknop.yml
+      when:
+        - owl_fwknop_enabled | default(false) | bool
+        - (owl_install_mode | default('system')) == 'system'
 
   handlers:
     - name: Restart owl (system)
@@ -108,3 +239,16 @@
       environment:
         XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts.user_uid }}"
       when: (owl_install_mode | default('system')) == 'user'
+
+    - name: Restart fwknopd
+      ansible.builtin.systemd:
+        name: fwknop-server.service
+        state: restarted
+        daemon_reload: true
+
+    - name: Restart owl SSH guard
+      ansible.builtin.systemd:
+        name: owl-ssh-guard.service
+        state: restarted
+        daemon_reload: true
+      when: owl_fwknop_close_port | default(true) | bool

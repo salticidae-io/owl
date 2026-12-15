@@ -9,6 +9,16 @@ all:
       hosts:
         honeypot-one:
           ansible_host: 192.0.2.10
+          # Optional SPA protection for the administrative SSH port. Keep these
+          # values in Ansible Vault; do not commit real keys to an inventory.
+          # owl_fwknop_enabled: true
+          # owl_fwknop_key: "{{ vault_owl_fwknop_key }}"
+          # owl_fwknop_hmac_key: "{{ vault_owl_fwknop_hmac_key }}"
+          # owl_fwknop_protected_port: 2222
+          # owl_fwknop_spa_port: 62201
+          # owl_fwknop_fw_access_timeout: 30
+          # owl_fwknop_close_port: false # verify SPA before closing the port
+          # owl_fwknop_allow_sources: [] # optional IPv4 addresses/CIDRs that bypass SPA
           # owl_args replaces the complete OWL_ARGS value; copy your full config
           # here before adding optional services.
           owl_args: >-

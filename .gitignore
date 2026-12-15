@@ -10,3 +10,5 @@ injection-tokens.jsonl
 # Local Ansible inventory and pinned host keys for our honeypots.
 /ansible/inventory.yml
 /ansible/known_hosts
+/ansible/host_vars/
+/.venv-ansible/
