@@ -1361,7 +1361,16 @@ impl QueryEngine {
             "DATABASE ( )" | "DATABASE()" => self.current_db.clone().unwrap_or_default(),
             "USER ( )" | "USER()" | "CURRENT_USER ( )" | "CURRENT_USER()" => "root@%".to_string(),
             "NOW ( )" | "NOW()" | "CURRENT_TIMESTAMP ( )" | "CURRENT_TIMESTAMP()" => {
-                "2024-06-14 08:31:02".to_string()
+                let now = time::OffsetDateTime::now_utc();
+                format!(
+                    "{}-{:02}-{:02} {:02}:{:02}:{:02}",
+                    now.year(),
+                    u8::from(now.month()),
+                    now.day(),
+                    now.hour(),
+                    now.minute(),
+                    now.second()
+                )
             }
             "CONNECTION_ID ( )" | "CONNECTION_ID()" => self.next_connection_id.to_string(),
             "@@HOSTNAME" => self.hostname.clone(),

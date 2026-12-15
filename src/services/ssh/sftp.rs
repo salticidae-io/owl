@@ -19,7 +19,6 @@ pub(crate) struct Upload {
 pub(crate) struct SftpSession {
     buffer: Vec<u8>,
     handles: HashMap<String, Handle>,
-    next_handle: u32,
     uploads: Vec<Upload>,
     /// How long the reads since the last call should seem to have taken.
     delay: std::time::Duration,
@@ -139,7 +138,9 @@ impl SftpSession {
         let create = flags & 0x08 != 0;
         let writable = flags & 0x02 != 0;
         if !writable && let Some((file, pause)) = shell.loot_file(&path) {
-            let handle = self.new_handle();
+            let Some(handle) = self.new_handle() else {
+                return status(request, 4, "too many open handles");
+            };
             self.loot_opened.push(path);
             self.handles.insert(
                 handle.clone(),
@@ -161,7 +162,9 @@ impl SftpSession {
             contents.clear();
         }
         let upload = writable && (create || flags & 0x10 != 0 || existing.is_none());
-        let handle = self.new_handle();
+        let Some(handle) = self.new_handle() else {
+            return status(request, 4, "too many open handles");
+        };
         self.handles.insert(
             handle.clone(),
             Handle::File {
@@ -314,7 +317,9 @@ impl SftpSession {
                 entry_size(shell, &child, entry)
             })
             .collect();
-        let handle = self.new_handle();
+        let Some(handle) = self.new_handle() else {
+            return status(request, 4, "too many open handles");
+        };
         self.handles.insert(
             handle.clone(),
             Handle::Directory {
@@ -426,9 +431,13 @@ impl SftpSession {
         }
     }
 
-    fn new_handle(&mut self) -> String {
-        self.next_handle = self.next_handle.wrapping_add(1);
-        format!("owl-sftp-{}", self.next_handle)
+    /// Names a new handle the way OpenSSH's sftp-server does: the lowest free
+    /// index as four big-endian bytes. `None` once 128 handles are open, which
+    /// also bounds what one session can hold in memory.
+    fn new_handle(&mut self) -> Option<String> {
+        (0..128u8)
+            .map(|index| String::from_utf8_lossy(&[0, 0, 0, index]).into_owned())
+            .find(|handle| !self.handles.contains_key(handle))
     }
 }
 
@@ -622,6 +631,8 @@ mod tests {
         let response = sftp.feed(&packet(3, 1, &open), &mut shell).unwrap();
         let mut cursor = 5;
         let handle = get_text(&response[4..], &mut cursor).unwrap();
+        // Handles look like OpenSSH's: a four-byte index, not a name.
+        assert_eq!(handle.as_bytes(), [0, 0, 0, 0]);
 
         let mut write = Vec::new();
         put_string(&mut write, handle.as_bytes());

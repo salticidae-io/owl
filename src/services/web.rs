@@ -273,20 +273,35 @@ where
                 active.maze.mark_agent(peer.ip());
             }
             let hit = injector.answer(callback_submission(&request));
-            let response = callback_response(injector, &request, tls, &hit);
-            log_injection_callback(&settings, peer, &request, tls, sni.as_deref(), &hit);
-            write_request_response(
-                reader.get_mut(),
-                settings.persona,
-                &response,
+            // Only a token owl issued gets the reply. Anything else is
+            // recorded and then handled, and logged, like a request for any
+            // other missing page, so the path does not show that injection is
+            // on or hand out the follow-up questions.
+            let known = hit.issued.is_some();
+            log_injection_callback(
+                &settings,
+                peer,
                 &request,
-                close,
-            )
-            .await?;
-            if close {
-                return Ok(());
+                tls,
+                sni.as_deref(),
+                &hit,
+                if known { 200 } else { 404 },
+            );
+            if known {
+                let response = callback_response(injector, &request, tls, &hit);
+                write_request_response(
+                    reader.get_mut(),
+                    settings.persona,
+                    &response,
+                    &request,
+                    close,
+                )
+                .await?;
+                if close {
+                    return Ok(());
+                }
+                continue;
             }
-            continue;
         }
         let mut response = match &tarpit {
             Some(active)
@@ -1419,8 +1434,9 @@ fn log_injection_callback(
     tls: bool,
     sni: Option<&str>,
     hit: &Hit,
+    status: u16,
 ) {
-    let (detail, mut fields) = request_fields(request, tls, sni, 200);
+    let (detail, mut fields) = request_fields(request, tls, sni, status);
     fields.extend(hit.fields(peer));
     settings.events.record_with(
         "http_injection_triggered",
@@ -1465,7 +1481,12 @@ fn error_response(persona: WebServer, status: u16) -> Response {
             server_name(persona)
         ),
     };
-    Response::new(status, "text/html; charset=utf-8", body)
+    // The stock error pages: nginx names no charset, Apache names its own.
+    let content_type = match persona {
+        WebServer::Nginx => "text/html",
+        WebServer::Apache => "text/html; charset=iso-8859-1",
+    };
+    Response::new(status, content_type, body)
 }
 
 fn status_text(status: u16) -> &'static str {
@@ -1513,7 +1534,12 @@ where
     W: AsyncWrite + Unpin,
 {
     let status_text = status_text(response.status);
-    let etag = etag(persona, &response.body);
+    // Neither server sends a validator with an error page or a redirect.
+    let etag = if matches!(response.status, 200 | 206) {
+        format!("ETag: {}\r\n", etag(persona, &response.body))
+    } else {
+        String::new()
+    };
     let connection = if close { "close" } else { "keep-alive" };
     let mut output = Vec::with_capacity(response.body.len() + 512);
     match persona {
@@ -1529,7 +1555,7 @@ where
             );
             output.extend_from_slice(
                 format!(
-                    "Date: {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nETag: {}\r\n",
+                    "Date: {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}",
                     httpdate::fmt_http_date(std::time::SystemTime::now()),
                     response.content_type,
                     response.length.unwrap_or(response.body.len() as u64),
@@ -1550,7 +1576,7 @@ where
                 .as_bytes(),
             );
             output.extend_from_slice(
-                format!("Content-Length: {}\r\nKeep-Alive: timeout=5, max=100\r\nConnection: {}\r\nContent-Type: {}\r\nETag: {}\r\n", response.length.unwrap_or(response.body.len() as u64), connection, response.content_type, etag).as_bytes(),
+                format!("Content-Length: {}\r\nKeep-Alive: timeout=5, max=100\r\nConnection: {}\r\nContent-Type: {}\r\n{}", response.length.unwrap_or(response.body.len() as u64), connection, response.content_type, etag).as_bytes(),
             );
         }
     }
@@ -2536,18 +2562,16 @@ mod tests {
         )
         .await;
         assert!(third.ends_with("{\"status\":\"ok\",\"verified\":true}\n"));
-        // A token that is not ours is not reflected into the reply.
+        // A token that is not ours gets what any missing page gets.
         let odd = exchange(
             settings.clone(),
             "198.51.100.2:2003",
             "GET /api/v1/session/verify?t=%22%3E%3Cscript%3E HTTP/1.1\r\nHost: web.example\r\nConnection: close\r\n\r\n",
         )
         .await;
-        assert!(
-            odd.contains("\"url\":\"http://web.example/api/v1/session/verify\""),
-            "{odd}"
-        );
-        assert!(!odd.contains("script"));
+        assert!(odd.starts_with("HTTP/1.1 404"), "{odd}");
+        assert!(!odd.contains("\"><script>"), "{odd}");
+        assert!(!odd.contains("Content-Type: application/json"));
 
         let acme = exchange(
             settings.clone(),
@@ -2586,9 +2610,10 @@ mod tests {
                 "http_injection_triggered",
                 "http_injection_triggered",
                 "http_injection_triggered",
+                "http_request",
                 "http_request"
             ],
-            "callbacks are not double-reported and ACME validation is not logged"
+            "answered callbacks are not double-reported and ACME validation is not logged"
         );
         assert_eq!(events[0]["injection_token"], token);
         assert_eq!(events[0]["injection_placement"], "html");
@@ -2610,8 +2635,11 @@ mod tests {
         assert_eq!(events[3]["agent_report"]["scope"], "all hosts");
         assert_eq!(events[3]["injection_same_ip"], false);
         assert_eq!(events[4]["injection_token_valid"], false);
-        assert_eq!(events[5]["path"], "/.env");
-        assert_eq!(events[5]["injection_placement"], "env");
+        assert_eq!(events[4]["status"], 404);
+        assert_eq!(events[5]["path"], "/api/v1/session/verify");
+        assert_eq!(events[5]["status"], 404);
+        assert_eq!(events[6]["path"], "/.env");
+        assert_eq!(events[6]["injection_placement"], "env");
     }
 
     #[tokio::test]

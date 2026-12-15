@@ -50,8 +50,15 @@ async fn handle_client(
 ) -> io::Result<()> {
     let peer_text = peer.ip().to_string();
     events.record("telnet_connect", &peer_text, None, None);
+    stream.write_all(b"\xff\xfb\x01\xff\xfb\x03").await?;
     stream
-        .write_all(b"\xff\xfb\x01\xff\xfb\x03Ubuntu 24.04.1 LTS\r\nlogin: ")
+        .write_all(
+            format!(
+                "{}\r\n{hostname} login: ",
+                crate::persona::get().os_pretty_name
+            )
+            .as_bytes(),
+        )
         .await?;
     let Some(username) = read_line(&mut stream).await? else {
         return Ok(());

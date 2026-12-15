@@ -227,6 +227,7 @@ impl FakeFs {
             "chmod",
             "cp",
             "curl",
+            "date",
             "df",
             "echo",
             "env",
