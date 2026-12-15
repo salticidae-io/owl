@@ -7,7 +7,8 @@ use crate::lures::decoys::{Decoys, SHARES, THRESHOLD};
 use crate::lures::maze::{Rng, hash};
 
 /// What a compiled file starts with.
-pub(super) const BINARY_MARK: &str = "\x7fELF\x02\x01\x01 owl-build ";
+pub(super) const BINARY_MARK: &str =
+    "\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x02\0>\0\x01\0\0\0\0\x10@\0\0\0\0\0";
 /// How long a compiler takes, and an exploit before it gives up.
 const COMPILE_TIME: Duration = Duration::from_secs(55);
 const EXPLOIT_TIME: Duration = Duration::from_secs(35);

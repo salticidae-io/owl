@@ -5,20 +5,138 @@ pub(crate) mod sftp;
 use crate::config::WebServer;
 use crate::events::EventLogger;
 use crate::lures::injection::Injector;
-use crate::persona;
 use crate::services::ssh::recording::Recorder;
 use crate::services::ssh::scp::ScpSession;
 use crate::services::ssh::sftp::{SftpSession, Upload};
 use crate::shell::{ExecutedCommand, Shell, ShellExtras};
+use rand::RngExt;
+use ring::hmac;
 use russh::keys::HashAlg;
 use russh::server::{Auth, ChannelOpenHandle, Handler, Msg, Server, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId, ChannelOpenFailure};
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+
+pub(crate) fn openssh_preferred() -> russh::Preferred {
+    russh::Preferred {
+        kex: Cow::Borrowed(&[
+            russh::kex::CURVE25519,
+            russh::kex::CURVE25519_PRE_RFC_8731,
+            russh::kex::ECDH_SHA2_NISTP256,
+            russh::kex::ECDH_SHA2_NISTP384,
+            russh::kex::ECDH_SHA2_NISTP521,
+            russh::kex::DH_GEX_SHA256,
+            russh::kex::DH_G16_SHA512,
+            russh::kex::DH_G18_SHA512,
+            russh::kex::DH_G14_SHA256,
+            russh::kex::EXTENSION_SUPPORT_AS_SERVER,
+            russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+        ]),
+        host_key_certificates: Cow::Borrowed(&[]),
+        key: Cow::Borrowed(&[
+            russh::keys::Algorithm::Rsa {
+                hash: Some(HashAlg::Sha512),
+            },
+            russh::keys::Algorithm::Rsa {
+                hash: Some(HashAlg::Sha256),
+            },
+            russh::keys::Algorithm::Ecdsa {
+                curve: russh::keys::EcdsaCurve::NistP256,
+            },
+            russh::keys::Algorithm::Ed25519,
+        ]),
+        cipher: Cow::Borrowed(&[
+            russh::cipher::CHACHA20_POLY1305,
+            russh::cipher::AES_128_CTR,
+            russh::cipher::AES_192_CTR,
+            russh::cipher::AES_256_CTR,
+            russh::cipher::AES_128_GCM,
+            russh::cipher::AES_256_GCM,
+        ]),
+        mac: Cow::Borrowed(&[
+            russh::mac::HMAC_SHA256_ETM,
+            russh::mac::HMAC_SHA512_ETM,
+            russh::mac::HMAC_SHA1_ETM,
+            russh::mac::HMAC_SHA256,
+            russh::mac::HMAC_SHA512,
+            russh::mac::HMAC_SHA1,
+        ]),
+        compression: Cow::Borrowed(&[russh::compression::NONE, russh::compression::ZLIB_LEGACY]),
+    }
+}
+
+pub(crate) fn configure_openssh_auth_methods(config: &mut russh::server::Config) {
+    let unsupported = config
+        .methods
+        .iter()
+        .copied()
+        .filter(|method| {
+            let method = String::from(method);
+            method != "publickey" && method != "password"
+        })
+        .collect::<Vec<_>>();
+    for method in unsupported {
+        config.methods.remove(method);
+    }
+
+    let supported = config.methods.iter().copied().collect::<Vec<_>>();
+    for method in &supported {
+        config.methods.remove(*method);
+    }
+    for method in supported.into_iter().rev() {
+        config.methods.push(method);
+    }
+}
+
+fn openssh_reject() -> Auth {
+    let mut config = russh::server::Config::default();
+    configure_openssh_auth_methods(&mut config);
+    Auth::Reject {
+        proceed_with_methods: Some(config.methods),
+        partial_success: false,
+    }
+}
+
+static SSH_AUTH_DELAY_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+
+fn user_specific_delay(user: &str) -> Duration {
+    let secret = SSH_AUTH_DELAY_KEY.get_or_init(|| {
+        let mut rng = rand::rng();
+        std::array::from_fn(|_| rng.random_range(0..=u8::MAX))
+    });
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
+    let digest = hmac::sign(&key, user.as_bytes());
+    let delay_seed = digest
+        .as_ref()
+        .get(..4)
+        .unwrap_or_default()
+        .iter()
+        .fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
+    Duration::from_micros(5_000 + u64::from(delay_seed % 4_291))
+}
+
+async fn ssh_user_specific_rejection_delay(user: &str) {
+    if cfg!(any(test, feature = "fuzzing")) {
+        return;
+    }
+    tokio::time::sleep(user_specific_delay(user)).await;
+}
+
+async fn ssh_auth_rejection_delay(user: &str) {
+    if cfg!(any(test, feature = "fuzzing")) {
+        return;
+    }
+    let delay_ms = {
+        let mut rng = rand::rng();
+        rng.random_range(1_500..=2_500)
+    };
+    tokio::time::sleep(Duration::from_millis(delay_ms) + user_specific_delay(user)).await;
+}
 
 #[derive(Clone)]
 pub struct SshServer {
@@ -35,6 +153,8 @@ pub struct SshServer {
     internal: Option<(String, IpAddr)>,
     /// Logins tried against the databases of internal hosts, by address.
     db_attempts: crate::services::mysql::Attempts,
+    /// Accepted passwords for each SSH address and username, shared across sessions.
+    logins: Arc<Mutex<HashMap<(IpAddr, String), String>>>,
 }
 
 /// Tunnels one session may have open at once.
@@ -65,6 +185,7 @@ impl SshServer {
             config: None,
             internal: None,
             db_attempts: Arc::default(),
+            logins: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -119,7 +240,6 @@ pub struct SshSession {
     local_address: Option<IpAddr>,
     peer_address: Option<SocketAddr>,
     username: Option<String>,
-    password_attempts: usize,
     shells: HashMap<ChannelId, Shell>,
     sftp: HashMap<ChannelId, SftpSession>,
     scp: HashMap<ChannelId, ScpSession>,
@@ -153,7 +273,6 @@ impl SshSession {
             local_address,
             peer_address,
             username: None,
-            password_attempts: 0,
             shells: HashMap::new(),
             sftp: HashMap::new(),
             scp: HashMap::new(),
@@ -473,6 +592,33 @@ pub(crate) fn password_accepted(password: &str, attempts: usize) -> bool {
     weak_passwords().contains(&password) || attempts >= 3
 }
 
+const MAX_SSH_LOGIN_PASSWORDS: usize = 100_000;
+
+fn ssh_password_accepted(
+    logins: &Mutex<HashMap<(IpAddr, String), String>>,
+    ip: IpAddr,
+    user: &str,
+    password: &str,
+) -> bool {
+    if !weak_passwords().contains(&password) {
+        return false;
+    }
+
+    let Ok(mut logins) = logins.lock() else {
+        return false;
+    };
+    let key = (ip, user.to_string());
+    if let Some(accepted_password) = logins.get(&key) {
+        return accepted_password == password;
+    }
+
+    if logins.len() >= MAX_SSH_LOGIN_PASSWORDS {
+        logins.clear();
+    }
+    logins.insert(key, password.to_string());
+    true
+}
+
 /// Accepts SSH connections, applying the central policy before the
 /// handshake, and runs each session (what `Server::run_on_socket` does).
 pub async fn serve(
@@ -615,12 +761,21 @@ impl SshServer {
 impl Handler for SshSession {
     type Error = russh::Error;
 
+    async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
+        Ok(openssh_reject())
+    }
+
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
-        persona::jitter().await;
-        self.password_attempts += 1;
         // Root does not log in to the internal hosts: it is earned there.
-        let accepted = password_accepted(password, self.password_attempts)
-            && !(user == "root" && self.server.internal.is_some() && self.extras.trail.is_some());
+        let root_blocked =
+            user == "root" && self.server.internal.is_some() && self.extras.trail.is_some();
+        let ip = self
+            .peer_address
+            .map_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |peer| {
+                peer.ip()
+            });
+        let accepted =
+            !root_blocked && ssh_password_accepted(self.server.logins.as_ref(), ip, user, password);
         let detail = format!("password={password} accepted={accepted}");
         let fields = Map::from_iter([
             ("password".to_string(), Value::String(password.to_string())),
@@ -637,17 +792,17 @@ impl Handler for SshSession {
             self.username = Some(user.to_string());
             Ok(Auth::Accept)
         } else {
-            Ok(Auth::reject())
+            ssh_auth_rejection_delay(user).await;
+            Ok(openssh_reject())
         }
     }
 
-    async fn auth_publickey(
+    async fn auth_publickey_offered(
         &mut self,
         user: &str,
-        key: VerifiedPublicKey<'_>,
+        offer: russh::server::PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
-        persona::jitter().await;
-        let fingerprint = key.public_key.fingerprint(HashAlg::Sha256).to_string();
+        let fingerprint = offer.public_key.fingerprint(HashAlg::Sha256).to_string();
         let fields = Map::from_iter([
             (
                 "fingerprint".to_string(),
@@ -655,9 +810,9 @@ impl Handler for SshSession {
             ),
             (
                 "key_algorithm".to_string(),
-                Value::String(key.public_key.algorithm().to_string()),
+                Value::String(offer.public_key.algorithm().to_string()),
             ),
-            ("accepted".to_string(), Value::Bool(true)),
+            ("accepted".to_string(), Value::Bool(false)),
         ]);
         self.events.record_with(
             "auth_publickey",
@@ -666,8 +821,26 @@ impl Handler for SshSession {
             Some(&fingerprint),
             fields,
         );
-        self.username = Some(user.to_string());
-        Ok(Auth::Accept)
+        ssh_user_specific_rejection_delay(user).await;
+        Ok(openssh_reject())
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        _user: &str,
+        _key: VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        Ok(openssh_reject())
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        user: &str,
+        _submethods: &str,
+        _response: Option<russh::server::Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        ssh_user_specific_rejection_delay(user).await;
+        Ok(openssh_reject())
     }
 
     async fn channel_open_session(
@@ -1001,21 +1174,175 @@ impl Drop for SshSession {
 
 #[cfg(test)]
 mod tests {
-    use super::{password_accepted, record_executed_command, record_port_forward, record_uploads};
+    use super::{
+        configure_openssh_auth_methods, openssh_preferred, openssh_reject, record_executed_command,
+        record_port_forward, record_uploads, ssh_password_accepted, user_specific_delay,
+    };
     use crate::config::{LogFormat, WebServer};
     use crate::events::EventLogger;
     use crate::shell::Shell;
+    use russh::server::Auth;
     use serde_json::Value;
+    use std::collections::HashMap;
+    use std::net::IpAddr;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     static NEXT_EVENT_FILE: AtomicUsize = AtomicUsize::new(0);
 
+    fn names<T: AsRef<str>>(items: &[T]) -> Vec<String> {
+        items.iter().map(|item| item.as_ref().to_string()).collect()
+    }
+
     #[test]
-    fn weak_passwords_and_third_attempt_are_accepted() {
-        assert!(password_accepted("ubuntu", 1));
-        assert!(!password_accepted("not-a-weak-password", 1));
-        assert!(!password_accepted("not-a-weak-password", 2));
-        assert!(password_accepted("not-a-weak-password", 3));
+    fn openssh_preferences_match_the_supported_server_order() {
+        let preferred = openssh_preferred();
+        assert_eq!(
+            names(preferred.kex.as_ref()),
+            [
+                "curve25519-sha256",
+                "curve25519-sha256@libssh.org",
+                "ecdh-sha2-nistp256",
+                "ecdh-sha2-nistp384",
+                "ecdh-sha2-nistp521",
+                "diffie-hellman-group-exchange-sha256",
+                "diffie-hellman-group16-sha512",
+                "diffie-hellman-group18-sha512",
+                "diffie-hellman-group14-sha256",
+                "ext-info-s",
+                "kex-strict-s-v00@openssh.com",
+            ]
+        );
+        assert_eq!(
+            names(preferred.key.as_ref()),
+            [
+                "rsa-sha2-512",
+                "rsa-sha2-256",
+                "ecdsa-sha2-nistp256",
+                "ssh-ed25519",
+            ]
+        );
+        assert_eq!(
+            names(preferred.cipher.as_ref()),
+            [
+                "chacha20-poly1305@openssh.com",
+                "aes128-ctr",
+                "aes192-ctr",
+                "aes256-ctr",
+                "aes128-gcm@openssh.com",
+                "aes256-gcm@openssh.com",
+            ]
+        );
+        assert_eq!(
+            names(preferred.mac.as_ref()),
+            [
+                "hmac-sha2-256-etm@openssh.com",
+                "hmac-sha2-512-etm@openssh.com",
+                "hmac-sha1-etm@openssh.com",
+                "hmac-sha2-256",
+                "hmac-sha2-512",
+                "hmac-sha1",
+            ]
+        );
+        assert_eq!(
+            names(preferred.compression.as_ref()),
+            ["none", "zlib@openssh.com"]
+        );
+
+        assert!(preferred.kex.iter().all(|name| {
+            let name: &str = name.as_ref();
+            matches!(name, "ext-info-s" | "kex-strict-s-v00@openssh.com")
+                || russh::kex::Name::try_from(name).is_ok()
+        }));
+        assert!(
+            preferred
+                .cipher
+                .iter()
+                .all(|name| russh::cipher::Name::try_from(name.as_ref()).is_ok())
+        );
+        assert!(
+            preferred
+                .mac
+                .iter()
+                .all(|name| russh::mac::Name::try_from(name.as_ref()).is_ok())
+        );
+        assert!(
+            preferred
+                .compression
+                .iter()
+                .all(|name| russh::compression::Name::try_from(name.as_ref()).is_ok())
+        );
+    }
+
+    #[test]
+    fn ssh_auth_methods_match_openssh_password_authentication() {
+        let mut config = russh::server::Config::default();
+        configure_openssh_auth_methods(&mut config);
+        let methods = config.methods.iter().map(String::from).collect::<Vec<_>>();
+
+        assert_eq!(methods, ["publickey", "password"]);
+    }
+
+    #[test]
+    fn ssh_auth_rejections_keep_both_supported_methods() {
+        let mut config = russh::server::Config::default();
+        configure_openssh_auth_methods(&mut config);
+        let expected = Auth::Reject {
+            proceed_with_methods: Some(config.methods),
+            partial_success: false,
+        };
+
+        assert_eq!(openssh_reject(), expected);
+    }
+
+    #[test]
+    fn ssh_user_specific_delay_is_stable_and_bounded() {
+        let delay = user_specific_delay("root");
+
+        assert_eq!(delay, user_specific_delay("root"));
+        assert!(delay >= Duration::from_millis(5));
+        assert!(delay < Duration::from_micros(9_300));
+    }
+
+    #[test]
+    fn ssh_rejects_nonweak_passwords_even_after_ten_attempts() {
+        let logins = Mutex::new(HashMap::new());
+        let ip = "203.0.113.1".parse::<IpAddr>().unwrap();
+        for _ in 0..10 {
+            assert!(!ssh_password_accepted(
+                &logins,
+                ip,
+                "root",
+                "not-a-weak-password"
+            ));
+        }
+    }
+
+    #[test]
+    fn ssh_accepts_a_weak_password() {
+        let logins = Mutex::new(HashMap::new());
+        let ip = "203.0.113.1".parse::<IpAddr>().unwrap();
+        assert!(ssh_password_accepted(&logins, ip, "root", "ubuntu"));
+    }
+
+    #[test]
+    fn ssh_login_keeps_one_password_per_address_and_username() {
+        let logins = Mutex::new(HashMap::new());
+        let ip = "203.0.113.1".parse::<IpAddr>().unwrap();
+        assert!(ssh_password_accepted(&logins, ip, "root", "123456"));
+        assert!(!ssh_password_accepted(&logins, ip, "root", "password"));
+        assert!(ssh_password_accepted(&logins, ip, "root", "123456"));
+    }
+
+    #[test]
+    fn ssh_login_passwords_are_independent_by_address_and_username() {
+        let logins = Mutex::new(HashMap::new());
+        let ip = "203.0.113.1".parse::<IpAddr>().unwrap();
+        let other_ip = "203.0.113.2".parse::<IpAddr>().unwrap();
+        assert!(ssh_password_accepted(&logins, ip, "root", "123456"));
+        assert!(ssh_password_accepted(&logins, other_ip, "root", "password"));
+        assert!(ssh_password_accepted(&logins, ip, "ubuntu", "password"));
     }
 
     #[test]

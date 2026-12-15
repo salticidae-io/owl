@@ -1,9 +1,12 @@
 use crate::events::EventLogger;
+use crate::persona::{self, Persona};
+use crate::services::jupyter::unix_now;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -13,14 +16,16 @@ const MAX_COMMAND: usize = 1024 * 1024;
 pub async fn serve(listener: TcpListener, events: EventLogger) -> io::Result<()> {
     let address = listener.local_addr()?;
     log::info!("Redis honeypot listening on {address}");
+    let runtime = Arc::new(RedisRuntime::new((*persona::get()).clone(), address.port()));
     loop {
         let (stream, peer) = listener.accept().await?;
         let Some(stream) = crate::central::admit(&events, "redis", stream, peer) else {
             continue;
         };
         let events = events.clone();
+        let runtime = runtime.clone();
         tokio::spawn(async move {
-            if let Err(error) = handle_client(stream, peer, events).await {
+            if let Err(error) = handle_client(stream, peer, events, &runtime).await {
                 log::debug!("Redis client {peer} disconnected: {error}");
             }
         });
@@ -31,10 +36,11 @@ async fn handle_client(
     mut stream: TcpStream,
     peer: SocketAddr,
     events: EventLogger,
+    runtime: &RedisRuntime,
 ) -> io::Result<()> {
     let peer = peer.ip().to_string();
     let mut buffer = Vec::new();
-    let mut state = RedisState::default();
+    let mut state = RedisState::new(runtime.clone());
     loop {
         let mut chunk = [0u8; 4096];
         let count = timeout(Duration::from_secs(60), stream.read(&mut chunk))
@@ -71,10 +77,73 @@ async fn handle_client(
     }
 }
 
-#[derive(Default)]
 struct RedisState {
     values: BTreeMap<String, String>,
     config: BTreeMap<String, String>,
+    runtime: RedisRuntime,
+}
+
+#[derive(Clone)]
+struct RedisRuntime {
+    version: &'static str,
+    kernel: String,
+    port: u16,
+    seed: u64,
+    run_id: String,
+    process_id: u32,
+    used_memory: u64,
+    uptime_offset: u64,
+    started: Instant,
+}
+
+impl RedisRuntime {
+    fn new(persona: Persona, port: u16) -> Self {
+        let seed = persona.host_seed();
+        let run_id = rand::random::<[u8; 20]>()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Self {
+            version: persona.redis_version(),
+            kernel: persona.kernel,
+            port,
+            seed,
+            run_id,
+            process_id: u32::try_from(500 + seed % 50_000).unwrap_or(500),
+            used_memory: 1_000_000 + seed % 1_000_000,
+            uptime_offset: seed % 7 * 86_400,
+            started: Instant::now(),
+        }
+    }
+
+    fn uptime(&self) -> u64 {
+        self.uptime_offset
+            .saturating_add(self.started.elapsed().as_secs())
+    }
+
+    fn gcc_version(&self) -> &'static str {
+        match self.version {
+            "6.0.16" => "11.4.0",
+            _ if self.kernel.contains("amd64") => "12.2.0",
+            _ => "13.2.0",
+        }
+    }
+}
+
+impl RedisState {
+    fn new(runtime: RedisRuntime) -> Self {
+        Self {
+            values: BTreeMap::new(),
+            config: BTreeMap::new(),
+            runtime,
+        }
+    }
+}
+
+impl Default for RedisState {
+    fn default() -> Self {
+        Self::new(RedisRuntime::new(Persona::default(), 6379))
+    }
 }
 
 impl RedisState {
@@ -90,9 +159,7 @@ impl RedisState {
             ),
             "AUTH" => "+OK\r\n".into(),
             "QUIT" => "+OK\r\n".into(),
-            "INFO" => bulk(
-                "# Server\r\nredis_version:7.0.15\r\nredis_mode:standalone\r\n# Clients\r\nconnected_clients:1\r\n# Keyspace\r\ndb0:keys=0,expires=0,avg_ttl=0\r\n",
-            ),
+            "INFO" => bulk(&self.info(args.get(1).map(String::as_str))),
             "CONFIG" => self.config_command(&args[1..]),
             "SLAVEOF" | "REPLICAOF" => "+OK\r\n".into(),
             "SET" if args.len() >= 3 => {
@@ -160,6 +227,80 @@ impl RedisState {
             }
             Some("RESETSTAT") => "+OK\r\n".into(),
             _ => error("wrong number of arguments for 'config' command"),
+        }
+    }
+
+    fn info(&self, section: Option<&str>) -> String {
+        let runtime = &self.runtime;
+        let uptime = runtime.uptime();
+        let used_memory = runtime.used_memory;
+        let used_memory_human = format!(
+            "{}.{:02}M",
+            used_memory / 1_000_000,
+            used_memory % 1_000_000 / 10_000
+        );
+        let keyspace = if self.values.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "# Keyspace\r\ndb0:keys={},expires=0,avg_ttl=0\r\n",
+                self.values.len()
+            )
+        };
+        let server = format!(
+            "# Server\r\nredis_version:{}\r\nredis_git_sha1:{:08x}\r\nredis_git_dirty:0\r\nredis_build_id:{:016x}\r\nredis_mode:standalone\r\nos:Linux {} x86_64\r\narch_bits:64\r\nmultiplexing_api:epoll\r\natomicvar_api:c11-builtin\r\ngcc_version:{}\r\nprocess_id:{}\r\nprocess_supervised:no\r\nrun_id:{}\r\ntcp_port:{}\r\nserver_time_usec:{}\r\nuptime_in_seconds:{}\r\nuptime_in_days:{}\r\nhz:10\r\nconfigured_hz:10\r\nlru_clock:{}\r\nexecutable:/usr/bin/redis-server\r\nconfig_file:/etc/redis/redis.conf\r\n",
+            runtime.version,
+            runtime.seed & 0xffff_ffff,
+            runtime.seed,
+            runtime.kernel,
+            runtime.gcc_version(),
+            runtime.process_id,
+            runtime.run_id,
+            runtime.port,
+            unix_now().saturating_mul(1_000_000),
+            uptime,
+            uptime / 86_400,
+            runtime.seed % 16_777_216,
+        );
+        let clients = "# Clients\r\nconnected_clients:1\r\ncluster_connections:0\r\nmaxclients:10000\r\nclient_recent_max_input_buffer:20480\r\nclient_recent_max_output_buffer:0\r\nblocked_clients:0\r\ntracking_clients:0\r\nclients_in_timeout_table:0\r\n";
+        let memory = format!(
+            "# Memory\r\nused_memory:{used_memory}\r\nused_memory_human:{used_memory_human}\r\nused_memory_rss:{}\r\nused_memory_peak:{}\r\nused_memory_peak_human:{used_memory_human}\r\nused_memory_overhead:0\r\nused_memory_dataset:{used_memory}\r\nused_memory_dataset_perc:100.00%\r\nallocator_allocated:{used_memory}\r\nallocator_active:{}\r\nallocator_resident:{}\r\nmaxmemory:0\r\nmaxmemory_human:0B\r\nmaxmemory_policy:noeviction\r\n",
+            used_memory.saturating_add(1_048_576),
+            used_memory.saturating_add(512_000),
+            used_memory.saturating_add(1_048_576),
+            used_memory.saturating_add(1_048_576),
+        );
+        let persistence = "# Persistence\r\nloading:0\r\nrdb_changes_since_last_save:0\r\nrdb_bgsave_in_progress:0\r\nrdb_last_save_time:0\r\nrdb_last_bgsave_status:ok\r\nrdb_last_bgsave_time_sec:-1\r\nrdb_current_bgsave_time_sec:-1\r\nrdb_saves:0\r\naof_enabled:0\r\naof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\naof_last_rewrite_status:ok\r\naof_last_bgrewrite_status:ok\r\n";
+        let stats = "# Stats\r\ntotal_connections_received:1\r\ntotal_commands_processed:1\r\ninstantaneous_ops_per_sec:0\r\ntotal_net_input_bytes:0\r\ntotal_net_output_bytes:0\r\nrejected_connections:0\r\nsync_full:0\r\nsync_partial_ok:0\r\nsync_partial_err:0\r\nexpired_keys:0\r\nevicted_keys:0\r\nkeyspace_hits:0\r\nkeyspace_misses:0\r\n";
+        let replication = format!(
+            "# Replication\r\nrole:master\r\nconnected_slaves:0\r\nmaster_failover_state:no-failover\r\nmaster_replid:{}\r\nmaster_replid2:0000000000000000000000000000000000000000\r\nmaster_repl_offset:0\r\nsecond_repl_offset:-1\r\nrepl_backlog_active:0\r\n",
+            runtime.run_id
+        );
+        let cpu = "# CPU\r\nused_cpu_sys:0.125000\r\nused_cpu_user:0.250000\r\nused_cpu_sys_children:0.000000\r\nused_cpu_user_children:0.000000\r\n";
+        let sections = [
+            ("server", server.as_str()),
+            ("clients", clients),
+            ("memory", memory.as_str()),
+            ("persistence", persistence),
+            ("stats", stats),
+            ("replication", replication.as_str()),
+            ("cpu", cpu),
+            ("keyspace", keyspace.as_str()),
+        ];
+        match section.map(str::to_ascii_lowercase).as_deref() {
+            Some("default") | None => {
+                sections
+                    .iter()
+                    .fold(String::new(), |mut output, (_, text)| {
+                        output.push_str(text);
+                        output
+                    })
+            }
+            Some(name) => sections
+                .iter()
+                .find_map(|(section, contents)| (*section == name).then_some(*contents))
+                .unwrap_or_default()
+                .to_string(),
         }
     }
 }
@@ -239,9 +380,10 @@ fn error(message: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{RedisState, handle_client, parse_command};
+    use super::{RedisRuntime, RedisState, handle_client, parse_command};
     use crate::config::LogFormat;
     use crate::events::EventLogger;
+    use crate::persona::Persona;
     use serde_json::Value;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -277,6 +419,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn info_contains_persona_runtime_and_keyspace_data() {
+        let mut state = RedisState::default();
+        let info = state.execute(&["INFO".into()]);
+        assert!(info.contains("redis_version:7.0.15"));
+        assert!(info.contains("os:Linux 6.8.0-41-generic x86_64"));
+        let run_id = info
+            .split("run_id:")
+            .nth(1)
+            .unwrap()
+            .split("\r\n")
+            .next()
+            .unwrap();
+        assert_eq!(run_id.len(), 40);
+        assert!(run_id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+
+        let server = state.execute(&["INFO".into(), "server".into()]);
+        assert!(server.contains("# Server\r\n"));
+        assert!(server.contains("redis_version:7.0.15"));
+        assert!(!server.contains("# Clients\r\n"));
+
+        state.execute(&["SET".into(), "one".into(), "value".into()]);
+        let keyspace = state.execute(&["INFO".into(), "keyspace".into()]);
+        assert!(keyspace.contains("db0:keys=1,expires=0,avg_ttl=0"));
+    }
+
+    #[test]
+    fn info_uses_distro_redis_versions() {
+        for (version_id, kernel, expected) in [
+            ("22.04", "5.15.0-119-generic", "6.0.16"),
+            ("12", "6.1.0-25-amd64", "7.0.15"),
+        ] {
+            let persona = Persona {
+                os_version_id: version_id.into(),
+                kernel: kernel.into(),
+                ..Persona::default()
+            };
+            let mut state = RedisState::new(RedisRuntime::new(persona.clone(), 16379));
+            let info = state.execute(&["INFO".into(), "server".into()]);
+            assert!(info.contains(&format!("redis_version:{expected}")));
+            assert!(info.contains("tcp_port:16379"));
+            assert!(info.contains(&format!("os:Linux {} x86_64", persona.kernel)));
+        }
+    }
+
     #[tokio::test]
     async fn resp_command_round_trips_and_is_recorded() {
         let log_path = std::env::temp_dir().join(format!("owl-redis-{}.jsonl", std::process::id()));
@@ -293,7 +480,8 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (stream, peer) = listener.accept().await.unwrap();
-            handle_client(stream, peer, events).await.unwrap();
+            let runtime = RedisRuntime::new(Persona::default(), address.port());
+            handle_client(stream, peer, events, &runtime).await.unwrap();
         });
         let mut client = TcpStream::connect(address).await.unwrap();
         client.write_all(b"PING\r\n").await.unwrap();

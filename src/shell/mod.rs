@@ -11,6 +11,7 @@ use crate::persona;
 use crate::shell::download::Download;
 use crate::shell::fs::{Entry, FakeFs};
 use crate::shell::gpu::FakeGpu;
+use ::ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, SHA256, digest};
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
@@ -1360,6 +1361,19 @@ impl Shell {
     }
 
     fn run_command(&mut self, args: &[String], stdin: &str, depth: usize) -> ShellOutput {
+        if let Some(name) = args
+            .first()
+            .and_then(|command| system_command_name(command))
+        {
+            let mut normalized = args.to_vec();
+            normalized[0] = name.to_string();
+            return self.run_command(&normalized, stdin, depth);
+        }
+        if let Some(probe) = fingerprint_probe(args) {
+            self.line_fields
+                .entry("fingerprint_probe")
+                .or_insert_with(|| Value::from(probe));
+        }
         if let Some(output) = self.run_canary_command(args) {
             return output;
         }
@@ -1442,15 +1456,43 @@ impl Shell {
                     }
                 }
             }
+            "md5sum" | "sha1sum" | "sha256sum" => {
+                status = self.checksum_command(command, &args[1..], stdin, &mut output);
+            }
+            "sleep" => match parse_sleep_duration(args.get(1).map(String::as_str)) {
+                Some(delay) if args.len() == 2 => {
+                    self.delay = self.delay.saturating_add(delay).min(Duration::from_secs(300));
+                }
+                _ => {
+                    output.push_str("sleep: missing operand or invalid time interval\n");
+                    status = 1;
+                }
+            },
+            "busybox" => {
+                if args.len() == 1 {
+                    output.push_str(persona::get().busybox_banner());
+                    output.push_str(
+                        "\n\nUsage: busybox [function [arguments]...]\n   or: [function] [arguments]...\n\n",
+                    );
+                } else {
+                    let applet = args[1].rsplit('/').next().unwrap_or(&args[1]);
+                    if is_busybox_applet(applet) {
+                        let mut applet_args = args[1..].to_vec();
+                        applet_args[0] = applet.to_string();
+                        let result = self.run_command(&applet_args, stdin, depth + 1);
+                        output.push_str(&result.text);
+                        status = result.status;
+                    } else {
+                        output.push_str(&format!("{applet}: applet not found\n"));
+                        status = 127;
+                    }
+                }
+            }
             "head" | "tail" | "grep" | "egrep" | "fgrep" | "wc" => {
                 status = self.filter_command(command, &args[1..], stdin, &mut output);
             }
             "echo" => {
-                let mut values = args[1..].to_vec();
-                let newline = !values.iter().any(|arg| arg == "-n");
-                values.retain(|arg| arg != "-n");
-                output.push_str(&values.join(" "));
-                if newline { output.push('\n'); }
+                output.push_str(&echo_output(&args[1..]));
             }
             "ps" => {
                 let extras = self.visible_processes();
@@ -1928,15 +1970,19 @@ impl Shell {
             let path = match name.as_str() {
                 "sh" => Some("/usr/bin/sh"),
                 "bash" => Some("/usr/bin/bash"),
+                "busybox" => Some("/usr/bin/busybox"),
                 "wget" => Some("/usr/bin/wget"),
                 "curl" => Some("/usr/bin/curl"),
                 "python3" => Some("/usr/bin/python3"),
                 "perl" => Some("/usr/bin/perl"),
                 "nvidia-smi" if self.gpu.is_some() => Some("/usr/bin/nvidia-smi"),
                 "nvcc" if self.gpu.is_some() => Some("/usr/local/cuda/bin/nvcc"),
-                "ls" | "cat" | "chmod" | "cp" | "mv" | "tar" | "base64" | "ps" | "top" | "df"
-                | "free" | "ip" | "ifconfig" | "nproc" | "lscpu" | "systemctl" | "crontab"
-                | "grep" | "head" | "tail" | "wc" => Some("/usr/bin/"),
+                "ls" | "cat" | "echo" | "chmod" | "cp" | "mv" | "rm" | "mkdir" | "touch"
+                | "tar" | "base64" | "ps" | "top" | "df" | "free" | "ip" | "ifconfig" | "nproc"
+                | "lscpu" | "arch" | "systemctl" | "crontab" | "grep" | "head" | "tail" | "wc"
+                | "printf" | "env" | "uname" | "hostname" | "id" | "whoami" | "which" | "sed"
+                | "find" | "sleep" | "true" | "false" | "kill" | "pkill" | "killall" | "pgrep"
+                | "md5sum" | "sha1sum" | "sha256sum" | "sudo" | "su" => Some("/usr/bin/"),
                 "ssh" | "scp" | "ping" if self.extras.network.is_some() => Some("/usr/bin/"),
                 "ladder" | "burrow" | "tumbler" if self.extras.games.is_some() => {
                     Some("/usr/games/")
@@ -1959,6 +2005,43 @@ impl Shell {
             }
         }
         output
+    }
+
+    fn checksum_command(
+        &self,
+        command: &str,
+        args: &[String],
+        stdin: &str,
+        output: &mut String,
+    ) -> u32 {
+        let files = args
+            .iter()
+            .filter(|arg| !arg.starts_with('-'))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let files = if files.is_empty() { vec!["-"] } else { files };
+        let mut status = 0;
+        for file in files {
+            let contents = if file == "-" {
+                Some(stdin)
+            } else {
+                self.fs.read(&self.resolve(file))
+            };
+            let Some(contents) = contents else {
+                output.push_str(&format!("{command}: {file}: No such file or directory\n"));
+                status = 1;
+                continue;
+            };
+            let bytes = contents.as_bytes();
+            let checksum = match command {
+                "md5sum" => format!("{:x}", md5::compute(bytes)),
+                "sha1sum" => digest_hex(digest(&SHA1_FOR_LEGACY_USE_ONLY, bytes).as_ref()),
+                "sha256sum" => digest_hex(digest(&SHA256, bytes).as_ref()),
+                _ => String::new(),
+            };
+            output.push_str(&format!("{checksum}  {file}\n"));
+        }
+        status
     }
 
     fn chmod_command(&self, args: &[String], output: &mut String) -> u32 {
@@ -2392,21 +2475,290 @@ fn is_mode(value: &str) -> bool {
         || (value.starts_with(['+', '-']) && value.len() > 1)
 }
 
+fn system_command_name(command: &str) -> Option<&str> {
+    let (directory, name) = command.rsplit_once('/')?;
+    if !matches!(directory, "/bin" | "/usr/bin" | "/sbin" | "/usr/sbin") {
+        return None;
+    }
+    const BINARIES: &[&str] = &[
+        "arch",
+        "base64",
+        "bash",
+        "busybox",
+        "cat",
+        "chmod",
+        "cp",
+        "curl",
+        "df",
+        "echo",
+        "env",
+        "false",
+        "find",
+        "free",
+        "grep",
+        "head",
+        "hostname",
+        "ifconfig",
+        "ip",
+        "kill",
+        "killall",
+        "ls",
+        "lscpu",
+        "md5sum",
+        "md5sum",
+        "mkdir",
+        "mv",
+        "nproc",
+        "perl",
+        "pgrep",
+        "pkill",
+        "printf",
+        "ps",
+        "python3",
+        "rm",
+        "sed",
+        "sha1sum",
+        "sha256sum",
+        "sha1sum",
+        "sha256sum",
+        "sh",
+        "sleep",
+        "su",
+        "sudo",
+        "systemctl",
+        "tail",
+        "tar",
+        "touch",
+        "top",
+        "true",
+        "uname",
+        "wc",
+        "wget",
+        "which",
+    ];
+    BINARIES.contains(&name).then_some(name)
+}
+
+fn is_busybox_applet(applet: &str) -> bool {
+    matches!(
+        applet,
+        "arch"
+            | "cat"
+            | "echo"
+            | "false"
+            | "free"
+            | "grep"
+            | "head"
+            | "hostname"
+            | "ip"
+            | "ls"
+            | "nproc"
+            | "ps"
+            | "printf"
+            | "tail"
+            | "true"
+            | "uname"
+            | "wc"
+    )
+}
+
+fn fingerprint_probe(args: &[String]) -> Option<&'static str> {
+    let command = args.first()?.rsplit('/').next()?;
+    match command {
+        "busybox" => {
+            let applet = args.get(1)?.rsplit('/').next()?;
+            (!is_busybox_applet(applet)).then_some("busybox_unknown_applet")
+        }
+        "cat" => {
+            if args.iter().skip(1).any(|path| {
+                path == "/proc/self/exe"
+                    || path.starts_with("/bin/")
+                    || path.starts_with("/usr/bin/")
+                    || path.starts_with("/sbin/")
+                    || path.starts_with("/usr/sbin/")
+            }) {
+                Some("elf_read")
+            } else if args.iter().any(|path| path == "/proc/1/cgroup") {
+                Some("container_probe")
+            } else {
+                None
+            }
+        }
+        "printf" | "echo"
+            if args
+                .iter()
+                .any(|value| value.contains("\\x") || value.contains("\\0")) =>
+        {
+            Some("escape_probe")
+        }
+        "systemd-detect-virt" | "dmidecode" => Some("container_probe"),
+        _ => None,
+    }
+}
+
+fn parse_sleep_duration(argument: Option<&str>) -> Option<Duration> {
+    let argument = argument?;
+    let (number, multiplier) = match argument.chars().last()? {
+        's' => (&argument[..argument.len() - 1], 1.0),
+        'm' => (&argument[..argument.len() - 1], 60.0),
+        'h' => (&argument[..argument.len() - 1], 3_600.0),
+        'd' => (&argument[..argument.len() - 1], 86_400.0),
+        byte if byte.is_ascii_digit() || byte == '.' => (argument, 1.0),
+        _ => return None,
+    };
+    let seconds = number.parse::<f64>().ok()? * multiplier;
+    if !seconds.is_finite() || seconds < 0.0 {
+        return None;
+    }
+    Duration::try_from_secs_f64(seconds).ok()
+}
+
+fn digest_hex(digest: &[u8]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn echo_output(args: &[String]) -> String {
+    let mut index = 0;
+    let mut escapes = false;
+    let mut newline = true;
+    while let Some(option) = args.get(index) {
+        if option == "--" {
+            index += 1;
+            break;
+        }
+        let Some(flags) = option.strip_prefix('-') else {
+            break;
+        };
+        if flags.is_empty() || !flags.chars().all(|flag| matches!(flag, 'e' | 'E' | 'n')) {
+            break;
+        }
+        for flag in flags.chars() {
+            match flag {
+                'e' => escapes = true,
+                'E' => escapes = false,
+                'n' => newline = false,
+                _ => {}
+            }
+        }
+        index += 1;
+    }
+    let value = args[index..].join(" ");
+    let mut output = if escapes {
+        decode_escapes(&value)
+    } else {
+        value
+    };
+    if newline {
+        output.push('\n');
+    }
+    output
+}
+
+fn decode_escapes(value: &str) -> String {
+    let mut output = String::new();
+    let mut chars = value.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character != '\\' {
+            output.push(character);
+            continue;
+        }
+        let Some(escape) = chars.next() else {
+            output.push('\\');
+            break;
+        };
+        match escape {
+            'a' => output.push('\u{7}'),
+            'b' => output.push('\u{8}'),
+            'e' | 'E' => output.push('\u{1b}'),
+            'f' => output.push('\u{c}'),
+            'n' => output.push('\n'),
+            'r' => output.push('\r'),
+            't' => output.push('\t'),
+            'v' => output.push('\u{b}'),
+            '\\' => output.push('\\'),
+            'x' => {
+                let mut number = 0u32;
+                let mut digits = 0;
+                while digits < 2 {
+                    let Some(digit) = chars.peek().and_then(|next| next.to_digit(16)) else {
+                        break;
+                    };
+                    chars.next();
+                    number = number * 16 + digit;
+                    digits += 1;
+                }
+                if digits == 0 {
+                    output.push_str("\\x");
+                } else if let Some(decoded) = char::from_u32(number) {
+                    output.push(decoded);
+                }
+            }
+            '0' => {
+                let mut number = 0u32;
+                let mut digits = 0;
+                while digits < 3 {
+                    let Some(digit) = chars.peek().and_then(|next| next.to_digit(8)) else {
+                        break;
+                    };
+                    chars.next();
+                    number = number * 8 + digit;
+                    digits += 1;
+                }
+                if let Some(decoded) = char::from_u32(number) {
+                    output.push(decoded);
+                }
+            }
+            '1'..='7' => {
+                let mut number = escape.to_digit(8).unwrap_or_default();
+                let mut digits = 1;
+                while digits < 3 {
+                    let Some(digit) = chars.peek().and_then(|next| next.to_digit(8)) else {
+                        break;
+                    };
+                    chars.next();
+                    number = number * 8 + digit;
+                    digits += 1;
+                }
+                if let Some(decoded) = char::from_u32(number) {
+                    output.push(decoded);
+                }
+            }
+            other => {
+                output.push('\\');
+                output.push(other);
+            }
+        }
+    }
+    output
+}
+
 fn printf_output(args: &[String]) -> String {
     let Some(format) = args.first() else {
         return String::new();
     };
-    let mut output = format
-        .replace("\\n", "\n")
-        .replace("\\t", "\t")
-        .replace("\\r", "\r");
-    for value in args.iter().skip(1) {
-        if let Some(index) = output.find("%s") {
-            output.replace_range(index..index + 2, value);
+    let format = decode_escapes(format);
+    let mut values = args.iter().skip(1);
+    let mut output = String::new();
+    let mut chars = format.chars();
+    while let Some(character) = chars.next() {
+        if character != '%' {
+            output.push(character);
+            continue;
         }
-    }
-    if output.contains("%b") {
-        output = output.replace("%b", "");
+        match chars.next() {
+            Some('%') => output.push('%'),
+            Some('s') => output.push_str(values.next().map_or("", String::as_str)),
+            Some('b') => {
+                if let Some(value) = values.next() {
+                    output.push_str(&decode_escapes(value));
+                }
+            }
+            Some(specifier) => {
+                output.push('%');
+                output.push(specifier);
+            }
+            None => output.push('%'),
+        }
     }
     output
 }
@@ -2463,6 +2815,84 @@ mod tests {
             "saved\n"
         );
         assert_eq!(shell.run_line("echo piped | cat").text, "piped\n");
+    }
+
+    #[test]
+    fn absolute_system_binaries_and_busybox_use_the_fake_shell() {
+        let mut shell = Shell::new_with_web_server("ubuntu", "ubuntu", WebServer::Nginx);
+
+        assert_eq!(shell.run_line("/bin/echo hi").text, "hi\n");
+        assert_eq!(shell.run_line("busybox echo hi").text, "hi\n");
+        let unknown = shell.run_line("/bin/busybox ECCHI");
+        assert_eq!(unknown.status, 127);
+        assert_eq!(unknown.text, "ECCHI: applet not found\n");
+        assert!(
+            shell
+                .run_line("busybox")
+                .text
+                .starts_with("BusyBox v1.36.1")
+        );
+        assert_eq!(shell.run_line("which busybox").text, "/usr/bin/busybox\n");
+
+        for path in ["/bin/echo", "/proc/self/exe"] {
+            let binary = shell.run_line(&format!("cat {path}")).text;
+            let bytes = binary.as_bytes();
+            assert!(bytes.starts_with(b"\x7fELF\x02\x01\x01"), "{path}");
+            assert_eq!(&bytes[18..20], &[0x3e, 0x00], "{path}");
+        }
+    }
+
+    #[test]
+    fn echo_and_printf_decode_hex_and_octal_escapes() {
+        let mut shell = Shell::new_with_web_server("ubuntu", "ubuntu", WebServer::Nginx);
+
+        assert_eq!(shell.run_line("echo -e '\\x41\\x42'").text, "AB\n");
+        assert_eq!(shell.run_line("echo -ne '\\101\\102'").text, "AB");
+        assert_eq!(shell.run_line("printf '\\x41'").text, "A");
+        assert_eq!(shell.run_line("printf '%b' '\\101\\102'").text, "AB");
+    }
+
+    #[test]
+    fn sleep_and_checksum_commands_behave_like_coreutils() {
+        let mut shell = Shell::new_with_web_server("ubuntu", "ubuntu", WebServer::Nginx);
+
+        assert_eq!(shell.run_line("sleep 2").status, 0);
+        assert_eq!(shell.take_delay(), std::time::Duration::from_secs(2));
+        shell.run_line("echo -n abc > /tmp/checksum");
+        assert_eq!(
+            shell.run_line("md5sum /tmp/checksum").text,
+            "900150983cd24fb0d6963f7d28e17f72  /tmp/checksum\n"
+        );
+        assert_eq!(
+            shell.run_line("echo -n abc | sha256sum").text,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  -\n"
+        );
+        let missing = shell.run_line("sha1sum /tmp/no-such-file");
+        assert_eq!(missing.status, 1);
+        assert!(
+            missing
+                .text
+                .contains("sha1sum: /tmp/no-such-file: No such file or directory")
+        );
+    }
+
+    #[test]
+    fn fingerprinting_probes_are_attached_to_shell_events() {
+        let mut shell = Shell::new_with_web_server("ubuntu", "ubuntu", WebServer::Nginx);
+
+        for (command, probe) in [
+            ("/bin/busybox RANDOM", "busybox_unknown_applet"),
+            ("cat /proc/self/exe", "elf_read"),
+            ("printf '\\x41'", "escape_probe"),
+            ("cat /proc/1/cgroup", "container_probe"),
+            ("systemd-detect-virt", "container_probe"),
+            ("dmidecode", "container_probe"),
+        ] {
+            shell.run_line(command);
+            let recorded = shell.take_executed();
+            assert_eq!(recorded.len(), 1, "{command}");
+            assert_eq!(recorded[0].fields["fingerprint_probe"], probe, "{command}");
+        }
     }
 
     #[test]

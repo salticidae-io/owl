@@ -1,0 +1,150 @@
+---
+- name: Validate fwknop keys and settings
+  ansible.builtin.assert:
+    that:
+      - owl_fwknop_key is defined
+      - owl_fwknop_hmac_key is defined
+      - owl_fwknop_key | length >= 40
+      - owl_fwknop_hmac_key | length >= 40
+      - owl_fwknop_key is match('^[A-Za-z0-9+/]+={0,2}$')
+      - owl_fwknop_hmac_key is match('^[A-Za-z0-9+/]+={0,2}$')
+      - (owl_fwknop_protected_port | default(ansible_port | default(22)) | int) >= 1
+      - (owl_fwknop_protected_port | default(ansible_port | default(22)) | int) <= 65535
+      - (owl_fwknop_spa_port | default(62201) | int) >= 1
+      - (owl_fwknop_spa_port | default(62201) | int) <= 65535
+      - (owl_fwknop_fw_access_timeout | default(30) | int) >= 1
+      - (owl_fwknop_fw_access_timeout | default(30) | int) <= 3600
+      - owl_fwknop_interface_effective | length > 0
+      - owl_fwknop_interface_effective is match('^[A-Za-z0-9_.:-]+$')
+      - >-
+        (owl_fwknop_allow_sources | default([]) | select('match', '^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$') | list | length)
+        == (owl_fwknop_allow_sources | default([]) | length)
+    fail_msg: >-
+      fwknop requires valid base64 keys, ports, interface and optional IPv4 allow-list entries.
+  no_log: true
+  vars:
+    owl_fwknop_interface_effective: "{{ owl_fwknop_interface | default(ansible_facts.default_ipv4.interface | default('')) }}"
+
+- name: Install fwknop server
+  ansible.builtin.apt:
+    name: fwknop-server
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+    lock_timeout: 120
+
+- name: Configure fwknop packet capture
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/templates/fwknopd.conf.j2"
+    dest: /etc/fwknop/fwknopd.conf
+    owner: root
+    group: root
+    mode: "0600"
+  notify: Restart fwknopd
+  vars:
+    owl_fwknop_interface_effective: "{{ owl_fwknop_interface | default(ansible_facts.default_ipv4.interface | default('')) }}"
+
+- name: Create the fwknop systemd drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/fwknop-server.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Configure the fwknop daemon PID file for systemd tracking
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/templates/fwknop-server.service.conf.j2"
+    dest: /etc/systemd/system/fwknop-server.service.d/override.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart fwknopd
+
+- name: Configure fwknop access credentials
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/templates/access.conf.j2"
+    dest: /etc/fwknop/access.conf
+    owner: root
+    group: root
+    mode: "0600"
+  notify: Restart fwknopd
+  no_log: true
+
+- name: Validate fwknop configuration before starting the daemon
+  ansible.builtin.command:
+    argv:
+      - fwknopd
+      - --exit-parse-config
+  check_mode: false
+  changed_when: false
+  no_log: true
+
+- name: Enable and start fwknopd
+  ansible.builtin.systemd:
+    name: fwknop-server.service
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Install the administrative SSH firewall guard script
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/templates/owl-ssh-guard.sh.j2"
+    dest: /usr/local/sbin/owl-ssh-guard
+    owner: root
+    group: root
+    mode: "0750"
+  notify: Restart owl SSH guard
+  vars:
+    owl_fwknop_protected_port_effective: "{{ owl_fwknop_protected_port | default(ansible_port | default(22)) }}"
+
+- name: Install the administrative SSH firewall guard unit
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/templates/owl-ssh-guard.service.j2"
+    dest: /etc/systemd/system/owl-ssh-guard.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart owl SSH guard
+
+- name: Enable and start the administrative SSH firewall guard
+  ansible.builtin.systemd:
+    name: owl-ssh-guard.service
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: owl_fwknop_close_port | default(true) | bool
+
+- name: Stop and disable the administrative SSH firewall guard when requested
+  ansible.builtin.systemd:
+    name: owl-ssh-guard.service
+    enabled: false
+    state: stopped
+    daemon_reload: true
+  when: not (owl_fwknop_close_port | default(true) | bool)
+
+- name: Apply pending fwknop and firewall-guard restarts
+  ansible.builtin.meta: flush_handlers
+
+- name: Verify fwknopd is active
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - is-active
+      - fwknop-server.service
+  check_mode: false
+  register: owl_fwknop_service_state
+  changed_when: false
+  failed_when: owl_fwknop_service_state.stdout | trim != 'active'
+
+- name: Verify the administrative SSH firewall guard is active
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - is-active
+      - owl-ssh-guard.service
+  check_mode: false
+  register: owl_fwknop_guard_state
+  changed_when: false
+  failed_when: owl_fwknop_guard_state.stdout | trim != 'active'
+  when: owl_fwknop_close_port | default(true) | bool

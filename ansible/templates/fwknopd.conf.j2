@@ -1,0 +1,8 @@
+# fwknopd configuration managed by Ansible.
+# Ubuntu's fwknopd is built without libpcap, so SPA packets are received by
+# fwknopd's own UDP server instead of packet capture.
+PCAP_INTF {{ owl_fwknop_interface_effective }};
+ENABLE_UDP_SERVER Y;
+UDPSERV_PORT {{ owl_fwknop_spa_port | default(62201) }};
+ENABLE_IPT_FORWARDING N;
+ENABLE_IPT_OUTPUT N;

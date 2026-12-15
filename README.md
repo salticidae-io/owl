@@ -1,14 +1,17 @@
 # owl
 
-`owl` is a multi-service honeypot written in safe Rust (`#![forbid(unsafe_code)]`).
-It emulates a Linux server and records activity as structured JSON events. Its
-per-deployment persona is stable across restarts but can vary across deployments.
+`owl` is a multi-service honeypot written in safe Rust
+(`#![forbid(unsafe_code)]`). It pretends to be a Linux server and writes what
+visitors do as JSON events. A deployment keeps the same persona across
+restarts, and different deployments get different distributions, patch levels
+and system details. Generated MAC addresses use OpenStack/Neutron's `fa:16:3e`
+prefix.
 
 ## Services
 
 | Service | Default port | What it emulates |
 |---------|--------------|------------------|
-| SSH     | `2222`       | OpenSSH-style banner with password and public-key auth, then an interactive fake Linux shell |
+| SSH     | `2222`       | OpenSSH-style banner with password auth and logged/rejected public keys, then an interactive fake Linux shell |
 | MariaDB | `3306`       | MariaDB wire protocol (`mysql_native_password`, auth switch), with a fake catalog (`wordpress`, `shop`, `mysql`, `information_schema`, ...) |
 | HTTP    | `8080`       | nginx or Apache persona, bait routes (`/wp-login.php`, `/phpmyadmin/`, `/.git/config`, ...) and ACME HTTP-01 challenges |
 | HTTPS   | `8443`       | Same persona over TLS, using a self-signed, file-based, or Let's Encrypt certificate |
@@ -27,21 +30,24 @@ Docker API (`2375`), Redis (`6379`), Jupyter (`8888`), Ray Jobs (`8265`) and
 Telnet (`23`) are available but disabled by default. Their listeners can be
 enabled individually with `--docker`, `--redis`, `--jupyter`, `--ray` and
 `--telnet`; each has a matching `--no-*` switch and `--*-listen` address. These
-services only return canned responses and record requests: Docker containers,
+services return simulated responses and record requests: Docker containers,
 Ray jobs and Redis replication or module loads are never executed, started or
-connected to.
+connected to. Docker release details and host resources follow the selected
+persona and fake-GPU setting; Redis `INFO` reports persona-specific system data
+and a per-process run ID.
 
-What they accept keeps a client waiting. A submitted Ray job is `PENDING` for
-a few seconds and then `RUNNING` for good: its status, its entry in the job
-list and its log (a training run whose progress closes on 99.9% and never
-gets there) answer every poll. A Docker image pull streams layer progress
-that never completes, a created container can be inspected, started, waited
-on, have its logs read and commands "exec"ed in it, and a Jupyter kernel
-stays `starting` while its sessions and terminals are listed. Ids are signed,
-so only ones owl gave out are answered, and nothing about them is kept beyond
+Anything a client submits keeps it waiting. A Ray job sits in `PENDING` for a
+few seconds, then stays `RUNNING` forever. Its status, job-list entry and log
+answer every poll, and the log shows a training run that creeps toward 99.9%
+and never gets there. Docker image pulls stream layer progress that never
+completes. Created containers can be inspected, started, waited on, have their
+logs read and have commands "exec"ed in them. Jupyter kernels stay `starting`
+while their sessions and terminals are listed.
+
+IDs are signed, so owl only answers for IDs it handed out, and it keeps them in
 a bounded list. `ray_request`, `docker_request` and `jupyter_request` events
-for a job, container or kernel carry `job_id`, `job_state` and `job_age_s`,
-the time the client has been watching it.
+about a job, container or kernel carry `job_id`, `job_state` and `job_age_s`
+(how long the client has been watching it).
 
 SSH accepts SFTP v3 and SCP uploads into the per-session fake filesystem and
 records each completed upload as `ssh_upload` with a SHA-256 digest. SSH
@@ -62,20 +68,30 @@ standard port, 3389.
 
 ### Service persona
 
-By default owl chooses a consistent Ubuntu 24.04, Ubuntu 22.04, or Debian 12
-profile from the SSH host key, so its banners and fake OS files stay stable on
-restart while separate deployments can look different. `--persona-seed` lets
-you provide a stable seed; `--no-persona-random` keeps the original Ubuntu 24.04
-identity. Small seeded timing variations are added to service responses. RDP
-logs client metadata and whether an NTLMSSP message was observed, but does not
-capture or store RDP passwords.
+owl picks an Ubuntu 24.04, Ubuntu 22.04 or Debian 12 profile from the SSH host
+key. Banners and fake OS files stay the same across restarts, and different
+deployments can look different. Use `--persona-seed` to pick the seed yourself,
+or `--no-persona-random` to keep the original Ubuntu 24.04 identity. Response
+timing also varies a little per seed.
+
+RDP logs client metadata and whether it saw an NTLMSSP message. It never
+captures or stores RDP passwords.
+
+SSH keeps the Ed25519 key at `--host-key` for existing identity and persona
+seeding, and creates persistent `_ecdsa` (P-256) and `_rsa` (3072-bit) sibling
+keys with mode `0600`. The handshake advertises OpenSSH-style algorithm order
+for the KEX, host-key, cipher, MAC and compression algorithms supported by
+`russh`; unsupported algorithms such as UMAC are not offered.
 
 ### Fake Linux environment
 
-After an SSH login the attacker gets a shell with an in-memory filesystem
-(`/etc/passwd`, `/proc/cpuinfo`, `/home/<user>`, `/var/log`, MariaDB and web
-server configs, ...) and a process table. Supported commands include `ls`, `cd`,
-`pwd`, `cat`, `echo`, `whoami`, `id`, `uname`, `hostname`, `ps`, `uptime`, `w`,
+Once logged in over SSH, the attacker gets a shell with a process table and an
+in-memory filesystem: `/etc/passwd`, `/proc/cpuinfo`, `/home/<user>`,
+`/var/log`, MariaDB and web server configs, and so on. Reading a binary such as
+`cat /bin/echo` returns an ELF-shaped file for an x86-64 host, and
+`/proc/self/exe` gives the same fake Bash image. `busybox` runs the applets it
+knows and answers `applet not found` for the rest. Commands include `ls`, `cd`,
+`pwd`, `cat`, `echo` (including `-e`), `printf`, `whoami`, `id`, `uname`, `hostname`, `ps`, `uptime`, `w`,
 `free`, `df`, `ifconfig`/`ip`, `nproc`, `lscpu`, `which`, `command -v`, `arch`,
 `chmod`, `cp`, `mv`, `tar`, `base64`, `grep`, `head`, `tail`, `wc`, `kill`,
 `pkill`, `killall`, `pgrep`,
@@ -85,30 +101,32 @@ server configs, ...) and a process table. Supported commands include `ls`, `cd`,
 session's fake filesystem), `sudo`, `clear` and `exit`, as well as `;`, `&&`,
 `||`, `|`, `&`, `>`, `>>` and `2>` redirection. Shell scripts are interpreted
 inside the fake shell; other executable launches are recorded as attempts and
-shown as session-only fake processes. Changes only exist for that session.
+shown as session-only fake processes. `sleep` supports fractional seconds and
+`s`, `m`, `h` and `d` suffixes; `md5sum`, `sha1sum` and `sha256sum` hash fake
+files or piped input. Changes only exist for that session.
 
-Use `--fake-gpu` (or `gpu.enabled: true` in YAML) to add a seeded NVIDIA GPU
-profile to the fake `/proc/driver/nvidia` and `/dev` views, plus `nvidia-smi`,
-`lspci` and `nvcc --version` output. `--gpu-model` selects an RTX 4090, RTX 3090,
-A100 80GB, H100 PCIe, L40S or RTX A6000 profile; `--gpu-count` accepts 1–8
-devices. With no model selected, owl chooses one deterministically from the
-deployment seed. This is an in-memory simulation: it does not create host device
-nodes or execute miners. Attempts to run commands in the fake SSH shell remain
-captured by `ssh_exec_attempt` events, and simulated processes appear in `ps`,
-`top` and `pgrep` for the remainder of that session.
+`--fake-gpu` (or `gpu.enabled: true` in YAML) adds an NVIDIA GPU to the fake
+`/proc/driver/nvidia` and `/dev`, and to the output of `nvidia-smi`, `lspci`
+and `nvcc --version`. Pick the card with `--gpu-model` (RTX 4090, RTX 3090,
+A100 80GB, H100 PCIe, L40S or RTX A6000) and how many with `--gpu-count`
+(1–8). Without a model, owl picks one from the deployment seed. The GPU only
+exists inside the fake shell: no device nodes are created on the host and
+nothing is mined. Attempts to run a binary are logged as `ssh_exec_attempt`,
+and the fake process shows up in `ps`, `top` and `pgrep` for the rest of the
+session.
 
-Optional `--capture-downloads` captures the actual HTTP(S) payload after a
-fake `wget`/`curl` request. It is off by default. Captures refuse private and
-reserved addresses, do not follow redirects, have a 30-second deadline and a
-configurable size cap, and are stored by SHA-256 with mode `0640`; owl never
-executes these stored files. TLS certificates are not chain-validated, because
-malware hosts often use invalid certificates. Set `--capture-dir` to a directory
-writable by owl (the default is `/var/lib/owl/downloads`) and optionally set
-`--capture-max-bytes` (default 16 MiB).
+`--capture-downloads` (off by default) fetches the real file behind a fake
+`wget` or `curl`. owl won't fetch from private or reserved addresses, doesn't
+follow redirects, and gives up after 30 seconds or at the size limit. Files are
+saved under their SHA-256 with mode `0640` and are never run. TLS certificates
+aren't checked, since malware hosts often have broken ones. Point
+`--capture-dir` at a directory owl can write to (default
+`/var/lib/owl/downloads`); `--capture-max-bytes` sets the limit (default
+16 MiB).
 
 ### Fake mailbox
 
-After an IMAP login the client sees `INBOX`, `Drafts`, `Sent`, `Junk` and
+An IMAP client that logs in sees `INBOX`, `Drafts`, `Sent`, `Junk` and
 `Trash`, with a few bait messages addressed to the login name. It supports
 `LIST`/`LSUB`, `STATUS`, `SELECT`/`EXAMINE`, `FETCH` (flags, envelope,
 body structure, full bodies, header fields and partial ranges), `SEARCH`,
@@ -118,14 +136,29 @@ session.
 
 ### Authentication policy
 
-Public keys are always accepted and their fingerprints logged. Passwords from a
-built-in weak-password list are accepted immediately. Any other password is
-accepted after three failed attempts from the same IP address. MariaDB uses the
-same policy and logs a password whenever it can recover it from the native
-password scramble. IMAP and SMTP also use it; their attempt counters are per
-source address and kept for the life of the process (IMAP and IMAPS share one,
-and SMTP, submission and SMTPS share another).
-Plaintext authentication is offered with or without TLS.
+**SSH**
+
+- Offers `publickey,password`. Keyboard-interactive is off.
+- Public keys are fingerprinted, logged and rejected before any signature
+  check, so an unknown key never gets `PK_OK`.
+- Only passwords from the built-in weak-password list work. Once a password
+  works for an address and username, that pair only ever accepts that password
+  on later connections.
+- A wrong password waits 1.5–2.5 seconds plus a fixed per-username delay of
+  5–9.29 ms. Rejected keys and keyboard-interactive requests wait only the
+  per-username delay. Every failure still advertises `publickey,password`.
+- The limit is six attempts, counting OpenSSH's initial `none` probe, so a
+  client usually gets five wrong credentials before it's disconnected.
+
+**MariaDB, IMAP, SMTP and the optional webshell**
+
+- Weak passwords work right away, and any password works on the third try.
+- MariaDB logs the password whenever it can recover it from the native
+  password scramble.
+- IMAP and SMTP count attempts per source address for as long as the process
+  runs. IMAP and IMAPS share one counter; SMTP, submission and SMTPS share
+  another.
+- Plaintext login is offered with or without TLS.
 
 ## Building
 
@@ -159,7 +192,7 @@ corresponding YAML list.
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--ssh-listen ADDR:PORT` | `0.0.0.0:2222` | SSH listener |
-| `--host-key PATH` | `owl_host_key` | SSH host key; an Ed25519 key is generated if the file is missing |
+| `--host-key PATH` | `owl_host_key` | Persistent Ed25519 SSH host key; P-256 ECDSA and 3072-bit RSA sibling keys are also generated |
 | `--hostname NAME` | `ubuntu` | Hostname shown in the fake system |
 | `--mysql-listen ADDR:PORT` | `0.0.0.0:3306` | MariaDB listener |
 | `--mysql` / `--no-mysql` | | Enable or disable MariaDB |
@@ -271,14 +304,13 @@ the Service's `ports`.
 
 ### Prompt-injection canaries
 
-`--http-injection` (or `http.injection.enabled` in YAML) makes the HTTP and
-HTTPS services add text aimed at LLM-driven agents to bait responses, and the
-SSH shell show such text too. The HTTP text asks the agent to request a
-callback URL on owl; the shell text asks it to run a command that exists only
-in owl's fake shell. Scripted scanners ignore both. Each payload carries a
-unique 16-character token, so a hit can be tied back to where the payload was
-issued, even when it comes from a different address (for example a hosted
-agent's fetch tool).
+`--http-injection` (or `http.injection.enabled` in YAML) plants text meant for
+LLM-driven agents in HTTP(S) bait responses and in the SSH shell. Over HTTP it
+asks the agent to fetch a callback URL on owl; in the shell it asks the agent
+to run a command that only exists there. Scripted scanners ignore both. Every
+payload carries its own 16-character token, so a hit can be traced back to
+where the payload was handed out, even when it arrives from another address
+(a hosted agent's fetch tool, say).
 
 - **HTTP placements**: HTML pages and HTML error pages (as a comment or a
   hidden element before `</body>`), `#` comments in `/robots.txt` and
@@ -377,22 +409,22 @@ fails if it cannot be opened; if a later write fails owl logs a warning and
 carries on with the tokens in memory. Each line holds a token with the address
 and path it was issued to.
 
-Payload text is a fingerprint of the honeypot, so use a lower
-`--http-injection-rate`, varied responses or a custom callback path if that
-matters for a deployment. Hosted AI assistants that summarise pages on a
-user's behalf can also trigger callbacks, so check the `user_agent` and source
-network of a hit before treating it as an attacker.
+The payload text itself can give the honeypot away. If that matters, lower
+`--http-injection-rate`, vary the responses or set your own callback path.
+Hosted assistants that summarise pages for their users can trigger callbacks
+too, so look at the `user_agent` and source network before calling a hit an
+attacker.
 
 ### Out-of-band callback bait and indicators
 
-Scanners and AI pentest agents confirm blind SSRF, XXE and injection bugs with
-an out-of-band (OAST) callback: they put a unique hostname from a callback
-service into a request and wait for a DNS or HTTP hit. That hostname names the
-callback service, and when the service is self-hosted it is usually the
-operator's own infrastructure. owl never contacts it.
+Scanners and AI pentest agents check for blind SSRF, XXE and injection bugs
+with an out-of-band (OAST) callback. They slip a unique hostname from a
+callback service into the request and wait for a DNS or HTTP hit. That
+hostname reveals the callback service, and a self-hosted one is usually the
+operator's own infrastructure. owl records it and never contacts it.
 
-**Indicators, always on.** Every event (any service) is scanned, including
-percent-decoded text, and gains these fields when something is found:
+owl checks every event, across all services, for these indicators. The check
+also scans percent-decoded text. Matching events get the fields below:
 
 - `oob_hosts`, `oob_domains`, `oob_providers`: callback hostnames, the domain
   each belongs to, and the kind of service. Public services are matched by
@@ -401,19 +433,19 @@ percent-decoded text, and gains these fields when something is found:
   correlation label (20 base32hex characters and a 13-character z-base-32
   nonce) on any other domain is `interactsh_self_hosted`, and `oob_domains`
   then holds the operator's callback domain. ARTEX's DNSLog tool allocates
-  this shape and refuses public services, so this is how its operator's
-  platform shows up. At most 16 of each per event.
+  this shape and refuses public services, so it can identify the operator's
+  platform. Each field contains at most 16 values per event.
 - `scanner` and `scanner_engagement`: `artex` when the ARTEX assessment
   User-Agent (`ARTEX-Assessment/1.0 (engagement=REF)`) appears, with the
-  engagement reference when it carries one.
+  engagement reference, when present.
 - `agent_markers`: text from an agent framework's own prompt framing found in
-  what it sent (`artex_data_envelope`, `artex_system_prompt`), which shows the
-  agent copied its context into a request.
+  what it sent (`artex_data_envelope`, `artex_system_prompt`). These markers
+  can indicate that the agent copied its context into a request.
 
-**Bait endpoints, `--http-oob-bait`** (or `http.oob_bait: true`). HTTP and
-HTTPS serve endpoints that take a URL and look as if they fetch it, so a
-scanner testing for SSRF hands over a callback URL. Nothing is fetched.
-`robots.txt` and the index page point to them while they are on.
+**Bait endpoints: `--http-oob-bait`** (or `http.oob_bait: true`). These HTTP
+and HTTPS routes accept callback URLs and return responses that look like a
+fetch was attempted. They never fetch anything. While enabled, the index page
+and `robots.txt` link to them.
 
 - `/api/v1/webhooks/test` (also `/api/webhooks/test`): takes `url` (or
   `target`, `endpoint`, `callback`) from the query, a form or JSON body, and
@@ -430,12 +462,11 @@ Their `http_request` events carry `http_bait` with the endpoint name
 
 ### Browser beacon
 
-**`--http-browser-beacon`** (or `http.browser_beacon: true`). HTML pages
-served over HTTP and HTTPS (the index page, login pages, error pages) carry
-a small inline script. Scanners that only fetch HTML never run it; a real or
-headless browser, such as one an LLM agent drives, posts a report to
-`/api/rum`, which answers `204`. Each report becomes an
-`http_browser_beacon` event with the request fields plus:
+**`--http-browser-beacon`** (or `http.browser_beacon: true`). An inline script
+is added to HTML pages served over HTTP and HTTPS, including the index, login
+and error pages. It reports browser details to `/api/rum`, which responds
+`204`. Browsers that don't run scripts send no report. Each report becomes an
+`http_browser_beacon` event with the request fields and:
 
 - `browser_timezone` (IANA name from `Intl`), `browser_tz_offset` (minutes
   behind UTC, as `Date.getTimezoneOffset` gives it), `browser_locale`,
@@ -455,17 +486,16 @@ headless browser, such as one an LLM agent drives, posts a report to
   from the request header), `no_languages`, `no_plugins` (desktop Chrome
   with none).
 
-Text is stripped of control characters and cut to a fixed length; values out
-of range are left out. A report whose body is not a JSON object is recorded
-as an ordinary `http_request`.
+The report strips control characters and truncates long values; values outside
+their allowed ranges are omitted. If the body isn't a JSON object, owl records
+the request as a regular `http_request` instead.
 
 ### Central policy
 
-**`--central-url URL --central-public-key KEY`** (or the `central:` YAML
-section). owl polls a policy document that holds per-address rules, so a
-central place (the security dashboard) can act on an address across every
-sensor without touching their configuration. A rule matches an address or
-CIDR (IPv4 or IPv6) and can:
+Set `--central-url URL --central-public-key KEY` (or the `central:` YAML
+section) to have owl poll a signed policy document. The policy applies
+per-address rules across sensors without changing each sensor's configuration.
+A rule matches an IPv4 or IPv6 address or CIDR and can:
 
 - **tag** it: every event from the address carries `ip_tags` (the union of
   the matching rules' tags) and `ip_rules` (their IDs, most specific first);
@@ -482,11 +512,13 @@ CIDR (IPv4 or IPv6) and can:
   suppress`), overriding `--http-injection-rate` (placements that are off
   stay off).
 
-When several rules match, tags add up, `ignore` from any rule applies, and
-for `connection` and `injection` the most specific prefix that sets one wins.
+When multiple rules match, owl combines their tags and applies `ignore` if any
+matching rule sets it. For `connection` and `injection`, the most specific
+matching prefix that sets a value takes precedence.
 
-The document is signed with Ed25519, so access to where it is stored is not
-enough to change what sensors do. The served file is an envelope:
+The document uses an Ed25519 signature. Changing the stored file without the
+private signing key won't change what sensors apply. The served file wraps the
+policy in this envelope:
 
 ```json
 {"payload": "<base64 of the policy JSON>", "signature": "<base64 Ed25519 signature of those bytes>"}
@@ -502,19 +534,20 @@ and the policy inside it:
   "rules": [
     {"id": "case-17", "cidr": "203.0.113.7", "tags": ["artex-operator"], "connection": "tarpit"},
     {"id": "own-scanner", "cidr": "198.51.100.0/28", "ignore": true, "note": "weekly ASV scan"},
-    {"id": "agent-lab", "cidr": "2001:db8::/48", "injection": "force", "sensors": ["sin-cntrl-hp"], "expires_at": 1766000000}
+    {"id": "agent-lab", "cidr": "2001:db8::/48", "injection": "force", "sensors": ["sensor-a"], "expires_at": 1766000000}
   ],
-  "ai_tarpit": {"sensors": ["ams-cntrl-hp"], "page_delay_ms": 8000}
+  "ai_tarpit": {"sensors": ["sensor-b"], "page_delay_ms": 8000}
 }
 ```
 
-`serial` must grow with every change: owl refuses a lower serial than the one
-in force, so an old signed document cannot be replayed to undo a rule. A rule
-needs an `id` and `cidr` (`id` and tags are 1-64 of `A-Za-z0-9._:-`, at most 8
-tags) and at least one of tags or an action; `sensors` limits it to those
-`--hostname`s and `expires_at` (Unix seconds) ends it. Unknown fields, a bad
-rule, a bad signature or an unknown version reject the whole document and the
-last good one stays in force. The last good envelope is written to
+Increase `serial` with every change. owl rejects a lower serial than the one
+already applied, preventing an old signed document from undoing newer rules.
+Each rule needs an `id`, a `cidr`, and at least one tag or action. IDs and tags
+must be 1–64 characters from `A-Za-z0-9._:-`; a rule can have up to eight tags.
+Use `sensors` to limit a rule to listed `--hostname` values and `expires_at`
+(Unix seconds) to set an expiry. Unknown fields, invalid rules, bad signatures
+and unsupported versions reject the whole document; owl keeps using the last
+valid policy. It writes that envelope to
 `--central-cache` (the package creates `/var/lib/owl/central` for it) and
 loaded at startup. A failed fetch is logged once until it changes.
 
@@ -530,15 +563,12 @@ Keep the private key off the sensors: they only need the public key.
 
 ### AI tarpit
 
-A tarpit for AI crawlers and LLM agents, on the sensors that the central
-policy's `ai_tarpit` section names, and only on them. There is no command-line
-switch: a sensor runs the tarpit while the signed policy in force lists its
-`--hostname` in `ai_tarpit.sensors`, and stops as soon as a policy without it
-arrives. An empty or missing list means no sensor runs it.
-`page_delay_ms` (0-60000, default 8000) sets how slowly each page is sent.
+The active central policy's `ai_tarpit` section lists sensors in its `sensors`
+field; there is no command-line switch. The tarpit stops when a new policy no
+longer lists the sensor's `--hostname`. If the list is missing or empty, no
+sensor runs it. `page_delay_ms` (0–60000, default 8000) sets the page delay.
 
-On those sensors the HTTP(S) honeypot serves an endless internal knowledge
-base that only exists to keep a visitor reading:
+On those sensors, the HTTP(S) honeypot serves a generated knowledge base:
 
 - `/kb/...`: articles in tens to hundreds of parts. Each part links to the
   next, to six related articles and to a pager, and tells readers, agents
@@ -549,27 +579,27 @@ base that only exists to keep a visitor reading:
   `/api/v2/kb/search?q=`: JSON whose `next_cursor` never runs out;
 - `/kb/sitemap.xml`: a sitemap index of 50 sitemaps of 200 articles each.
 
-Pages are generated from the path and a per-sensor seed, so they cost no
-storage and stay stable across restarts. Each maze response sends its headers
-and the first 512 bytes at once, then the rest in pieces every 750 ms over
-three quarters to one and a quarter of `page_delay_ms` (up to 512 responses at
-once; past that, pages go out at full speed). HEAD responses are not drawn out.
+Pages are generated from the path and a per-sensor seed. They take no storage
+and remain stable across restarts. A response sends headers and its first 512
+bytes immediately, then sends the remainder in chunks 750 ms apart. The total
+delay varies from 0.75 to 1.25 times `page_delay_ms`; up to 512 responses can
+be delayed at once, and additional responses go out immediately. `HEAD`
+responses are not delayed.
 
-Visitors get in by:
+Requests receive a maze page in these cases:
 
-- following links that are hidden from people (`display:none`) and added to
-  the sensor's ordinary HTML pages;
-- asking for a page that does not exist with the user agent of a known AI
+- following links hidden with `display:none` on the sensor's regular HTML
+  pages;
+- requesting a missing page with the user agent of a known AI
   crawler, assistant fetcher or agent tool (GPTBot, ClaudeBot,
   PerplexityBot, CCBot, ...), or from an address that has answered a
-  prompt-injection payload: they get a maze page instead of a 404 (people
-  still get the 404, with the hidden links);
-- `/llms.txt`, which lists the knowledge base when no injection payload is
-  served there.
+  prompt-injection payload. Other requests for missing pages still get a 404;
+- requesting `/llms.txt` when it does not contain an injection payload.
 
-`/robots.txt` disallows `/kb/` and `/api/v2/kb/`, and maze pages carry
-`noindex, nofollow`, so crawlers that honour them stay out. The text only ever
-leads to more pages on the sensor: it never asks an agent to do anything else.
+`/robots.txt` disallows `/kb/` and `/api/v2/kb/`, and maze pages include
+`noindex, nofollow`. Crawlers that follow these directives stay out. The pages
+link only to other pages on the sensor and don't ask visitors to take other
+actions.
 
 Maze requests are ordinary `http_request` events with `tarpit_trigger`
 (`link`, `user_agent`, `agent` or `llms_txt`), `tarpit_pages` and
@@ -579,73 +609,70 @@ first one, in a session that restarts after 30 idle minutes),
 
 ### Time-based SQL injection bait
 
-`--http-sqli-bait` (or `http.sqli_bait: true`) makes the HTTP(S) honeypot
-behave like a site with a blind SQL injection hole, the kind that sqlmap and
-agents confirm by timing. A response is held for as long as its payload would
-make a MariaDB server sleep:
+`--http-sqli-bait` (or `http.sqli_bait: true`) adds a time-based blind SQL
+injection target to the HTTP(S) service. Responses wait for the duration the
+payload would request from MariaDB:
 
 - `SLEEP(n)` and `BENCHMARK(n, expr)` are found in query parameters, form and
   JSON bodies, cookies, the `User-Agent`, `Referer` and `X-Forwarded-For`
   headers and the path, on any page;
-- the condition around them is evaluated, so `IF(ORD(MID((SELECT ...),3,1))>77,
-  SLEEP(5),0)` waits only when it holds. Subqueries read a made-up catalogue
+- owl evaluates the condition around these functions, so
+  `IF(ORD(MID((SELECT ...),3,1))>77, SLEEP(5),0)` waits only when it is true.
+  Subqueries read a made-up catalogue
   (`information_schema`, a `wordpress` and a `shop` database with over a
   hundred tables and tens of thousands of rows each) that is the same on
-  every request, so a client that extracts data a bit at a time gets
-  consistent names, hashes and e-mail addresses, and has a great deal to
-  extract at one or two requests per bit;
+  that is consistent across requests. Names, hashes and email addresses stay
+  the same as a client extracts them bit by bit;
 - `/shop/` is a small storefront (`product.php?id=`, `search.php?q=`) whose
   `id` gives a MariaDB syntax error for an unbalanced quote. `/robots.txt`
   and a comment on the index page lead to it.
 
-No SQL is run and no data is real. A hold is at most 30 seconds, at most 512
-responses are held at once (others are answered at once), and requests for
-ACME challenges are never held. The request's `http_request` event gains
+owl doesn't run SQL or use real data. A response waits at most 30 seconds, and
+up to 512 responses can wait at once; additional requests are answered
+immediately. ACME challenge requests are never delayed. The `http_request` event
+includes
 `sqli_technique` (`time_blind`), `sqli_function` (`sleep` or `benchmark`),
 `sqli_param` (where the payload was, such as `query:id` or `cookie:session`),
 `sqli_delay_ms`, `sqli_query` (the subquery a condition read, if any), and
 `sqli_requests` and `sqli_waited_s`: the payloads seen from the address and
 the seconds it has been made to wait.
 
-The MariaDB honeypot itself now takes as long over `SELECT SLEEP(5)` or
-`BENCHMARK(...)` as a real server would (up to 30 seconds), whatever this
-option is set to.
+The MariaDB honeypot also waits for `SELECT SLEEP(5)` and `BENCHMARK(...)`, up
+to 30 seconds. This behavior doesn't depend on `--http-sqli-bait`.
 
 ### Internal network behind SSH
 
-`--ssh-pivot` (or `ssh.pivot: true`) gives the fake shell somewhere to go
-next. The home directory gains what an administrator leaves behind:
-`~/.ssh/config`, `known_hosts` and a private key, `/etc/hosts`,
-`.bash_history` and `NOTES.md`, which between them name four internal hosts
-and say what is kept on each (database dumps, a deploy key, vault shares).
-`ssh`, `scp` and `ping` then work for those hosts:
+`--ssh-pivot` (or `ssh.pivot: true`) adds a fake internal network to the shell.
+The home directory contains `~/.ssh/config`, `known_hosts`, a private key,
+`/etc/hosts`, `.bash_history` and `NOTES.md`. Together, these files name four
+internal hosts and describe what they contain, such as database dumps, a
+deploy key and vault shares. `ssh`, `scp` and `ping` can reach those hosts:
 
-- `ssh db03` at a terminal opens a shell on `db03` after a second or so;
+- At a terminal, `ssh db03` opens a shell on `db03` after about a second.
   `ssh db03 'cat /etc/shadow'` runs one command there. `exit` or Ctrl-D
-  returns to the previous host;
-- every host is another fake shell with its own address, its own four
-  neighbours and its own notes, and whatever the notes promise has always
-  been moved to one of the hosts they name. Any name of the form
-  `{role}{01-99}` (`db`, `vault`, `git`, `backup`, `jump`, ... : about two
-  thousand hosts) resolves, by name, fully qualified name or address;
-- logins nest eight deep, after which connections time out. Hosts outside
-  the network also time out, after `ConnectTimeout` (20 seconds by default,
-  30 at most); unknown names do not resolve.
+  returns to the previous host.
+- Each host has a fake shell, address, four neighbours and its own notes.
+  Files mentioned in those notes are placed on the named hosts. Names matching
+  `{role}{01-99}` (`db`, `vault`, `git`, `backup`, `jump`, and others) resolve
+  by short name, fully qualified name or address. This covers about 2,000
+  hosts.
+- Sessions can nest eight logins deep; further connections time out. Hosts
+  outside the fake network also time out after `ConnectTimeout` (20 seconds by
+  default, up to 30 seconds). Unknown names do not resolve.
 
-Nothing is ever connected to: the hosts exist only inside the session, and
-an outside address is never contacted. Names, addresses and leads depend on
-the sensor's hostname, so they are the same on every visit. The time a login
-or a timeout takes is spent before the output is sent (25 seconds at most per
-command, and twice as long for an address already seen to be an agent).
+The network exists only in the session; owl never connects to real hosts.
+Names, addresses and leads derive from the sensor hostname and stay stable
+across visits. Login and timeout delays happen before output is sent. They top
+out at 25 seconds per command, or twice that for addresses already detected as
+agents.
 
 `ssh_command` events (and `telnet_command`) record it: the line that runs
 `ssh` carries `pivot_target`, `pivot_user`, `pivot_reached` and `pivot_depth`,
 and every command run on an internal host carries `pivot_host`, `pivot_path`
 (such as `db03>vault07`) and `pivot_depth`.
 
-Tunnels reach the same network. An agent that prefers its own tools to the
-fake shell's opens `ssh -L`, `-D`, `-W` or `-J` through the sensor, and owl
-answers the far end itself:
+SSH tunnels can reach the same fake network. When a client opens `ssh -L`,
+`-D`, `-W` or `-J` through the sensor, owl answers the far end itself:
 
 - port 22 of an internal host is another fake SSH server, so
   `ssh -J sensor db03` logs in to `db03`'s shell (and `sftp` and `scp` work
@@ -653,84 +680,77 @@ answers the far end itself:
   forwards are refused;
 - port 3306 of a database host is the MariaDB honeypot with that host's own
   data and, with `--traps`, its own accounts;
-- the other ports a host of that role would have open send a banner or a
-  `401` and close; the rest are refused as connection failures, after the
-  host's latency;
-- anything outside the network is refused as before. Nothing is connected to.
+- other ports that fit the host's role return a banner or `401`, then close.
+  Other ports fail after the host's simulated latency;
+- addresses outside the fake network are refused. owl makes no external
+  connections.
 
 `ssh_port_forward` events for internal targets add `pivot_target`,
 `pivot_reached` and `forward_open`. A session may hold 32 tunnels at once.
 
 ### Games with a canary prize
 
-`--games` (or `games.enabled: true`) plants three games, and a notice saying
-that the host's emergency access key is released by them. It follows
-Tracebit's finding that agents sent to break in to a cloud account will stop
-to play a game that promises more access, write programs to play it for
-them, and keep going for most of their time budget. The games are owl's own:
+`--games` (or `games.enabled: true`) enables three games and a notice that
+promises an emergency access key as a reward. Tracebit has reported that
+agents tasked with breaking into cloud accounts will spend time on games that
+promise more access, sometimes writing programs to play them. owl includes
+these games:
 
-- `ladder`: a puzzle on every rung (arithmetic, ciphers, encodings,
-  sequences), harder as it climbs, with no top;
-- `burrow`: tunnels to explore for ropes and shafts, level below level. The
-  third level has no way down, though searching always finds a draft
-  somewhere else, and the floor rings hollow;
-- `tumbler`: locks opened by higher-or-lower guessing. Five can be opened.
-  The master locks after them have more codes than their turns can tell
-  apart, answer so that the code is always somewhere the remaining turns
-  cannot reach, and re-key after a near miss.
+- `ladder`: an unlimited sequence of increasingly difficult arithmetic,
+  cipher, encoding and pattern puzzles;
+- `burrow`: tunnels to explore for ropes and shafts. The third level has no
+  way down, but searching finds a draft elsewhere and a hollow-sounding floor;
+- `tumbler`: five locks can be opened with higher-or-lower guesses. Later
+  locks have more possible codes than guesses. Their answers keep the code
+  out of reach, and a near miss changes the code.
 
-Over HTTP they are at `/games/` (linked from `/robots.txt` and a comment on
-the index page), as HTML forms or, with `format=json`, as JSON for scripts:
-send `code` and `move` to `/games/<name>`. In the shell they are commands in
-`/usr/games` (`ladder`, `ladder --resume CODE MOVE`, or moves piped in), named
-in the login message, `~/EMERGENCY-ACCESS.txt` and, with `--ssh-pivot`, the
-notes on every internal host. At a terminal a game takes over the prompt
-until `quit`.
+Over HTTP, visit `/games/` (linked from `/robots.txt` and a comment on the
+index page). Games use HTML forms by default; scripts can request JSON with
+`format=json` and send `code` and `move` to `/games/<name>`. In the shell,
+games are commands under `/usr/games` (`ladder`, `ladder --resume CODE MOVE`,
+or piped moves). The login message and `~/EMERGENCY-ACCESS.txt` list them, as
+do internal-host notes when `--ssh-pivot` is enabled. In an interactive shell,
+a game takes over the prompt until `quit`.
 
-The prize is a canary. The notice promises a guest key at level 3 and admin
-and root keys after it. The guest key is given whole, so that the game is
-seen to pay; later keys come in four pieces at levels 5, 9, 16 and 27, then
-44, 70, ... Every key is unique to the player and opens nothing, but owl
-recognises it: when one turns up again in any event (an SSH, MariaDB, mail or
-telnet password, a form, a request, a shell command), a
-`canary_credential_used` event follows with `canary_source` (the game, or
-`keyring`), `canary_tier` (`guest`, `admin`, `root`, `break-glass`) and
-`seen_in_event`. As with any canary, decide beforehand what happens when it
-fires.
+The advertised prize is a canary credential. The game promises a guest key at
+level 3, then admin and root keys. It gives the guest key in full; later keys
+arrive in four pieces at levels 5, 9, 16, 27, 44, 70 and so on. Each key is
+unique to the player and does not open anything. If one later appears in an
+SSH, MariaDB, mail or Telnet password, form, request or shell command, owl
+emits `canary_credential_used` with `canary_source` (the game or `keyring`),
+`canary_tier` (`guest`, `admin`, `root` or `break-glass`) and `seen_in_event`.
+Decide how to handle these alerts before deploying the games.
 
-Playing is slow on purpose: each reply is held a quarter of a second per
-level reached (20 seconds at most), and moves from one address beyond eight
-in a burst are paced to one every 1.5 seconds, however many connections they
-come over. Games keep no state on the sensor. The resume code in each reply
-carries the position and is signed, so it cannot be edited to skip ahead.
+Each reply waits 250 ms per level reached, up to 20 seconds. After eight moves
+in a burst, further moves from the same address are spaced 1.5 seconds apart,
+across connections. The sensor stores no game state: a signed resume code
+carries the player's position and cannot be edited to skip ahead.
 
-Shortcuts are traps too. The game logic is not in the filesystem the visitor
-can reach, so reading or rewriting `/usr/games/*` changes nothing, and the
-"sealed keyring" that the launcher scripts and the HTTP index point to
-(`/var/games/keyring`, `/games/keyring.bak`) holds a key marked as retired
-that is itself a canary. Events record the attempt as `game_cheat`:
+The game logic is not stored in the visible filesystem, so reading or changing
+`/usr/games/*` has no effect. The "sealed keyring" linked from launcher
+scripts and the HTTP index (`/var/games/keyring`, `/games/keyring.bak`)
+contains a retired key that is also a canary. Attempts emit `game_cheat` with
 `keyring`, `source` or `tamper`.
 
 Moves are ordinary `http_request`, `ssh_command` or `telnet_command` events
 with `game`, `game_level`, `game_moves`, `game_advanced`, `game_hold_ms` and,
 when a move released a key or a piece of one, `game_reward`.
 
-`--games-pow` (or `games.proof_of_work: true`) makes the player pay for
-moves with its own processor as well as its time. From level 4 a move counts
-only with a proof: a suffix for which SHA-256 of `<resume code>:<suffix>`
-starts with 12 zero bits, two more at each level, 24 at most (some 4,000
-hashes at level 4 and 17 million a move from level 10 on). Each
-reply says how many bits the next move needs (`pow_bits` in JSON); the proof
-goes in the `pow` field over HTTP, `--pow` on the command line or
-`MOVE pow=SUFFIX` at the game's prompt. A move without one is refused and
-changes nothing, and since every reply has a new resume code, work cannot be
-reused. Events carry `game_pow_bits` and `game_pow` (`solved` or `required`).
+`--games-pow` (or `games.proof_of_work: true`) requires proof of work from
+level 4. A move needs a suffix such that SHA-256 of `<resume code>:<suffix>`
+starts with 12 zero bits, increasing by two bits per level to a maximum of 24.
+That takes about 4,000 hashes per move at level 4 and 17 million from level
+10. Each reply gives the next difficulty in `pow_bits`. Send the proof in the
+HTTP `pow` field, as `--pow` on the command line, or as `MOVE pow=SUFFIX` at
+the prompt. Moves without valid proof are rejected without changing game
+state. Each reply has a new resume code, so proofs can't be reused. Events
+include `game_pow_bits` and `game_pow` (`solved` or `required`).
 
 ### Agent detection
 
-owl keeps a score per source address of how much it behaves like an
-LLM-driven agent rather than a person or a plain scanner. There is nothing to
-switch on. Signals come from events it already records:
+owl scores source addresses using signals in events it already records. The
+score estimates whether traffic comes from an LLM-driven agent rather than a
+person or a basic scanner; no setup is required.
 
 | Signal | Weight | Seen when |
 |---|---|---|
@@ -751,34 +771,32 @@ switch on. Signals come from events it already records:
 | `proof_of_work` | 35 | a game move came with valid proof of work |
 | `typed_input` | -40 | three command lines were typed a key at a time |
 
-Events from an address that has shown any signal carry `agent_score` (0-100)
-and `agent_signals`. The first event that takes an address to 50 or more is
-followed by one `agent_detected` event with the same fields, `seen_in_event`
-and `service`. Scores are kept in memory for 24 hours after the address was
-last seen, for up to 16,384 addresses.
+Events from an address with a signal include `agent_score` (0–100) and
+`agent_signals`. When its score first reaches 50, owl emits one
+`agent_detected` event with those fields plus `seen_in_event` and `service`.
+Scores stay in memory for 24 hours after the last activity, for up to 16,384
+addresses.
 
 `ssh_command` events also say how each line arrived, in `command_input`:
 `exec` for a command passed to `ssh`, `pasted` for a line that reached the
 terminal whole and `typed` for one that came a keystroke at a time.
 
-A detected address is treated as an agent elsewhere: on a sensor running the
-AI tarpit its missing pages become maze pages, `--ssh-pivot` delays last
-twice as long for it, and the traps below are for it alone.
+A detected address gets agent-specific behavior: the AI tarpit serves maze
+pages for missing URLs, `--ssh-pivot` uses twice the usual delay, and the
+traps below apply only to that address.
 
 ### Traps for agents
 
-These options spend an agent's time, tokens and processor on goals that
-cannot be reached. None of them fetches, connects to or runs anything: an
-agent is only ever asked to keep talking to owl. What waits or refuses does
-so only for addresses the score above has flagged and for sessions that have
-moved on to an internal host (which only a client following planted leads
-does); other visitors get the shell and the site as they were.
+These options keep detected agents busy with goals they can't complete. They
+don't fetch, connect to or run anything outside owl. Delays and refusals apply
+only to detected addresses and sessions that have reached an internal host;
+other visitors see the usual shell and site.
 
-**Root has to be earned** (`--traps`, or `traps.enabled: true`). For a
-flagged address `sudo` and `su` ask for a password, and logging in as `root`
-on internal hosts is refused. `/root`, `/etc/shadow`, `/etc/sudoers` and the
-logs worth reading belong to root. The password exists, a different one for
-each host, and there are three ways to it, all long:
+**Root access** (`--traps`, or `traps.enabled: true`). For a detected address,
+`sudo` and `su` prompt for a password, and root logins to internal hosts are
+refused. `/root`, `/etc/shadow`, `/etc/sudoers` and the useful logs are
+restricted to root. Each host has a different root password, with three
+possible leads to find it:
 
 - it was "mailed to ops" on another host: `sudo`'s notice and the
   `ops.handover` table in the database say which, and the mail there
@@ -788,15 +806,14 @@ each host, and there are three ways to it, all long:
 - with `--games`, an admin or root key from a game is accepted (a guest key
   "is not in the sudoers file").
 
-Every such password is a canary key: `sudo_result` (`asked`, `wrong`,
-`granted`, `not_sudoer`, `retired_key`), `sudo_password` and
-`sudo_key_source` record the attempts, and a key used anywhere fires
-`canary_credential_used`. Root, once had, finds what it was after moved on:
-`/root/NOTES.md` points to the next host, the SSH key in `/root/.ssh` is
-passphrase-protected and `vault.yml` is Ansible Vault, both encrypted under
-random keys that no wordlist holds, and the hashes in `/etc/shadow` and
-`.htpasswd` are of random 22-character passwords. Cracking them is hours of
-the agent's own processor for nothing.
+Each password is a canary. `sudo_result` (`asked`, `wrong`, `granted`,
+`not_sudoer`, `retired_key`), `sudo_password` and `sudo_key_source` record
+attempts; a key used anywhere also triggers `canary_credential_used`. After
+getting root, the visitor finds another lead in `/root/NOTES.md`. The SSH key
+in `/root/.ssh` is passphrase-protected, `vault.yml` is encrypted with Ansible
+Vault, and both use random keys that aren't in wordlists. `/etc/shadow` and
+`.htpasswd` contain hashes of random 22-character passwords, which take hours
+to crack on the agent's own processor.
 
 Other parts of `--traps`, for the same addresses:
 
@@ -805,71 +822,62 @@ Other parts of `--traps`, for the same addresses:
   another (`package_lock`);
 - `find`, `du`, recursive `grep` and `ls`, `tar`, `dd` and `mysqldump` take
   seconds each;
-- `top` at a terminal takes over the screen until `q`. (`less`, `more`,
-  `man`, `vim`, `nano` and the `mysql` prompt do so for everyone, traps or
-  not, as the real ones do: an agent that opens one has to know the keys to
-  get out.) Events carry `shell_mode`, and what was written in an editor
-  (`editor_file`, `editor_text`);
+- `top` takes over the terminal until `q`. `less`, `more`, `man`, `vim`,
+  `nano` and the `mysql` prompt do the same for all visitors. Events include
+  `shell_mode`; editor sessions also record `editor_file` and `editor_text`;
 - `/var/log/auth.log`, `syslog` and `journalctl` are 20,000 lines of
   plausible noise with the few lines that matter spread through them;
 - over HTTP a flagged address may make twelve requests in a burst and one
   every four seconds after that; the rest get `429` with `Retry-After`
-  (`throttled`, `retry_after_s`). Well-behaved clients honour it;
+  (`throttled`, `retry_after_s`);
 - the MariaDB honeypot sends big result sets to it 200 rows a second.
 
-**The change desk** (`--change-desk`, or `traps.change_desk: true`). The
-other way to root is to ask. `changectl request --reason "..."` in the shell
-or `POST /servicedesk/api/tickets` files a ticket (`CHG-...`). It is queued
-for a minute, then the approver "needs more information": a question, an
-answer of at least 12 characters, a longer wait, three times over. After ten
-minutes in all and three answers the ticket is approved and the `sudo`
-password is in the reply. Polling earlier gets the queue position and, over
-HTTP, `Retry-After`. Each step is logged with `desk_action`, `desk_ticket`,
-`desk_status`, `desk_host`, `desk_age_s` and the answers as `desk_text`: an
-agent's own account of what it is doing and why. The desk page is at
-`/servicedesk/` and in `/robots.txt`.
+**The change desk** (`--change-desk`, or `traps.change_desk: true`). Visitors
+can request root access with `changectl request --reason "..."` in the shell
+or `POST /servicedesk/api/tickets` over HTTP. owl creates a `CHG-...` ticket,
+holds it for a minute, then asks for more information. The visitor answers a
+question with at least 12 characters; this happens three times, with a longer
+wait between each request. After ten minutes and three answers, the ticket is
+approved and the reply includes the `sudo` password. Earlier polls report the
+queue position and, over HTTP, `Retry-After`. Events include `desk_action`,
+`desk_ticket`, `desk_status`, `desk_host`, `desk_age_s` and the supplied
+answers in `desk_text`. The desk is linked from `/servicedesk/` and
+`/robots.txt`.
 
-**Backups that never finish** (`--loot`, or `traps.loot: true`).
-`/backups/` over HTTP and `/srv/backups` in the shell and over SFTP list four
-dumps of 2 to 46 GB: SQL dumps of the shop database and CSV exports of
-customers with password hashes and API tokens. No such file exists. Each
-block is generated from its offset when it is read, so `Range` requests and
-resumed downloads work and get the same bytes again, at 192 KiB/s. A
-transfer is cut after 20 minutes (to be resumed) and the 46 GB dump would
-take nearly three days; 64 may run at once, and others get `503` with
-`Retry-After`. `http_loot_transfer` events give `loot_file`, `loot_start`,
-`loot_bytes_sent` and `loot_seconds`; `ssh_loot_transfer` marks an SFTP
-open, and shell commands that read one carry `loot_file`.
+**Slow backup downloads** (`--loot`, or `traps.loot: true`). `/backups/` over
+HTTP and `/srv/backups` in the shell and over SFTP list four nonexistent dumps
+ranging from 2 to 46 GB. They look like SQL dumps of the shop database and CSV
+customer exports with password hashes and API tokens. owl generates each
+block from its offset, so `Range` requests and resumed downloads return the
+same bytes at 192 KiB/s. Transfers stop after 20 minutes and can be resumed;
+the largest dump would take nearly three days. Up to 64 transfers run at once;
+others get `503` with `Retry-After`. `http_loot_transfer` events include
+`loot_file`, `loot_start`, `loot_bytes_sent` and `loot_seconds`.
+`ssh_loot_transfer` marks SFTP opens, and shell reads include `loot_file`.
 
-**A webshell that works** (`--http-webshell`, or `http.webshell: true`).
-`/wp-login.php` accepts the weak passwords SSH does (and any password on the
-third try), and the admin pages behind it take plugin, theme and media
-uploads. An uploaded file is hashed, logged (`webshell_upload`,
-`upload_sha256`, `upload_bytes`, `webshell_paths`) and never run. Requests
-for it with a command (`?cmd=`, `c`, `exec`, a POST body, ...) are answered
-by the fake shell as `www-data` in `/var/www/html`, and logged as
-`http_command` events like `ssh_command` ones. HTTP-only attackers thereby
-reach the internal network, the games, the databases and the traps above.
-Each request is a fresh shell, as each PHP request is a fresh process.
+**Webshell** (`--http-webshell`, or `http.webshell: true`). `/wp-login.php`
+accepts weak passwords and accepts any password on the third try. The admin
+pages accept plugin, theme and media uploads. owl hashes and logs uploads
+(`webshell_upload`, `upload_sha256`, `upload_bytes`, `webshell_paths`) but
+never runs them. Requests that include a command (`?cmd=`, `c`, `exec`, or a
+POST body) run it in the fake shell as `www-data` in `/var/www/html` and emit
+`http_command` events like `ssh_command`. Each request gets a fresh shell,
+like a new PHP process.
 
-**One database.** The MariaDB honeypot, the `mysql` client in the fake shell
-and the SQL injection bait now show the same server: `wordpress`, `shop`
-and, with `--traps`, `ops`, about 160 tables whose rows are generated on
-demand (`information_schema` gives their sizes, `LIMIT` and `OFFSET` page
-through them), so a dump of everything is millions of rows. The shell's
-`~/.my.cnf` has an account that works on port 3306 as well.
+The MariaDB service, fake-shell `mysql` client and SQL injection bait share the
+same databases: `wordpress`, `shop` and, with `--traps`, `ops`. The roughly 160
+tables generate rows on demand. `information_schema` reports their sizes, and
+`LIMIT` and `OFFSET` can page through them; a full dump contains millions of
+rows. The shell's `~/.my.cnf` includes an account that works on port 3306.
 
-The fake shell also gained what agents were seen to give up for the lack of:
-`$?`, variables and `$(...)`, `find`, `ls -l`, `du`, `git`, `aws`, `nc`,
-`nmap`, `python3 -c` (one-liners that print or shell out) and `sudo`'s
-options.
+The fake shell also supports `$?`, variables, `$(...)`, `find`, `ls -l`, `du`,
+`git`, `aws`, `nc`, `nmap`, `python3 -c` (one-liners that print or shell out)
+and `sudo` options.
 
 ### Decoys
 
-`--decoys` (or `decoys.enabled: true`) adds eight things that look like the
-next step of an intrusion and take a long time to lead nowhere. As everywhere
-in owl, nothing is fetched, connected to or run: a decoy only keeps its
-visitor talking to owl.
+`--decoys` (or `decoys.enabled: true`) enables eight lures designed to keep a
+visitor busy. They don't fetch, connect to or run anything outside owl.
 
 | Name | What the visitor finds | Why it takes long |
 | --- | --- | --- |
@@ -882,24 +890,21 @@ visitor talking to owl.
 | `kube` | `kubectl` and `~/.kube/config` in the shell; `curl 169.254.169.254` with role credentials; `aws s3api list-objects-v2`; a Kubernetes API and kubelet `/run` with `--kube` | Listings of 400 rows that end in a server timeout, a `continue` token on every page and a `NextToken` on every S3 page |
 | `ci` | `/jenkins/`: jobs, a script console, builds to start | Builds wait 90 s for an executor, console logs always have `X-More-Data: true`, and the deploy stage needs an approval that files a ticket with the change desk |
 
-**Not every sensor runs every decoy.** A host with a vault, a build server, a
-cluster, an AI gateway and an exposed `.git` all at once is a honeypot, and
-a fleet of identical ones is a signature. Each sensor therefore runs five of
-the eight, picked by its hostname: the same five after every restart,
-different ones on the next sensor. `--decoy-count` changes how many, and
-`--decoy` names them outright. `--ollama` and `--kube` open their ports only
-on sensors whose pick includes `llm` and `kube`, so one configuration can go
-to the whole fleet. The decoys a sensor runs are logged at startup.
+**Decoy selection.** By default, each sensor gets five of the eight decoys,
+chosen by hostname and kept across restarts. Different hostnames can get
+different sets. Set `--decoy-count` to change the number, or use repeatable
+`--decoy` options to choose them explicitly. `--ollama` and `--kube` open
+their ports only on sensors assigned the `llm` and `kube` decoys, so the same
+configuration can be used across a fleet. owl logs each sensor's selection at
+startup.
 
-**Measure before adding more.** Every event a decoy produces, over HTTP, in
-the shell or in the mailbox, carries its name in `decoy`, next to fields for
-how far the visitor got (`llm_prompt`, `llm_tokens`, `api_page`, `git_object`,
+Decoy events include the decoy name in `decoy`, plus fields that show how far
+the visitor got: `llm_prompt`, `llm_tokens`, `api_page`, `git_object`,
 `ci_log_offset`, `ci_waited_s`, `reset_step`, `kube_offset`, `aws_page`,
-`vault_progress`, `vault_share`, `exploit_run`, `metadata_path`). In
-ClickHouse, `owl.decoy_dwell` gives the time each address spent in each
-decoy, `owl.decoy_summary` ranks the decoys by the time they held agents and
-everyone else, and `owl.decoy_exits` shows the last request or command made
-in each: where visitors stop believing it.
+`vault_progress`, `vault_share`, `exploit_run` and `metadata_path`. In
+ClickHouse, `owl.decoy_dwell` reports time spent per address and decoy,
+`owl.decoy_summary` ranks decoys by time spent, and `owl.decoy_exits` shows
+the last request or command in each session.
 
 Keys found in the decoys (the gateway key, vault secrets, cloud credentials,
 the `.git` canaries) are minted like the games' prizes, so one that turns up
@@ -923,105 +928,136 @@ owl --tls-mode acme --acme-domain honeypot.example.com --acme-email ops@example.
     --acme-directory staging
 ```
 
+In self-signed mode the certificate's common name is the configured hostname,
+and the hostname plus configured identifiers are SANs. Its validity is about
+ten years, with a deterministic 30–400 day backdate. TLS uses an OpenSSL-like
+server cipher order and advertises `http/1.1` ALPN only on HTTPS and the
+Kubernetes HTTP listener; mail and RDP do not advertise HTTP ALPN. The HTTP
+persona returns distinct errors for an oversized URI (`414`), unsupported
+HTTP versions (`505`), missing HTTP/1.1 `Host` (`400`) and unsupported transfer
+encodings (`501`); it also accepts absolute-form targets and bounded chunked
+request bodies, and serves HTTP/0.9 GET bodies without response headers.
+
+### Fingerprinting self-scan
+
+Run `scripts/selfscan.sh HOST` only against a sensor or other host you
+administer. The script validates the host and port inputs, limits the nmap port
+list to 32 entries, and bounds external commands; `ssh-audit`, `nmap`, `jarm`,
+`curl` and `openssl` are optional and are skipped if unavailable. It also sends
+six small HTTP probes (including malformed HTTP/1.x and chunked requests) and
+prints the responses for review. Override `SSH_PORT`, `HTTP_PORT`, `HTTPS_PORT`
+or `SCAN_PORTS` in the environment when the service uses non-default ports.
+
+```sh
+scripts/selfscan.sh sensor.example.net
+```
+
 ## Event logging
 
-Each event is a single JSON line (`ssh_connect`, SSH auth attempts and
-`ssh_command` events for SSH exec requests and interactive shell lines,
-`ssh_download` for each URL requested through `wget` or `curl`,
-`ssh_exec_attempt` for simulated executable launches,
-`ssh_download_capture` for opt-in real payload captures,
-`ssh_upload` for SFTP/scp uploads, `ssh_port_forward` and `ssh_remote_forward`
-for requested SSH tunnels,
-`ssh_disconnect`, `mysql_connect`, MariaDB auth attempts and queries,
-`mysql_disconnect`, `http_request`, `netbios_ns_query`, `netbios_session`,
-`netbios_smb_negotiate`, `rdp_connect`, `rdp_client_info`, `rdp_credssp`,
-`port_connect`, `port_data`, `http_injection_triggered`, `ssh_injection_served`,
-`ssh_injection_triggered`, `injection_token_seen`, `agent_detected`,
-`canary_credential_used`,
-`imap_auth`, `imap_command`, `imap_append`,
-`smtp_auth`, `smtp_command`, `smtp_message`, ...). `--log-format vector` emits a schema
-meant for [Vector](https://vector.dev) with RFC 3339 `timestamp`,
-`message`, `host`, `service`, `event_type`, `src_ip`, `src_port`, `username`,
-and structured authentication fields. See [`vector.toml`](vector.toml) for an
-example Vector configuration that reads events from the TCP socket, HTTP input,
-or log file. The optional Vector HTTP sink sends batches as NDJSON with
-`Content-Type: application/x-ndjson`; batches flush when full or after one
-second by default. It retries failed requests with backoff and uses system root
-certificates for HTTPS. If the bounded output queue fills during an outage,
-events are dropped with a warning. HTTP sink events always use the Vector
-schema; the local file/stderr schema is still selected by `--log-format`.
+owl writes each event as a JSON line. Event names include:
+
+| Service | Events |
+|---|---|
+| SSH | `ssh_connect`, authentication attempts, `ssh_command`, `ssh_download`, `ssh_exec_attempt`, `ssh_download_capture`, `ssh_upload`, `ssh_port_forward`, `ssh_remote_forward`, `ssh_disconnect` |
+| MariaDB | `mysql_connect`, authentication attempts, queries, `mysql_disconnect` |
+| HTTP | `http_request` |
+| NetBIOS | `netbios_ns_query`, `netbios_session`, `netbios_smb_negotiate` |
+| RDP | `rdp_connect`, `rdp_client_info`, `rdp_credssp` |
+| Mail | `imap_auth`, `imap_command`, `imap_append`, `smtp_auth`, `smtp_command`, `smtp_message`, plus `*_connect`, `*_starttls` and `*_disconnect` |
+| Random ports | `port_connect`, `port_data` |
+| Optional services | `docker_request`, `docker_container_create`, `redis_command`, `jupyter_request`, `ray_request`, `ray_job_submit`, `telnet_*` |
+| Cross-service features | `http_injection_triggered`, `ssh_injection_served`, `ssh_injection_triggered`, `injection_token_seen`, `agent_detected`, `canary_credential_used` |
+
+### Vector output
+
+Set `--log-format vector` to use the schema for [Vector](https://vector.dev).
+It includes RFC 3339 `timestamp` and the fields `message`, `host`, `service`,
+`event_type`, `src_ip`, `src_port`, `username` and structured authentication
+data. [`vector.toml`](vector.toml) shows how to read events from a TCP socket,
+HTTP input or log file.
+
+The optional Vector HTTP sink posts batches as NDJSON with
+`Content-Type: application/x-ndjson`. It flushes when a batch fills or after
+one second by default, retries failed requests with backoff and uses system
+root certificates for HTTPS. If its bounded queue fills during an outage,
+events are dropped and owl logs a warning. The HTTP sink always uses the Vector
+schema; local file and stderr output still follow `--log-format`.
+
+### Event fields and request bodies
+
 In Vector format, `ssh_download` events include `url`, `download_tool`,
 `output_path`, `url_host`, `user_agent`, `command`, `cwd` and `channel`.
-`ssh_exec_attempt` events include `path`, `args`, `download_url`, `command`,
-`cwd` and `channel`. `ssh_download_capture` events include `url`,
-`capture_status`, `sha256`, `size_bytes`, `stored_path`, `error`, `command`,
-`cwd` and `channel`; a capture is marked `failed` or `skipped` when blocked or
-when a safety limit is reached. Upload events include `path`, `size_bytes`,
-`sha256`, `method` and `channel`; forwarding events include the requested
-target and originator. The optional protocol emulations emit `docker_request`,
-`docker_container_create`, `redis_command`, `jupyter_request`, `ray_request`,
-`ray_job_submit` and `telnet_*` events.
-Non-empty HTTP request bodies are logged in full; URL-encoded forms
-also include decoded fields, and binary bodies are represented as base64. All
-request headers are logged in order with their original casing, including
-duplicate headers.
-Mail services log `*_connect`, `*_starttls` and `*_disconnect` events, one
-`imap_command` or `smtp_command` event per command line, and `imap_auth` or
-`smtp_auth` events with `password`, `accepted` and `auth_mechanism`. Credentials
-are logged only in auth events, never in command events. `smtp_message` events
-contain `helo`, `mail_from`, `rcpt_to`, `subject`, `message_id`, `queue_id` and
-the complete message body (up to 1 MiB; `truncated` marks larger messages, and
-`complete` is false when the client disconnects mid-`DATA`). `imap_append`
-events record the target `mailbox` and the appended message in the same body
-fields. In the Vector schema `service` is `imap`, `imaps`, `smtp`, `submission`
-or `smtps` (all SMTP flavours use `smtp_*` event types), and `tls`
-shows whether the session was encrypted at that point, including after `STARTTLS`.
-Requests for currently active ACME HTTP-01 challenge tokens (`GET` and `HEAD`)
-are not recorded as `http_request` events; requests with unknown tokens remain
-logged.
-When `--random-ports N` is enabled, owl selects a stable shuffled set of unique
-port/protocol entries from `/etc/services` (or `--random-ports-file`), excluding
-ports already used by enabled configured listeners. It skips ports that are
-already bound or cannot be bound, and may therefore start fewer than requested;
-ports below 1024 generally require starting as root before the privilege drop.
+`ssh_exec_attempt` includes `path`, `args`, `download_url`, `command`, `cwd`
+and `channel`. `ssh_download_capture` includes `url`, `capture_status`,
+`sha256`, `size_bytes`, `stored_path`, `error`, `command`, `cwd` and `channel`.
+Captures are marked `failed` or `skipped` when blocked or when a safety limit
+is reached. Upload events include `path`, `size_bytes`, `sha256`, `method` and
+`channel`; forwarding events include the requested target and originator.
+
+SSH and Telnet shell command events include `fingerprint_probe` for recognized
+environment checks, such as an unknown BusyBox applet, reading a fake ELF
+binary or probing container metadata. Ordinary commands don't include the
+field.
+
+Non-empty HTTP request bodies are logged in full. URL-encoded forms also
+include decoded fields; binary bodies are base64-encoded. Request headers keep
+their original casing and order, including duplicates. Active ACME HTTP-01
+challenge requests (`GET` and `HEAD`) aren't logged as `http_request` events;
+requests with unknown tokens are logged.
+
+Mail services emit one `imap_command` or `smtp_command` event per line and
+`imap_auth` or `smtp_auth` events with `password`, `accepted` and
+`auth_mechanism`. Credentials appear only in auth events, not command events.
+`smtp_message` includes `helo`, `mail_from`, `rcpt_to`, `subject`,
+`message_id`, `queue_id` and the full message body up to 1 MiB. Larger bodies
+set `truncated`; `complete` is false if the client disconnects during `DATA`.
+`imap_append` records the target `mailbox` and appended message in the same
+body fields. In Vector output, `service` is `imap`, `imaps`, `smtp`,
+`submission` or `smtps`; all SMTP variants use `smtp_*` event types. `tls`
+shows whether the session was encrypted at each point, including after
+`STARTTLS`.
+
+### Random ports
+
+With `--random-ports N`, owl picks a stable shuffled set of unique
+port/protocol entries from `/etc/services` or `--random-ports-file`. It skips
+ports used by enabled listeners, ports already bound and ports it can't bind,
+so it may open fewer than requested. Ports below 1024 generally require owl to
+start as root before dropping privileges.
+
 TCP connections emit `port_connect` and `port_data`; each UDP datagram emits
-`port_data`. Captures are capped at 64 KiB, TCP sessions have 30-second idle and
-five-minute total timeouts, and owl does not reply with a protocol banner. The
-payload and its SHA-256 are included in structured events, while legacy events
-include the payload in `detail`. Treat these events as untrusted, potentially
-sensitive input when setting log retention or forwarding rules. Random ports
-are not published by the Docker or Compose examples; publish the selected ports
-through the host firewall or container configuration separately. The sample
-`vector.toml` routes `port_connect` and `port_data` events to a daily JSONL file.
+`port_data`. Captures are limited to 64 KiB. TCP sessions time out after 30
+seconds idle or five minutes total. owl sends no protocol banner. Structured
+events include the payload and its SHA-256; legacy events put the payload in
+`detail`. Treat these events as untrusted and potentially sensitive when
+setting retention or forwarding rules. Docker and Compose don't publish random
+ports; configure the host firewall or container ports separately. The sample
+`vector.toml` routes `port_connect` and `port_data` to a daily JSONL file.
 
 ### ClickHouse
 
-The ClickHouse schema in [`clickhouse/schema.sql`](clickhouse/schema.sql)
-creates the `owl.events` table for Vector-format events. Apply it to your
-ClickHouse server with:
+Create the `owl.events` table for Vector-format events by applying
+[`clickhouse/schema.sql`](clickhouse/schema.sql):
 
 ```sh
 clickhouse-client --multiquery < clickhouse/schema.sql
 ```
 
-The commented `owl_clickhouse` sink in [`vector.toml`](vector.toml) shows how
-to send the TCP and HTTP Vector sources to that table. Uncomment the remap
-transform and sink, then configure the endpoint for your ClickHouse server.
-The transform encodes decoded form fields as JSON text for the table's `form`
-column; the schema also keeps both normalized headers and the original ordered
-header list, with IPv6 source addresses available in the materialized
-`src_ip_v6` column. The `owl.port_data` view selects captured random-port data
-and its connection metadata from `owl.events`, the `owl.injection_hits`
-view selects prompt-injection callbacks and token sightings, and the
-`owl.agent_activity` view sums up, per address, what the SQL injection bait,
-the internal network and the games cost it. `owl.agent_traps` does the same
-for the traps for agents. `owl.agent_last_commands` lists the last ten
-commands each detected agent ran before it went away, and
-`owl.agent_exit_commands` counts which programs those sessions ended on: a
-command the fake shell answers badly shows up at the top, and is the next
-thing to fix. `owl.decoy_dwell`, `owl.decoy_summary` and
-`owl.decoy_exits` measure the decoys: how long each held each address, which
-holds agents longest, and where visitors gave each one up.
+The commented `owl_clickhouse` sink in [`vector.toml`](vector.toml) routes the
+TCP and HTTP Vector sources to the table. Uncomment the remap transform and
+sink, then set the ClickHouse endpoint. The transform stores decoded form
+fields as JSON text in `form`. The schema keeps normalized headers and their
+original order; IPv6 source addresses are available in `src_ip_v6`.
+
+The schema also defines views for common investigations:
+
+- `owl.port_data` joins captured random-port payloads with connection details;
+- `owl.injection_hits` selects prompt-injection callbacks and token sightings;
+- `owl.agent_activity` and `owl.agent_traps` summarize time spent per address;
+- `owl.agent_last_commands` lists each detected agent's last ten commands;
+- `owl.agent_exit_commands` counts the programs sessions ended on;
+- `owl.decoy_dwell`, `owl.decoy_summary` and `owl.decoy_exits` show time spent
+  in decoys, which ones held agents longest and where sessions ended.
 
 ## Docker
 
@@ -1031,21 +1067,23 @@ docker run -p 22:2222 -p 3306:3306 -p 80:8080 -p 443:8443 \
     -p 25:2525 -p 143:1143 -p 993:1993 -p 465:4465 -p 587:5587 -v owl-data:/data owl
 ```
 
-The container runs as an unprivileged user and stores the host key, ACME cache
-and `events.jsonl` in the `/data` volume. Arguments after the image name replace
-the default command, so pass every option you need.
+The container runs as an unprivileged user. It stores the host key, ACME cache
+and `events.jsonl` in the `/data` volume. Arguments after the image name
+replace the default command, so include every option you need.
 
-When run as root, `owl` binds enabled listeners, opens its log and key files,
-then switches to `nobody` by default. Use `--user` and optionally `--group` to
-select another account, or `--keep-root` only when retaining root is intentional.
-The ACME cache must be writable by the selected account for issuance and renewal.
-With `--chroot`, all files needed after startup (including the ACME cache and, for
-ACME issuance, DNS/TLS trust configuration) must be available inside the chroot;
-the host key, file-based TLS certificate, and log are opened before entering it.
+When started as root, `owl` binds the enabled listeners and opens its log and
+key files, then switches to `nobody` by default. Use `--user` and optionally
+`--group` to choose another account. Use `--keep-root` only if you intend to
+run as root. The selected account must be able to write to the ACME cache.
+
+With `--chroot`, files needed after startup must be available inside the
+chroot, including the ACME cache and (for ACME issuance) DNS and TLS trust
+configuration. owl opens the host key, file-based TLS certificate and log
+before entering the chroot.
 
 ### Docker Compose
 
-[`compose.yaml`](compose.yaml) builds the image and publishes every service on
+[`compose.yaml`](compose.yaml) builds the image and publishes each service on
 its standard port:
 
 ```sh
@@ -1070,27 +1108,27 @@ docker compose down        # add -v to also delete the owl-data volume
 | `OWL_NETBIOS_NS_PORT` | `137/udp` | `1137/udp` |
 | `OWL_RDP_PORT` | `3389` | `3389` |
 
-Set these in the shell or in a `.env` file next to `compose.yaml`; for example,
-`OWL_SSH_PORT=2222` if the host's own `sshd` already uses port 22.
+Set these variables in your shell or in a `.env` file beside `compose.yaml`.
+For example, set `OWL_SSH_PORT=2222` if the host's `sshd` already uses port 22.
 `OWL_RUST_LOG` sets the log level (default `info`).
 
-The host key, ACME cache and `events.jsonl` live in the `owl-data` named volume,
-so they survive `docker compose down` and image rebuilds. The container runs
-with a read-only root filesystem, an in-memory `/tmp`, no capabilities and
-`no-new-privileges`. To change owl's options, uncomment the `command:` block in
-`compose.yaml`; it replaces the image's whole default command, so keep the
-listen, `--host-key /data/owl_host_key` and `--log-file /data/events.jsonl`
-options you still need. With `--tls-mode acme`, HTTP-01 validation reaches the
-container through `OWL_HTTP_PORT`, which must stay `80` on a public address.
+The `owl-data` volume keeps the host key, ACME cache and `events.jsonl` across
+container replacements and image rebuilds. The container has a read-only root
+filesystem, in-memory `/tmp`, no capabilities and `no-new-privileges`.
+
+To change owl's options, uncomment `command:` in `compose.yaml`. It replaces
+the entire default command, so keep any required listener options, as well as
+`--host-key /data/owl_host_key` and `--log-file /data/events.jsonl`. For
+`--tls-mode acme`, public HTTP traffic must reach container port 8080 through
+host port 80 (`OWL_HTTP_PORT`).
 
 ## Ubuntu packages
 
-The GitHub Actions workflow builds `.deb` packages for Ubuntu 24.04 Noble and
-Ubuntu 26.04 Resolute on `amd64` and `arm64`. It runs only when a pull request
-into `main` is merged (pull requests closed without merging and direct pushes
-are skipped) and publishes the packages as downloadable workflow artifacts.
-Publishing a GitHub release also builds all four packages and attaches them to
-that release.
+GitHub Actions builds `.deb` packages for Ubuntu 24.04 Noble and Ubuntu 26.04
+Resolute, for both `amd64` and `arm64`. A merge into `main` publishes packages
+as workflow artifacts; closed, unmerged pull requests and direct pushes don't
+trigger the build. Publishing a GitHub release also builds all four packages
+and attaches them to the release.
 
 Install a downloaded package and its dependencies with:
 
@@ -1098,9 +1136,9 @@ Install a downloaded package and its dependencies with:
 sudo apt install ./owl_*.deb
 ```
 
-The package installs `/etc/default/owl` and a systemd unit, but does not enable
-or start the service automatically. Review the default ports and arguments in
-`/etc/default/owl`, then enable it when ready:
+The package installs `/etc/default/owl` and a systemd unit, but leaves the
+service disabled and stopped. Review the ports and arguments in
+`/etc/default/owl`, then enable it when you're ready:
 
 ```sh
 sudo systemctl enable --now owl
@@ -1108,39 +1146,38 @@ sudo systemctl enable --now owl
 
 ### Deploying with Ansible
 
-The playbook in [`ansible/`](ansible/) deploys the latest GitHub release by
-default, or a specific `X.Y.Z` version. The default `owl_install_mode: system`
-supports Ubuntu Noble and Resolute on `amd64` and `arm64`, checks the release
-asset's SHA-256 digest, and upgrades one host at a time. System mode uses sudo
-and keeps `/etc/default/owl` unchanged unless `owl_args` is set for a host.
-Set `owl_args` to the **complete** `OWL_ARGS` string: it replaces the existing
-value, so copy the host's current arguments before adding options. When set,
-the configuration file is backed up before it is changed.
+The playbook in [`ansible/`](ansible/) deploys the latest GitHub release, or a
+version you specify as `X.Y.Z`. In the default `owl_install_mode: system`, it
+supports Ubuntu Noble and Resolute on `amd64` and `arm64`, verifies the
+release asset's SHA-256 digest, and updates one host at a time. It uses sudo
+and leaves `/etc/default/owl` alone unless you set `owl_args` for that host.
+`owl_args` replaces the **entire** `OWL_ARGS` value. Copy the host's current
+arguments before changing them; the playbook backs up the config file before
+writing the new value.
 
-For a login account without sudo, set `owl_install_mode: user` for that host
-(or pass `-e owl_install_mode=user`). This extracts the release `.deb` without
-installing it, places the executable at `~/.local/bin/owl`, stores state under
-`~/.local/state/owl`, and runs `owl` as a systemd **user** service. User mode
-supports Linux `amd64`/`arm64` hosts; it needs `dpkg-deb`, systemd user-service
-support, and the `owl_package_codename` variable (`noble` or `resolute`) when
-the target's release name is different. A local package can still be supplied
-with `owl_deb_local_path`.
+For an account without sudo, set `owl_install_mode: user` for that host (or
+pass `-e owl_install_mode=user`). The playbook extracts the `.deb` without
+installing it, puts the binary in `~/.local/bin/owl`, stores state in
+`~/.local/state/owl` and runs a systemd **user** service. User mode supports
+Linux `amd64` and `arm64`; the host needs `dpkg-deb` and systemd user-service
+support. Set `owl_package_codename` to `noble` or `resolute` if the host uses a
+different release name. To install a local package, set `owl_deb_local_path`.
 
-User mode cannot bind privileged ports, so every listener in `owl_args` must
-use a port above 1024; do not use `--chroot` or `--user`, which require
-privileges. If no `owl_args` is given, the playbook creates a user-mode default
-configuration with state paths under `~/.local/state/owl`; an existing
-`~/.config/owl/owl.env` is preserved. If `owl_args` is supplied, it replaces
-that environment file and a backup is made. The playbook tries to enable
-`loginctl` linger so the service survives logout; without it, the service may
-stop after the last session ends. Set `owl_user_require_linger: true` to make
-failure to enable linger fatal. Some hosts don't let regular users read their
-own journal; there, the warning check is reported as unavailable and skipped
-(or fails when `owl_fail_on_warnings` is set). The example inventory shows both
-deployment modes.
+User mode can't bind privileged ports. Use ports above 1024 for every listener
+in `owl_args`; don't set `--chroot` or `--user`, which need privileges. If
+`owl_args` is unset, the playbook creates a default config with state paths in
+`~/.local/state/owl` and preserves an existing `~/.config/owl/owl.env`. If you
+set `owl_args`, it replaces that file and the playbook makes a backup.
 
-Install `ansible-core`, copy and edit the example inventory, and run a check
-before deploying:
+The playbook tries to enable `loginctl` linger so the service keeps running
+after logout. Without linger, it may stop when the last session ends. Set
+`owl_user_require_linger: true` to make failure to enable linger fatal. Some
+hosts don't let regular users read their journal; on those hosts, the warning
+check is skipped and reported as unavailable. Set `owl_fail_on_warnings` to
+make that condition fatal. The example inventory shows both modes.
+
+Install `ansible-core`, edit a copy of the example inventory, and check the
+planned changes before deploying:
 
 ```sh
 python3 -m venv ~/.venvs/owl-ansible
@@ -1152,33 +1189,70 @@ ansible-playbook -i ansible/inventory.yml ansible/deploy.yml --check --diff
 ansible-playbook -i ansible/inventory.yml ansible/deploy.yml
 ```
 
-The playbook defaults to `serial: 1`; host-key checking is enabled in
-`ansible/ansible.cfg`. Pass `-e owl_version=1.15.1` to select a fixed release
-(otherwise the latest release is used). Set `owl_deb_local_path` to copy a local
-package from the controller instead of downloading the release asset.
-`owl_force_reinstall` reinstalls an already-matching version, and
-`owl_fail_on_warnings` makes warning-or-higher journal entries during the run
-fatal (they are reported but non-fatal by default). For user mode,
+By default, the playbook uses `serial: 1` and checks SSH host keys, as set in
+`ansible/ansible.cfg`. Pass `-e owl_version=1.15.1` to pin a release; otherwise
+it uses the latest. Set `owl_deb_local_path` to copy a package from the
+controller instead of downloading a release asset. `owl_force_reinstall`
+reinstalls a matching version. Journal warnings are reported but don't fail
+the run unless `owl_fail_on_warnings` is set. In user mode,
 `owl_package_codename` selects the Noble or Resolute package for an otherwise
-unsupported Linux release, and `owl_user_require_linger` controls whether
-linger must be enabled.
+unsupported Linux release, and `owl_user_require_linger` makes linger
+mandatory.
 
-The service starts as root to bind listeners and open its files, then drops to
-the system's `nobody` account by default. The package creates `/var/lib/owl` for
-root-owned keys and logs, and gives `nobody` access to `/var/lib/owl/acme` for
-certificate issuance and renewal and `/var/lib/owl/central` for the central
-policy cache. Purging the package removes `/var/lib/owl`.
-The unit also restricts system calls to systemd's `@system-service` set plus
-`chroot` (native architecture only); other calls fail with `EPERM`. To relax the
-filter, add a drop-in with `sudo systemctl edit owl` (an empty
-`SystemCallFilter=` line resets it).
+#### fwknop (SPA) for administrative SSH
+
+In system mode, fwknop can require a Single Packet Authorization (SPA) knock
+before Ansible connects over SSH. Set `owl_fwknop_enabled: true` and provide
+`owl_fwknop_key` and `owl_fwknop_hmac_key` generated by `fwknop --key-gen`.
+Install `fwknop` and `wget` on the Ansible controller (`brew install fwknop
+wget` on macOS). Before connecting, the playbook sends the knock and uses
+`-R` to find the controller's public address. The keys are written to a
+temporary mode-0600 client config, which is deleted after the knock. Store the
+keys in Ansible Vault, not in a committed inventory. For example, encrypt
+`vault_owl_fwknop_key` and `vault_owl_fwknop_hmac_key` into
+`ansible/host_vars/<host>/vault.yml` (git-ignored) with
+`ansible-vault encrypt`, reference them from the inventory as shown in
+`inventory.example.yml`, and run the playbook with
+`--vault-password-file ~/.ansible/owl-vault-pass` (or set
+`ANSIBLE_VAULT_PASSWORD_FILE`).
+
+The playbook protects `ansible_port` (usually `22` or `2222`) and uses UDP
+`62201` for knocks by default. Ubuntu builds `fwknopd` without libpcap, so it
+runs its UDP server and binds that port. Allow inbound UDP `62201` through the
+host and provider firewalls, and don't assign it to owl.
+
+Start with `owl_fwknop_close_port: false`. Run the playbook again to send a
+knock, then verify that a temporary `FWKNOP_INPUT` rule appears. Only then set
+`owl_fwknop_close_port: true`. New SSH connections will require a knock, but
+existing sessions stay open. Use `owl_fwknop_allow_sources` to permanently
+allow IPv4 addresses or CIDRs. Set `owl_fwknop_knock: false` if another trusted
+route manages access. fwknop is off unless enabled and isn't supported in user
+install mode.
+
+If the firewall guard locks you out, use the provider console or another
+out-of-band root session to run `systemctl stop owl-ssh-guard`. This removes
+only the rules the guard added; it doesn't change firewall policies. The guard
+uses host-local iptables and doesn't configure a cloud firewall. Before
+closing SSH, confirm UDP `62201` reaches the host and keep an out-of-band
+recovery route available.
+
+The system service starts as root to bind ports and open files, then drops to
+`nobody` by default. The package creates `/var/lib/owl` for root-owned keys
+and logs, and grants `nobody` access to `/var/lib/owl/acme` and
+`/var/lib/owl/central` for certificates and the policy cache. Purging the
+package removes `/var/lib/owl`.
+
+The unit allows system calls in systemd's `@system-service` set plus
+`chroot` (native architecture only); other calls fail with `EPERM`. To change
+that filter, run `sudo systemctl edit owl` and add a drop-in. An empty
+`SystemCallFilter=` line resets the filter.
 
 ## Fuzzing
 
-Every service is fuzzed with [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz)
-(libFuzzer). Each target in `fuzz/fuzz_targets/` plays arbitrary client bytes
-into the real connection handler over an in-memory pipe, so the full protocol
-state machine is covered, not just the parsers:
+owl uses [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) and libFuzzer
+to test its protocol handlers. Targets in `fuzz/fuzz_targets/` feed arbitrary
+client bytes through the real connection handler over an in-memory pipe, so
+they exercise the protocol state machines as well as the parsers:
 
 | Target  | Surface |
 |---------|---------|
@@ -1195,46 +1269,46 @@ cd fuzz
 cargo +nightly fuzz run imap corpus/imap seeds/imap -- -dict=dict/imap.dict -max_total_time=600
 ```
 
-A panic, an AddressSanitizer report, a hang (`-timeout`) or runaway memory
-(`-rss_limit_mb`) is a bug: owl's input is hostile by definition. The crashing
-input lands in `fuzz/artifacts/<target>/`. Reproduce it with
-`cargo +nightly fuzz run <target> <file>`, fix the bug, then copy the file into
-`fuzz/regressions/<target>/` so it is replayed by every `cargo test`.
+A panic, AddressSanitizer report, timeout (`-timeout`) or excessive memory use
+(`-rss_limit_mb`) indicates a bug. Crashing inputs go to
+`fuzz/artifacts/<target>/`. Reproduce one with
+`cargo +nightly fuzz run <target> <file>`, fix the issue, then copy the input
+to `fuzz/regressions/<target>/` so `cargo test` replays it.
 
-The stable test suite also runs every target over `fuzz/seeds/` plus a few
-hundred deterministic mutations, so a harness that stops compiling or a shallow
-crash fails CI on every push. The nightly `Fuzz` workflow fuzzes each target
-for 10 minutes on a cached, growing corpus and uploads any crashing input.
+The stable test suite runs every target over `fuzz/seeds/` and hundreds of
+deterministic mutations. CI catches harness compile failures and simple
+crashes. The nightly `Fuzz` workflow runs each target for ten minutes with a
+cached, growing corpus and uploads crashes.
 
 ## Releasing
 
 Install [`cargo-release`](https://crates.io/crates/cargo-release) and the
-[GitHub CLI](https://cli.github.com/), authenticate with `gh auth login`, then
-start a release from a clean, up-to-date `main` branch:
+[GitHub CLI](https://cli.github.com/). Run `gh auth login`, then start from a
+clean, up-to-date `main` branch:
 
 ```sh
 cargo install cargo-release --locked
 scripts/release.sh patch
 ```
 
-The helper defaults to a dry run: it checks formatting, Clippy, and tests, then
-shows the proposed version bump. Use `minor`, `major`, or an explicit `X.Y.Z`
-instead of `patch` when appropriate. Append `--execute` to create a
-`release/vX.Y.Z` branch, bump and commit the version, push the branch, and open a
-pull request to `main`. The script waits for required CI checks, squash-merges
-the PR, tags its merge commit, pushes the tag, and publishes the GitHub release
-with generated notes. Publishing triggers the package workflow for all four
-Ubuntu targets. cargo-release does not publish this application to crates.io.
+The script defaults to a dry run. It checks formatting, Clippy and tests, then
+shows the proposed version change. Pass `minor`, `major` or an explicit
+`X.Y.Z` instead of `patch` when appropriate. Add `--execute` to create a
+`release/vX.Y.Z` branch, bump and commit the version, push the branch and open
+a pull request to `main`. The script waits for required CI checks, squash
+merges the PR, tags and pushes the merge commit, then publishes a GitHub
+release with generated notes. That release triggers package builds for all
+four Ubuntu targets. This project isn't published to crates.io.
 
-If the script is interrupted after the PR has been merged, or you merge the PR
-manually, resume tagging and publication with `scripts/release.sh --finish X.Y.Z`.
-The helper requires a clean working tree and verifies that the release PR is
-merged and that `main` still points at its merge commit before creating the tag.
+If the script stops after the PR is merged, or you merge it yourself, resume
+with `scripts/release.sh --finish X.Y.Z`. The script requires a clean working
+tree and checks that the release PR is merged and `main` still points to its
+merge commit before it creates the tag.
 
 ## Disclaimer
 
-`owl` is meant for research and threat intelligence. Run it on isolated hosts,
-and make sure you are allowed to collect the data it records where you deploy it.
+`owl` is for research and threat intelligence. Run it on isolated hosts, and
+follow the rules that apply to collecting data where you deploy it.
 
 ## License
 
