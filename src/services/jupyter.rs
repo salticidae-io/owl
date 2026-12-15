@@ -248,20 +248,21 @@ async fn serve(listener: TcpListener, events: EventLogger, ray: bool) -> io::Res
     let made = Arc::new(Recent::default());
     loop {
         let (stream, peer) = listener.accept().await?;
+        crate::rotation::note_accept(&stream);
         let service = if ray { "ray" } else { "jupyter" };
         let Some(stream) = crate::central::admit(&events, service, stream, peer) else {
             continue;
         };
         let events = events.clone();
         let made = made.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::persona::inherit(async move {
             if let Err(error) = handle_client(stream, peer, events, ray, &made).await {
                 log::debug!(
                     "{} client {peer} disconnected: {error}",
                     if ray { "Ray" } else { "Jupyter" }
                 );
             }
-        });
+        }));
     }
 }
 

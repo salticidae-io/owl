@@ -33,16 +33,17 @@ pub async fn serve(
     log::info!("RDP honeypot listening on {address}");
     loop {
         let (stream, peer) = listener.accept().await?;
+        crate::rotation::note_accept(&stream);
         let Some(stream) = crate::central::admit(&events, "rdp", stream, peer) else {
             continue;
         };
         let acceptor = acceptor.clone();
         let events = events.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::persona::inherit(async move {
             if let Err(error) = handle_connection(stream, peer, events, acceptor).await {
                 log::debug!("RDP connection from {peer} ended: {error}");
             }
-        });
+        }));
     }
 }
 

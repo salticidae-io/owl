@@ -95,17 +95,18 @@ pub async fn serve(listener: TcpListener, events: EventLogger, host: DockerHost)
     let host = Arc::new(host);
     loop {
         let (stream, peer) = listener.accept().await?;
+        crate::rotation::note_accept(&stream);
         let Some(stream) = crate::central::admit(&events, "docker", stream, peer) else {
             continue;
         };
         let events = events.clone();
         let made = made.clone();
         let host = host.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::persona::inherit(async move {
             if let Err(error) = handle_client(stream, peer, events, &made, &host).await {
                 log::debug!("Docker API client {peer} disconnected: {error}");
             }
-        });
+        }));
     }
 }
 

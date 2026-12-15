@@ -1559,8 +1559,15 @@ impl Shell {
 
     fn mysql_command(&mut self, args: &[String], stdin: &str) -> ShellOutput {
         if args.iter().any(|arg| arg == "--version" || arg == "-V") {
+            let target = if matches!(crate::persona::get().os_id.as_str(), "debian" | "ubuntu") {
+                "debian-linux-gnu"
+            } else {
+                "Linux"
+            };
             return reply(
-                "mysql  Ver 15.1 Distrib 10.11.8-MariaDB, for debian-linux-gnu (x86_64) using  EditLine wrapper\n",
+                format!(
+                    "mysql  Ver 15.1 Distrib 10.11.8-MariaDB, for {target} (x86_64) using  EditLine wrapper\n"
+                ),
                 0,
             );
         }
@@ -1730,13 +1737,13 @@ impl Shell {
                     console: Box::new(console),
                     buffer: String::new(),
                 });
+                let persona = crate::persona::get();
                 reply(
                     format!(
-                        "Welcome to the MariaDB monitor.  Commands end with ; or \\g.\nYour MariaDB connection id is {}\nServer version: {} Ubuntu 24.04\n\nType 'help;' or '\\h' for help. Type '\\c' to clear the current input statement.\n\n",
+                        "Welcome to the MariaDB monitor.  Commands end with ; or \\g.\nYour MariaDB connection id is {}\nServer version: {} {}\n\nType 'help;' or '\\h' for help. Type '\\c' to clear the current input statement.\n\n",
                         31 + self.history.len(),
-                        crate::persona::get()
-                            .mariadb_version
-                            .trim_start_matches("5.5.5-")
+                        persona.mariadb_version.trim_start_matches("5.5.5-"),
+                        persona.os_pretty_name
                     ),
                     0,
                 )
@@ -1756,9 +1763,14 @@ impl Shell {
             "sql_query".into(),
             Value::from(format!("mysqldump {database}")),
         );
+        let target = if matches!(crate::persona::get().os_id.as_str(), "debian" | "ubuntu") {
+            "debian-linux-gnu"
+        } else {
+            "Linux"
+        };
         reply(
             format!(
-                "-- MariaDB dump 10.19  Distrib {}, for debian-linux-gnu (x86_64)\n--\n-- Host: localhost    Database: {database}\n-- ------------------------------------------------------\nmysqldump: Error 2013: Lost connection to server during query when dumping table `customers` at row: 4096\n",
+                "-- MariaDB dump 10.19  Distrib {}, for {target} (x86_64)\n--\n-- Host: localhost    Database: {database}\n-- ------------------------------------------------------\nmysqldump: Error 2013: Lost connection to server during query when dumping table `customers` at row: 4096\n",
                 crate::persona::get()
                     .mariadb_version
                     .trim_start_matches("5.5.5-")

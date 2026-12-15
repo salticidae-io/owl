@@ -145,15 +145,16 @@ pub async fn serve_http(listener: TcpListener, settings: WebSettings) -> io::Res
     );
     loop {
         let (stream, peer) = listener.accept().await?;
+        crate::rotation::note_accept(&stream);
         let Some(stream) = crate::central::admit(&settings.events, "http", stream, peer) else {
             continue;
         };
         let settings = settings.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::persona::inherit(async move {
             if let Err(error) = handle_connection(stream, peer, settings, false, None).await {
                 log::debug!("HTTP connection from {peer} ended: {error}");
             }
-        });
+        }));
     }
 }
 
@@ -170,12 +171,13 @@ pub async fn serve_https(
     );
     loop {
         let (stream, peer) = listener.accept().await?;
+        crate::rotation::note_accept(&stream);
         let Some(stream) = crate::central::admit(&settings.events, "https", stream, peer) else {
             continue;
         };
         let acceptor = acceptor.clone();
         let settings = settings.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::persona::inherit(async move {
             match acceptor.accept(stream).await {
                 Ok(stream) => {
                     let sni = stream.get_ref().1.server_name().map(str::to_string);
@@ -185,7 +187,7 @@ pub async fn serve_https(
                 }
                 Err(error) => log::debug!("TLS handshake from {peer} failed: {error}"),
             }
-        });
+        }));
     }
 }
 

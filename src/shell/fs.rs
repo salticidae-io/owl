@@ -23,7 +23,7 @@ impl Default for FakeFs {
 
 impl FakeFs {
     pub fn for_web_server(web_server: WebServer) -> Self {
-        Self::for_web_server_with_persona(web_server, persona::get())
+        Self::for_web_server_with_persona(web_server, &persona::get())
     }
 
     pub fn for_web_server_with_persona(web_server: WebServer, persona: &Persona) -> Self {
@@ -96,11 +96,6 @@ impl FakeFs {
                 "[mysqld]\nuser=mysql\nbind-address=0.0.0.0\nport=3306\ndatadir=/var/lib/mysql\n",
             ),
             (
-                "/etc/os-release",
-                "PRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nNAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nID=ubuntu\n",
-            ),
-            ("/etc/issue", "Ubuntu 24.04.1 LTS \\n \\l\n"),
-            (
                 "/etc/ssh/sshd_config",
                 "Port 22\nPermitRootLogin yes\nPasswordAuthentication yes\n",
             ),
@@ -137,17 +132,24 @@ impl FakeFs {
             fs.entries
                 .insert(path.to_string(), Entry::File(contents.to_string()));
         }
-        fs.entries.insert(
-            "/etc/os-release".into(),
-            Entry::File(format!(
-                "PRETTY_NAME=\"{}\"\nNAME=\"{}\"\nVERSION_ID=\"{}\"\nID={}\n",
-                persona.os_pretty_name, persona.os_name, persona.os_version_id, persona.os_id
-            )),
+        let mut os_release = format!(
+            "PRETTY_NAME=\"{}\"\nNAME=\"{}\"\n",
+            persona.os_pretty_name, persona.os_name
         );
-        fs.entries.insert(
-            "/etc/issue".into(),
-            Entry::File(format!("{} \\n \\l\n", persona.os_pretty_name)),
-        );
+        if !persona.os_version_id.is_empty() {
+            os_release.push_str(&format!("VERSION_ID=\"{}\"\n", persona.os_version_id));
+        }
+        os_release.push_str(&format!("ID={}\n", persona.os_id));
+        if persona.os_id == "arch" {
+            os_release.push_str("BUILD_ID=rolling\n");
+        }
+        fs.entries
+            .insert("/etc/os-release".into(), Entry::File(os_release));
+        fs.entries
+            .insert("/etc/issue".into(), Entry::File(persona.issue()));
+        for (path, contents) in persona.release_files() {
+            fs.entries.insert(path.into(), Entry::File(contents));
+        }
         fs.entries.insert(
             "/proc/version".into(),
             Entry::File(format!(
@@ -545,6 +547,7 @@ fn parent(path: &str) -> &str {
 mod tests {
     use super::{Entry, FakeFs};
     use crate::config::WebServer;
+    use crate::persona::{Persona, PersonaKind};
     use crate::shell::gpu::FakeGpu;
 
     #[test]
@@ -580,6 +583,48 @@ mod tests {
         assert!(nginx.read("/etc/apache2/apache2.conf").is_none());
         assert!(apache.read("/etc/apache2/apache2.conf").is_some());
         assert!(apache.read("/etc/nginx/nginx.conf").is_none());
+    }
+
+    #[test]
+    fn distro_release_files_follow_arch_and_rhel_personas() {
+        let arch_persona = (0u32..10_000)
+            .map(|seed| Persona::from_seed(&seed.to_be_bytes()))
+            .find(|persona| persona.os_id == "arch")
+            .expect("Arch profile should be reachable");
+        let arch = FakeFs::for_web_server_with_persona(WebServer::Nginx, &arch_persona);
+        let os_release = arch.read("/etc/os-release").unwrap();
+        assert!(os_release.contains("BUILD_ID=rolling\n"));
+        assert!(!os_release.contains("VERSION_ID="));
+        assert_eq!(arch.read("/etc/arch-release"), Some("Arch Linux\n"));
+
+        let rhel_persona = (0u32..10_000)
+            .map(|seed| Persona::from_seed(&seed.to_be_bytes()))
+            .find(|persona| persona.os_id == "rhel")
+            .expect("RHEL profile should be reachable");
+        let rhel = FakeFs::for_web_server_with_persona(WebServer::Nginx, &rhel_persona);
+        assert!(
+            rhel.read("/etc/redhat-release")
+                .unwrap()
+                .starts_with("Red Hat Enterprise Linux release 9.")
+                || rhel
+                    .read("/etc/redhat-release")
+                    .unwrap()
+                    .starts_with("Red Hat Enterprise Linux release 8.")
+        );
+
+        let centos_persona = Persona::for_kind(PersonaKind::CentOs7, b"centos-test");
+        let centos = FakeFs::for_web_server_with_persona(WebServer::Apache, &centos_persona);
+        let os_release = centos.read("/etc/os-release").unwrap();
+        assert!(os_release.contains("NAME=\"CentOS Linux\"\n"));
+        assert!(os_release.contains("VERSION_ID=\"7\"\n"));
+        assert_eq!(
+            centos.read("/etc/centos-release"),
+            Some("CentOS Linux release 7.9.2009 (Core)\n")
+        );
+        assert_eq!(
+            centos.read("/etc/redhat-release"),
+            Some("CentOS Linux release 7.9.2009 (Core)\n")
+        );
     }
 
     #[test]

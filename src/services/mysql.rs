@@ -59,6 +59,7 @@ pub async fn serve(
     let attempts = Arc::new(Mutex::new(HashMap::new()));
     loop {
         let (stream, peer) = listener.accept().await?;
+        crate::rotation::note_accept(&stream);
         let Some(stream) = crate::central::admit(&events, "mysql", stream, peer) else {
             continue;
         };
@@ -66,7 +67,7 @@ pub async fn serve(
         let hostname = hostname.clone();
         let attempts = attempts.clone();
         let extras = extras.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::persona::inherit(async move {
             if let Err(error) = handle_client(
                 stream,
                 peer,
@@ -80,7 +81,7 @@ pub async fn serve(
             {
                 log::debug!("MariaDB client {peer} disconnected: {error}");
             }
-        });
+        }));
     }
 }
 
@@ -535,8 +536,8 @@ fn handshake_packet(scramble: &[u8; 20]) -> Vec<u8> {
     packet
 }
 
-fn server_version() -> &'static str {
-    &persona::get().mariadb_version
+fn server_version() -> String {
+    persona::get().mariadb_version.clone()
 }
 
 #[derive(Debug)]
@@ -1024,7 +1025,7 @@ impl QueryEngine {
             Table {
                 generated: None,
                 columns: vec!["sys_version".into(), "mysql_version".into()],
-                rows: vec![vec!["2.1.2".into(), server_version().into()]],
+                rows: vec![vec!["2.1.2".into(), server_version()]],
             },
         );
         databases.insert("sys".into(), sys);
@@ -1546,7 +1547,7 @@ impl QueryEngine {
                     vec!["datadir".into(), "/var/lib/mysql/".into()],
                     vec!["hostname".into(), self.hostname.clone()],
                     vec!["port".into(), self.port.to_string()],
-                    vec!["version".into(), server_version().into()],
+                    vec!["version".into(), server_version()],
                     vec!["version_comment".into(), "MariaDB Server".into()],
                     vec!["secure_file_priv".into(), "/var/lib/mysql-files/".into()],
                 ];
@@ -2040,6 +2041,28 @@ fn syntax_error() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn centos_mariadb_version_is_advertised_verbatim() {
+        let persona = crate::persona::Persona::for_kind(
+            crate::persona::PersonaKind::CentOs7,
+            b"centos-mysql-test",
+        );
+        crate::persona::scope(Some(std::sync::Arc::new(persona)), async {
+            let version = "5.5.68-MariaDB";
+            let packet = handshake_packet(&[0; 20]);
+            assert_eq!(&packet[1..1 + version.len()], version.as_bytes());
+            assert_eq!(packet[1 + version.len()], 0);
+
+            let mut engine = QueryEngine::new("centos".into(), 3306);
+            let result = engine.execute("SELECT VERSION()");
+            assert_eq!(
+                result[0].as_ref().unwrap().rows[0][0].as_deref(),
+                Some(version)
+            );
+        })
+        .await;
+    }
 
     #[test]
     fn verifies_mysql_native_password_scrambles() {

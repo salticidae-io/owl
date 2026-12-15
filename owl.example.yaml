@@ -115,6 +115,9 @@ rdp:
 #   listen: 0.0.0.0:9000
 
 persona:
+  # Named OS and service preset: centos7, gpu or mikrotik. Explicit service
+  # settings below override the preset defaults.
+  # profile: gpu
   # Omit seed to derive a stable identity from the SSH host key.
   # seed: site-alpha
   randomize: true
@@ -170,6 +173,17 @@ kube:
 telnet:
   enabled: false
   listen: 0.0.0.0:23
+
+# Occasionally simulate clients appearing and disappearing by taking idle
+# TCP listeners offline. Existing connections continue to run.
+rotation:
+  enabled: false
+  idle_secs: 14400
+  offline_min_secs: 1800
+  offline_max_secs: 14400
+  max_offline: 2
+  personas: false
+  # only: [http, https, redis]
 
 # Optional SSH asciinema v2 recordings, capped at 32 MiB per session.
 # recording:

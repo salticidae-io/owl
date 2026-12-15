@@ -37,7 +37,7 @@ pub enum Mode {
 }
 
 impl Mode {
-    fn service(self) -> &'static str {
+    pub(crate) fn service(self) -> &'static str {
         match self {
             Self::Smtp => "smtp",
             Self::Submission => "submission",
@@ -72,17 +72,18 @@ pub async fn serve(
     );
     loop {
         let (stream, peer) = listener.accept().await?;
+        crate::rotation::note_accept(&stream);
         let Some(stream) = crate::central::admit(&settings.events, mode.service(), stream, peer)
         else {
             continue;
         };
         let settings = settings.clone();
         let acceptor = acceptor.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::persona::inherit(async move {
             if let Err(error) = handle_connection(stream, peer, settings, acceptor, mode).await {
                 log::debug!("{} connection from {peer} ended: {error}", mode.service());
             }
-        });
+        }));
     }
 }
 
@@ -207,8 +208,8 @@ where
         reply(
             &mut reader,
             &format!(
-                "220 {host} ESMTP Postfix ({})",
-                persona::get().mail_distro_tag
+                "220 {host} ESMTP Postfix{}",
+                persona::get().mail_tag_suffix()
             ),
         )
         .await?;
