@@ -1,8 +1,8 @@
 # Owl Honeypot
 
-Owl is a multi-service honeypot that emulates common server protocols and records activity as structured JSON events.
+Owl emulates several common server protocols and records visitor activity as JSON events.
 
-> **Security warning:** Owl is designed to accept authentication attempts and record attacker activity. Event logs can contain passwords, HTTP request bodies, and email contents. Run it on a dedicated, isolated host or network; do not expose production services, credentials, or data to the container.
+> **Security warning:** Owl accepts login attempts and records activity. Logs may contain passwords, HTTP request bodies and email contents. Run it on an isolated host or network, away from production services, credentials and data.
 
 ## Quick start
 
@@ -25,7 +25,7 @@ docker run -d --name owl --restart unless-stopped \
   salticidaeio/owl-honeypot:latest
 ```
 
-Only publish the ports you intend to expose. These mappings use conventional host ports and Owl's unprivileged ports inside the container:
+Publish only the ports you want to expose. These mappings use standard host ports and Owl's unprivileged ports inside the container:
 
 | Service | Host port | Container port |
 | --- | ---: | ---: |
@@ -39,22 +39,22 @@ Only publish the ports you intend to expose. These mappings use conventional hos
 | SMTPS | 465 | 4465 |
 | Submission (STARTTLS) | 587 | 5587 |
 
-Follow container output with `docker logs -f owl`. Owl's event log is stored at `/data/events.jsonl`; for example, view it with `docker exec owl tail -f /data/events.jsonl`.
+Use `docker logs -f owl` to follow container output. Events are also written to `/data/events.jsonl`; view them with `docker exec owl tail -f /data/events.jsonl`.
 
 ## Image tags
 
 - `latest` tracks the most recently published release image.
 - Version tags include the `v` prefix, for example `salticidaeio/owl-honeypot:v1.1.2`.
 
-Pin a version tag for reproducible deployments. A manual image build for an older release also updates `latest` to that release.
+Pin a version tag to keep deployments reproducible. Manually building an older release also moves `latest` to that version.
 
 ## Persistent data
 
-The named volume mounted at `/data` keeps the SSH host key, ACME certificate cache, and event log across container replacements. The image runs as the unprivileged UID `10001`. Docker-managed named volumes are suitable defaults; if you use a host bind mount, make its directory writable by UID `10001` (for example, `sudo chown 10001:10001 ./owl-data`).
+Mount a named volume at `/data` to keep the SSH host key, ACME cache and event log when containers are replaced. The image runs as unprivileged UID `10001`. Docker-managed volumes work out of the box; for a host bind mount, make the directory writable by UID `10001` (for example, `sudo chown 10001:10001 ./owl-data`).
 
 ## Configuration and TLS
 
-The image starts with all listeners enabled, nginx as the web-server persona, and a self-signed TLS certificate. For custom settings, start from the [example YAML configuration](https://github.com/salticidae-io/owl/blob/main/owl.example.yaml), edit it, and mount it read-only:
+By default, the image enables all listeners, uses the nginx persona and creates a self-signed TLS certificate. To customize it, edit the [example YAML configuration](https://github.com/salticidae-io/owl/blob/main/owl.example.yaml) and mount it read-only:
 
 ```sh
 docker run -d --name owl \
@@ -65,11 +65,11 @@ docker run -d --name owl \
   --config /config/owl.yaml
 ```
 
-The YAML file can also configure which listeners are enabled, event logging, and TLS. With `file` TLS, mount the certificate and key and set their container paths in the YAML. With ACME TLS, configure a domain or IP identifier and persist the ACME cache under `/data`; HTTP-01 validation requires public HTTP traffic to reach host port 80, mapped to container port 8080. The image's default command is replaced when you pass arguments after the image name, so use a complete configuration file or provide every required command-line option.
+The YAML config controls listeners, logging and TLS. For `file` TLS, mount the certificate and key and set their container paths in the config. For ACME, set a domain or IP identifier and persist the ACME cache under `/data`. HTTP-01 validation needs public traffic on host port 80, mapped to container port 8080. Arguments after the image name replace the default command, so provide a complete config or every required command-line option.
 
 ## Event shipping
 
-By default, events are written as JSON lines to `/data/events.jsonl`. To also stream Vector-format events to a Vector TCP receiver, configure this in the YAML file:
+Owl writes JSON lines to `/data/events.jsonl` by default. To also send Vector-format events to a Vector TCP receiver, add this to the YAML config:
 
 ```yaml
 logging:
@@ -77,7 +77,7 @@ logging:
   vector_addr: vector:9000
 ```
 
-Put Owl and Vector on the same Docker network so the `vector` hostname resolves to the receiver. See the project's [example Vector configuration](https://github.com/salticidae-io/owl/blob/main/vector.toml) and [event logging documentation](https://github.com/salticidae-io/owl#event-logging). Protect the destination and stored logs as sensitive data: authentication events may include passwords, and HTTP and mail events may include submitted content.
+Put Owl and Vector on the same Docker network so `vector` resolves to the receiver. See the [example Vector config](https://github.com/salticidae-io/owl/blob/main/vector.toml) and the [event logging guide](https://github.com/salticidae-io/owl#event-logging). Protect the receiver and stored logs: authentication events may contain passwords, and HTTP and mail events may contain submitted content.
 
 ## Learn more
 

@@ -489,7 +489,8 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         Some((tls_config, _, _, acme_task)) => (Some(tls_config), acme_task),
         None => (None, None),
     };
-    let kube_tls_config = tls_config.clone();
+    let http_tls_config = tls_config.as_ref().map(tls::http_server_config);
+    let kube_tls_config = http_tls_config.clone();
     let kube_future = async move {
         if let (Some(listener), Some(settings), Some(tls_config)) =
             (kube_listener, kube_settings, kube_tls_config)
@@ -500,7 +501,7 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         }
         Ok::<(), Box<dyn Error>>(())
     };
-    let https_tls_config = tls_config.clone();
+    let https_tls_config = http_tls_config.clone();
     let https_future = async move {
         if let (Some(listener), Some(tls_config)) = (https_listener, https_tls_config) {
             web::serve_https(listener, https_settings, tls_config).await?;

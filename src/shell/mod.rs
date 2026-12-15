@@ -11,6 +11,7 @@ use crate::persona;
 use crate::shell::download::Download;
 use crate::shell::fs::{Entry, FakeFs};
 use crate::shell::gpu::FakeGpu;
+use ::ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, SHA256, digest};
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
@@ -1368,6 +1369,11 @@ impl Shell {
             normalized[0] = name.to_string();
             return self.run_command(&normalized, stdin, depth);
         }
+        if let Some(probe) = fingerprint_probe(args) {
+            self.line_fields
+                .entry("fingerprint_probe")
+                .or_insert_with(|| Value::from(probe));
+        }
         if let Some(output) = self.run_canary_command(args) {
             return output;
         }
@@ -1450,6 +1456,18 @@ impl Shell {
                     }
                 }
             }
+            "md5sum" | "sha1sum" | "sha256sum" => {
+                status = self.checksum_command(command, &args[1..], stdin, &mut output);
+            }
+            "sleep" => match parse_sleep_duration(args.get(1).map(String::as_str)) {
+                Some(delay) if args.len() == 2 => {
+                    self.delay = self.delay.saturating_add(delay).min(Duration::from_secs(300));
+                }
+                _ => {
+                    output.push_str("sleep: missing operand or invalid time interval\n");
+                    status = 1;
+                }
+            },
             "busybox" => {
                 if args.len() == 1 {
                     output.push_str(persona::get().busybox_banner());
@@ -1964,7 +1982,7 @@ impl Shell {
                 | "lscpu" | "arch" | "systemctl" | "crontab" | "grep" | "head" | "tail" | "wc"
                 | "printf" | "env" | "uname" | "hostname" | "id" | "whoami" | "which" | "sed"
                 | "find" | "sleep" | "true" | "false" | "kill" | "pkill" | "killall" | "pgrep"
-                | "sudo" | "su" => Some("/usr/bin/"),
+                | "md5sum" | "sha1sum" | "sha256sum" | "sudo" | "su" => Some("/usr/bin/"),
                 "ssh" | "scp" | "ping" if self.extras.network.is_some() => Some("/usr/bin/"),
                 "ladder" | "burrow" | "tumbler" if self.extras.games.is_some() => {
                     Some("/usr/games/")
@@ -1987,6 +2005,43 @@ impl Shell {
             }
         }
         output
+    }
+
+    fn checksum_command(
+        &self,
+        command: &str,
+        args: &[String],
+        stdin: &str,
+        output: &mut String,
+    ) -> u32 {
+        let files = args
+            .iter()
+            .filter(|arg| !arg.starts_with('-'))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let files = if files.is_empty() { vec!["-"] } else { files };
+        let mut status = 0;
+        for file in files {
+            let contents = if file == "-" {
+                Some(stdin)
+            } else {
+                self.fs.read(&self.resolve(file))
+            };
+            let Some(contents) = contents else {
+                output.push_str(&format!("{command}: {file}: No such file or directory\n"));
+                status = 1;
+                continue;
+            };
+            let bytes = contents.as_bytes();
+            let checksum = match command {
+                "md5sum" => format!("{:x}", md5::compute(bytes)),
+                "sha1sum" => digest_hex(digest(&SHA1_FOR_LEGACY_USE_ONLY, bytes).as_ref()),
+                "sha256sum" => digest_hex(digest(&SHA256, bytes).as_ref()),
+                _ => String::new(),
+            };
+            output.push_str(&format!("{checksum}  {file}\n"));
+        }
+        status
     }
 
     fn chmod_command(&self, args: &[String], output: &mut String) -> u32 {
@@ -2449,6 +2504,7 @@ fn system_command_name(command: &str) -> Option<&str> {
         "killall",
         "ls",
         "lscpu",
+        "md5sum",
         "mkdir",
         "mv",
         "nproc",
@@ -2460,6 +2516,8 @@ fn system_command_name(command: &str) -> Option<&str> {
         "python3",
         "rm",
         "sed",
+        "sha1sum",
+        "sha256sum",
         "sh",
         "sleep",
         "su",
@@ -2499,6 +2557,61 @@ fn is_busybox_applet(applet: &str) -> bool {
             | "uname"
             | "wc"
     )
+}
+
+fn fingerprint_probe(args: &[String]) -> Option<&'static str> {
+    let command = args.first()?.rsplit('/').next()?;
+    match command {
+        "busybox" => {
+            let applet = args.get(1)?.rsplit('/').next()?;
+            (!is_busybox_applet(applet)).then_some("busybox_unknown_applet")
+        }
+        "cat" => {
+            if args.iter().skip(1).any(|path| {
+                path == "/proc/self/exe"
+                    || path.starts_with("/bin/")
+                    || path.starts_with("/usr/bin/")
+                    || path.starts_with("/sbin/")
+                    || path.starts_with("/usr/sbin/")
+            }) {
+                Some("elf_read")
+            } else if args.iter().any(|path| path == "/proc/1/cgroup") {
+                Some("container_probe")
+            } else {
+                None
+            }
+        }
+        "printf" | "echo"
+            if args
+                .iter()
+                .any(|value| value.contains("\\x") || value.contains("\\0")) =>
+        {
+            Some("escape_probe")
+        }
+        "systemd-detect-virt" | "dmidecode" => Some("container_probe"),
+        _ => None,
+    }
+}
+
+fn parse_sleep_duration(argument: Option<&str>) -> Option<Duration> {
+    let argument = argument?;
+    let (number, multiplier) = match argument.chars().last()? {
+        's' => (&argument[..argument.len() - 1], 1.0),
+        'm' => (&argument[..argument.len() - 1], 60.0),
+        'h' => (&argument[..argument.len() - 1], 3_600.0),
+        'd' => (&argument[..argument.len() - 1], 86_400.0),
+        byte if byte.is_ascii_digit() || byte == '.' => (argument, 1.0),
+        _ => return None,
+    };
+    let seconds = number.parse::<f64>().ok()? * multiplier;
+    if !seconds.is_finite() || seconds < 0.0 {
+        return None;
+    }
+    Duration::try_from_secs_f64(seconds).ok()
+}
+
+fn digest_hex(digest: &[u8]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn echo_output(args: &[String]) -> String {
@@ -2734,6 +2847,49 @@ mod tests {
         assert_eq!(shell.run_line("echo -ne '\\101\\102'").text, "AB");
         assert_eq!(shell.run_line("printf '\\x41'").text, "A");
         assert_eq!(shell.run_line("printf '%b' '\\101\\102'").text, "AB");
+    }
+
+    #[test]
+    fn sleep_and_checksum_commands_behave_like_coreutils() {
+        let mut shell = Shell::new_with_web_server("ubuntu", "ubuntu", WebServer::Nginx);
+
+        assert_eq!(shell.run_line("sleep 2").status, 0);
+        assert_eq!(shell.take_delay(), std::time::Duration::from_secs(2));
+        shell.run_line("echo -n abc > /tmp/checksum");
+        assert_eq!(
+            shell.run_line("md5sum /tmp/checksum").text,
+            "900150983cd24fb0d6963f7d28e17f72  /tmp/checksum\n"
+        );
+        assert_eq!(
+            shell.run_line("echo -n abc | sha256sum").text,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  -\n"
+        );
+        let missing = shell.run_line("sha1sum /tmp/no-such-file");
+        assert_eq!(missing.status, 1);
+        assert!(
+            missing
+                .text
+                .contains("sha1sum: /tmp/no-such-file: No such file or directory")
+        );
+    }
+
+    #[test]
+    fn fingerprinting_probes_are_attached_to_shell_events() {
+        let mut shell = Shell::new_with_web_server("ubuntu", "ubuntu", WebServer::Nginx);
+
+        for (command, probe) in [
+            ("/bin/busybox RANDOM", "busybox_unknown_applet"),
+            ("cat /proc/self/exe", "elf_read"),
+            ("printf '\\x41'", "escape_probe"),
+            ("cat /proc/1/cgroup", "container_probe"),
+            ("systemd-detect-virt", "container_probe"),
+            ("dmidecode", "container_probe"),
+        ] {
+            shell.run_line(command);
+            let recorded = shell.take_executed();
+            assert_eq!(recorded.len(), 1, "{command}");
+            assert_eq!(recorded[0].fields["fingerprint_probe"], probe, "{command}");
+        }
     }
 
     #[test]
