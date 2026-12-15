@@ -1,10 +1,13 @@
 use crate::config::{Config, TlsMode};
 use crate::services::web::ChallengeMap;
+use ::ring::digest::{SHA256, digest};
+use ::ring::rand::{SecureRandom, SystemRandom};
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, NewAccount,
     NewOrder, RetryPolicy,
 };
 use nix::unistd::{Gid, Uid, chown, geteuid};
+use rcgen::{CertificateParams, DnType, KeyPair, SerialNumber};
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::ring;
 use rustls::pki_types::pem::PemObject;
@@ -343,11 +346,11 @@ pub async fn configure(
     Option<AcmeTask>,
 )> {
     log::info!("configuring TLS in {:?} mode", config.tls_mode);
-    let provider = Arc::new(ring::default_provider());
+    let provider = Arc::new(openssl_provider());
     let initial_key = match config.tls_mode {
         TlsMode::SelfSigned | TlsMode::Acme => {
             let names = certificate_names(config);
-            self_signed_key(names, &provider)?
+            self_signed_key(names, &config.hostname, &provider)?
         }
         TlsMode::File => load_pem_key(
             config.tls_cert.as_deref().ok_or_else(|| {
@@ -402,11 +405,12 @@ pub async fn configure(
         }
     }
 
-    let server_config = rustls::ServerConfig::builder_with_provider(provider.clone())
+    let mut server_config = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(invalid_data)?
         .with_no_client_auth()
         .with_cert_resolver(store.clone());
+    server_config.ignore_client_order = true;
     let challenges = Arc::new(RwLock::new(Default::default()));
 
     let acme_task = if config.tls_mode == TlsMode::Acme {
@@ -430,6 +434,31 @@ pub async fn configure(
     Ok((Arc::new(server_config), challenges, store, acme_task))
 }
 
+fn openssl_provider() -> CryptoProvider {
+    use rustls::crypto::ring::{cipher_suite, kx_group};
+
+    let mut provider = ring::default_provider();
+    provider.cipher_suites = vec![
+        cipher_suite::TLS13_AES_256_GCM_SHA384,
+        cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        cipher_suite::TLS13_AES_128_GCM_SHA256,
+        cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    ];
+    provider.kx_groups = vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
+    provider
+}
+
+pub fn http_server_config(config: &Arc<rustls::ServerConfig>) -> Arc<rustls::ServerConfig> {
+    let mut http_config = (**config).clone();
+    http_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(http_config)
+}
+
 fn certificate_names(config: &Config) -> Vec<String> {
     let mut names = vec![config.hostname.clone()];
     names.extend(config.acme_domains.iter().cloned());
@@ -439,12 +468,36 @@ fn certificate_names(config: &Config) -> Vec<String> {
     names
 }
 
-fn self_signed_key(names: Vec<String>, provider: &CryptoProvider) -> io::Result<CertifiedKey> {
-    let generated = rcgen::generate_simple_self_signed(names).map_err(invalid_data)?;
-    let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-        generated.signing_key.serialize_der(),
-    ));
-    CertifiedKey::from_der(vec![generated.cert.der().clone()], private_key, provider)
+fn self_signed_key(
+    names: Vec<String>,
+    hostname: &str,
+    provider: &CryptoProvider,
+) -> io::Result<CertifiedKey> {
+    let mut params = CertificateParams::new(names).map_err(invalid_data)?;
+    params.distinguished_name.remove(DnType::CommonName);
+    params
+        .distinguished_name
+        .push(DnType::CommonName, hostname.to_string());
+    let digest = digest(&SHA256, hostname.as_bytes());
+    let days_back =
+        30 + u32::from_be_bytes(digest.as_ref()[..4].try_into().map_err(invalid_data)?) % 371;
+    params.not_before =
+        time::OffsetDateTime::now_utc() - time::Duration::days(i64::from(days_back));
+    params.not_after = params.not_before + time::Duration::days(3652);
+    let mut serial = [0u8; 19];
+    SystemRandom::new()
+        .fill(&mut serial)
+        .map_err(invalid_data)?;
+    serial[0] &= 0x7f;
+    if serial.iter().all(|byte| *byte == 0) {
+        serial[0] = 1;
+    }
+    params.serial_number = Some(SerialNumber::from_slice(&serial));
+
+    let signing_key = KeyPair::generate().map_err(invalid_data)?;
+    let certificate = params.self_signed(&signing_key).map_err(invalid_data)?;
+    let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
+    CertifiedKey::from_der(vec![certificate.der().clone()], private_key, provider)
         .map_err(invalid_data)
 }
 
@@ -796,7 +849,7 @@ fn directory_url(directory: &str) -> String {
 mod tests {
     use super::{
         acme_preflight, certificate_needs_renewal, check_cache_metadata, configure, load_pem_key,
-        prepare_acme_cache, renewal_due,
+        openssl_provider, prepare_acme_cache, renewal_due,
     };
     use crate::config::{Config, TlsMode};
     use rustls::crypto::ring;
@@ -1026,6 +1079,65 @@ mod tests {
         stream.read_exact(&mut response).await.unwrap();
         assert_eq!(&response, b"ping");
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn self_signed_certificate_has_host_identity_and_realistic_validity() {
+        let config = Config::parse_args(
+            ["owl", "--hostname", "web01.example.test", "--no-http"].map(str::to_string),
+        )
+        .unwrap();
+        let (server_config, _, store, _) = configure(&config).await.unwrap();
+        assert!(server_config.alpn_protocols.is_empty());
+        let http_config = super::http_server_config(&server_config);
+        assert_eq!(http_config.alpn_protocols, [b"http/1.1".to_vec()]);
+        assert!(server_config.alpn_protocols.is_empty());
+        let certificate = store.current().unwrap().cert[0].clone();
+        let (_, certificate) = x509_parser::parse_x509_certificate(&certificate).unwrap();
+        let common_name = certificate
+            .subject()
+            .iter_common_name()
+            .next()
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert_eq!(common_name, "web01.example.test");
+
+        let validity = certificate.validity();
+        let before = validity.not_before.timestamp();
+        let after = validity.not_after.timestamp();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert!(before > 0);
+        assert!(before <= now);
+        assert!(now - before <= 400 * 86_400);
+        assert!((3652 * 86_400..=3652 * 86_400).contains(&(after - before)));
+    }
+
+    #[test]
+    fn tls_cipher_suites_follow_the_expected_server_preference() {
+        let provider = openssl_provider();
+        let names = provider
+            .cipher_suites
+            .iter()
+            .map(|suite| format!("{:?}", suite.suite()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "TLS13_AES_256_GCM_SHA384",
+                "TLS13_CHACHA20_POLY1305_SHA256",
+                "TLS13_AES_128_GCM_SHA256",
+                "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+                "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+                "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+                "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+                "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+                "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+            ]
+        );
     }
 
     #[tokio::test]

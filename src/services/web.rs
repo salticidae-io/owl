@@ -15,6 +15,8 @@ use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
 const MAX_HEADER_SIZE: usize = 16 * 1024;
+const MAX_REQUEST_LINE_SIZE: usize = 8 * 1024;
+const MAX_CHUNK_LINE_SIZE: usize = 8 * 1024;
 const MAX_BODY_SIZE: usize = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_KEEP_ALIVE_REQUESTS: usize = 100;
@@ -78,6 +80,9 @@ struct Request {
 enum ParseError {
     Malformed,
     TooLarge,
+    RequestUriTooLong,
+    UnsupportedVersion,
+    UnsupportedTransferEncoding,
     Io,
 }
 
@@ -238,10 +243,12 @@ where
                 return Ok(());
             }
             Ok(Err(error)) => {
-                let status = if error == ParseError::TooLarge {
-                    413
-                } else {
-                    400
+                let status = match error {
+                    ParseError::TooLarge => 413,
+                    ParseError::RequestUriTooLong => 414,
+                    ParseError::UnsupportedVersion => 505,
+                    ParseError::UnsupportedTransferEncoding => 501,
+                    ParseError::Malformed | ParseError::Io => 400,
                 };
                 let response = error_response(settings.persona, status);
                 write_response(reader.get_mut(), settings.persona, &response, true, false).await?;
@@ -268,12 +275,12 @@ where
             let hit = injector.answer(callback_submission(&request));
             let response = callback_response(injector, &request, tls, &hit);
             log_injection_callback(&settings, peer, &request, tls, sni.as_deref(), &hit);
-            write_response(
+            write_request_response(
                 reader.get_mut(),
                 settings.persona,
                 &response,
+                &request,
                 close,
-                request.method == "HEAD",
             )
             .await?;
             if close {
@@ -356,12 +363,12 @@ where
         }
         drop(hold_permit);
         let streamed = response.stream.is_some();
-        write_response(
+        write_request_response(
             reader.get_mut(),
             settings.persona,
             &response,
+            &request,
             close || streamed,
-            request.method == "HEAD",
         )
         .await?;
         if let (Some(stream), Some(loot)) = (&response.stream, &settings.loot) {
@@ -408,11 +415,43 @@ where
             .iter()
             .position(|byte| *byte == b'\n')
             .map_or(available.len(), |position| position + 1);
+        if !raw_headers.contains(&b'\n')
+            && raw_headers.len().saturating_add(count) > MAX_REQUEST_LINE_SIZE
+        {
+            return Err(ParseError::RequestUriTooLong);
+        }
         if raw_headers.len() + count > MAX_HEADER_SIZE {
             return Err(ParseError::TooLarge);
         }
         raw_headers.extend_from_slice(&available[..count]);
         reader.consume(count);
+        if !raw_headers.ends_with(b"\r\n\r\n")
+            && !raw_headers.ends_with(b"\n\n")
+            && let Some(line_end) = raw_headers.iter().position(|byte| *byte == b'\n')
+        {
+            let request_line = std::str::from_utf8(&raw_headers[..line_end])
+                .map_err(|_| ParseError::Malformed)?
+                .trim_end_matches('\r');
+            let mut parts = request_line.split_ascii_whitespace();
+            if let (Some(method), Some(target), None) = (parts.next(), parts.next(), parts.next())
+                && method == "GET"
+                && target.starts_with('/')
+                && !target
+                    .bytes()
+                    .any(|byte| byte.is_ascii_control() || byte == b' ')
+            {
+                let (path, query) = parse_request_target(target)?;
+                return Ok(Some(Request {
+                    method: method.to_string(),
+                    path,
+                    query,
+                    version: "HTTP/0.9".to_string(),
+                    headers: HashMap::new(),
+                    raw_headers: Vec::new(),
+                    body: Vec::new(),
+                }));
+            }
+        }
         if raw_headers.ends_with(b"\r\n\r\n") || raw_headers.ends_with(b"\n\n") {
             break;
         }
@@ -425,22 +464,22 @@ where
     let method = request_parts.next().ok_or(ParseError::Malformed)?;
     let target = request_parts.next().ok_or(ParseError::Malformed)?;
     let version = request_parts.next().ok_or(ParseError::Malformed)?;
-    if request_parts.next().is_some()
-        || !valid_token(method)
-        || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
-        || !target.starts_with('/')
-        || target
-            .bytes()
-            .any(|byte| byte.is_ascii_control() || byte == b' ')
+    if request_parts.next().is_some() || !valid_token(method) {
+        return Err(ParseError::Malformed);
+    }
+    if let Some(major) = version
+        .strip_prefix("HTTP/")
+        .and_then(|version| version.split_once('.'))
+        .and_then(|(major, _)| major.parse::<u16>().ok())
+        && major >= 2
     {
+        return Err(ParseError::UnsupportedVersion);
+    }
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
         return Err(ParseError::Malformed);
     }
 
-    let (path, query) = target
-        .split_once('?')
-        .map_or((target.to_string(), None), |(path, query)| {
-            (path.to_string(), Some(query.to_string()))
-        });
+    let (path, query) = parse_request_target(target)?;
     let mut headers = HashMap::new();
     let mut original_headers = Vec::new();
     for line in lines {
@@ -468,10 +507,15 @@ where
             })
             .or_insert_with(|| value.to_string());
     }
-    if headers
-        .get("transfer-encoding")
-        .is_some_and(|value| !value.eq_ignore_ascii_case("identity"))
-    {
+    if version == "HTTP/1.1" && !headers.contains_key("host") {
+        return Err(ParseError::Malformed);
+    }
+    let chunked = match headers.get("transfer-encoding") {
+        Some(value) if value.eq_ignore_ascii_case("chunked") => true,
+        Some(_) => return Err(ParseError::UnsupportedTransferEncoding),
+        None => false,
+    };
+    if chunked && headers.contains_key("content-length") {
         return Err(ParseError::Malformed);
     }
     let content_length = headers.get("content-length").map_or(Ok(0usize), |value| {
@@ -480,11 +524,16 @@ where
     if content_length > MAX_BODY_SIZE {
         return Err(ParseError::TooLarge);
     }
-    let mut body = vec![0; content_length];
-    reader
-        .read_exact(&mut body)
-        .await
-        .map_err(|_| ParseError::Malformed)?;
+    let body = if chunked {
+        read_chunked_body(reader).await?
+    } else {
+        let mut body = vec![0; content_length];
+        reader
+            .read_exact(&mut body)
+            .await
+            .map_err(|_| ParseError::Malformed)?;
+        body
+    };
 
     Ok(Some(Request {
         method: method.to_string(),
@@ -497,6 +546,145 @@ where
     }))
 }
 
+fn parse_request_target(target: &str) -> Result<(String, Option<String>), ParseError> {
+    let origin_form = if target.starts_with('/') {
+        target
+    } else if let Some((scheme, remainder)) = target.split_once("://") {
+        if !matches!(scheme, "http" | "https") {
+            return Err(ParseError::Malformed);
+        }
+        let Some(authority_end) = remainder.find(['/', '?', '#']) else {
+            if remainder.is_empty() {
+                return Err(ParseError::Malformed);
+            }
+            return Ok(("/".to_string(), None));
+        };
+        if authority_end == 0 {
+            return Err(ParseError::Malformed);
+        }
+        let target = &remainder[authority_end..];
+        if let Some(query) = target.strip_prefix('?') {
+            return Ok(("/".to_string(), Some(query.to_string())));
+        }
+        if target.starts_with('#') {
+            return Ok(("/".to_string(), None));
+        }
+        target
+    } else {
+        return Err(ParseError::Malformed);
+    };
+    if origin_form
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || byte == b' ')
+    {
+        return Err(ParseError::Malformed);
+    }
+    let origin_form = origin_form.split('#').next().unwrap_or(origin_form);
+    Ok(origin_form
+        .split_once('?')
+        .map_or((origin_form.to_string(), None), |(path, query)| {
+            (path.to_string(), Some(query.to_string()))
+        }))
+}
+
+async fn read_chunked_body<R>(reader: &mut R) -> Result<Vec<u8>, ParseError>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut body = Vec::new();
+    loop {
+        let line = read_bounded_line(reader, MAX_CHUNK_LINE_SIZE).await?;
+        let line = std::str::from_utf8(&line).map_err(|_| ParseError::Malformed)?;
+        let chunk_size = line
+            .trim_end_matches(['\r', '\n'])
+            .split(';')
+            .next()
+            .ok_or(ParseError::Malformed)?;
+        let chunk_size =
+            usize::from_str_radix(chunk_size, 16).map_err(|_| ParseError::Malformed)?;
+        if chunk_size == 0 {
+            let mut trailer_size = 0usize;
+            loop {
+                let trailer = read_bounded_line(reader, MAX_CHUNK_LINE_SIZE).await?;
+                trailer_size = trailer_size
+                    .checked_add(trailer.len())
+                    .ok_or(ParseError::TooLarge)?;
+                if trailer_size > MAX_HEADER_SIZE {
+                    return Err(ParseError::TooLarge);
+                }
+                if trailer == b"\r\n" || trailer == b"\n" {
+                    return Ok(body);
+                }
+            }
+        }
+        let next_len = body
+            .len()
+            .checked_add(chunk_size)
+            .ok_or(ParseError::TooLarge)?;
+        if next_len > MAX_BODY_SIZE {
+            return Err(ParseError::TooLarge);
+        }
+        let start = body.len();
+        body.resize(next_len, 0);
+        reader
+            .read_exact(&mut body[start..])
+            .await
+            .map_err(|_| ParseError::Malformed)?;
+        let mut terminator = [0; 2];
+        reader
+            .read_exact(&mut terminator)
+            .await
+            .map_err(|_| ParseError::Malformed)?;
+        if terminator != *b"\r\n" {
+            return Err(ParseError::Malformed);
+        }
+    }
+}
+
+async fn read_bounded_line<R>(reader: &mut R, limit: usize) -> Result<Vec<u8>, ParseError>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut line = Vec::new();
+    loop {
+        let available = reader.fill_buf().await.map_err(|_| ParseError::Io)?;
+        if available.is_empty() {
+            return Err(ParseError::Malformed);
+        }
+        let count = available
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(available.len(), |position| position + 1);
+        if line.len().saturating_add(count) > limit {
+            return Err(ParseError::TooLarge);
+        }
+        let complete = available.get(count.saturating_sub(1)) == Some(&b'\n');
+        line.extend_from_slice(&available[..count]);
+        reader.consume(count);
+        if complete {
+            return Ok(line);
+        }
+    }
+}
+
+async fn write_request_response<W>(
+    writer: &mut W,
+    persona: WebServer,
+    response: &Response,
+    request: &Request,
+    close: bool,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    if request.version == "HTTP/0.9" {
+        writer.write_all(&response.body).await?;
+        writer.flush().await
+    } else {
+        write_response(writer, persona, response, close, request.method == "HEAD").await
+    }
+}
+
 fn valid_token(token: &str) -> bool {
     !token.is_empty()
         && token
@@ -505,10 +693,11 @@ fn valid_token(token: &str) -> bool {
 }
 
 fn connection_should_close(request: &Request) -> bool {
-    request
-        .headers
-        .get("connection")
-        .is_some_and(|value| value.eq_ignore_ascii_case("close"))
+    request.version == "HTTP/0.9"
+        || request
+            .headers
+            .get("connection")
+            .is_some_and(|value| value.eq_ignore_ascii_case("close"))
         || (request.version == "HTTP/1.0"
             && !request
                 .headers
@@ -1286,19 +1475,22 @@ fn status_text(status: u16) -> &'static str {
         204 => "No Content",
         206 => "Partial Content",
         302 => "Found",
-        416 => "Range Not Satisfiable",
-        429 => "Too Many Requests",
-        503 => "Service Unavailable",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         413 => "Payload Too Large",
+        414 => "URI Too Long",
+        416 => "Range Not Satisfiable",
+        429 => "Too Many Requests",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
         202 => "Accepted",
         422 => "Unprocessable Entity",
-        502 => "Bad Gateway",
-        504 => "Gateway Timeout",
         _ => "Internal Server Error",
     }
 }
@@ -1712,6 +1904,77 @@ mod tests {
         assert_eq!(request.body, b"user");
     }
 
+    #[tokio::test]
+    async fn malformed_requests_receive_server_specific_statuses() {
+        let cases = [
+            (
+                format!("GET /{} HTTP/1.1\r\nHost: example.test\r\n\r\n", "a".repeat(8193)),
+                414,
+            ),
+            (
+                format!(
+                    "GET /{} HTTP/1.1\r\nHost: example.test\r\n\r\n",
+                    "a".repeat(MAX_HEADER_SIZE + 1)
+                ),
+                414,
+            ),
+            (
+                "GET / HTTP/2.0\r\nHost: example.test\r\nConnection: close\r\n\r\n".to_string(),
+                505,
+            ),
+            ("GET / HTTP/1.1\r\nConnection: close\r\n\r\n".to_string(), 400),
+            (
+                "POST / HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: gzip\r\nConnection: close\r\n\r\nbody".to_string(),
+                501,
+            ),
+        ];
+
+        for (request, status) in cases {
+            let response = if status == 400 {
+                exchange_raw(settings(WebServer::Nginx), "203.0.113.7:4040", &request).await
+            } else {
+                exchange(settings(WebServer::Nginx), "203.0.113.7:4040", &request).await
+            };
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status}")),
+                "{response}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn supports_absolute_targets_and_decodes_chunked_bodies() {
+        let absolute = exchange(
+            settings(WebServer::Nginx),
+            "203.0.113.8:4040",
+            "GET http://example.test/robots.txt HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(absolute.starts_with("HTTP/1.1 200"), "{absolute}");
+        assert!(absolute.contains("User-agent: *"));
+
+        let request = request_with(
+            b"POST / HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ndata\r\n0\r\n\r\n"
+                .to_vec(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(request.body, b"data");
+    }
+
+    #[tokio::test]
+    async fn handles_http_09_with_a_body_only_response() {
+        let response = exchange(
+            settings(WebServer::Nginx),
+            "203.0.113.9:4040",
+            "GET /robots.txt\r\n",
+        )
+        .await;
+        assert!(!response.starts_with("HTTP/"), "{response}");
+        assert!(response.starts_with("User-agent: *"), "{response}");
+    }
+
     #[test]
     fn decodes_form_values_and_collects_repeated_keys() {
         assert_eq!(url_decode("first+last%21"), "first last!");
@@ -1834,10 +2097,10 @@ mod tests {
         );
         assert_eq!(
             request_with(vec![b'a'; MAX_HEADER_SIZE + 1]).await,
-            Err(ParseError::TooLarge)
+            Err(ParseError::RequestUriTooLong)
         );
         let oversized = format!(
-            "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: example.test\r\nContent-Length: {}\r\n\r\n",
             MAX_BODY_SIZE + 1
         );
         assert_eq!(
@@ -1984,6 +2247,26 @@ mod tests {
     }
 
     pub(super) async fn exchange(settings: WebSettings, peer: &str, request: &str) -> String {
+        if request.contains(" HTTP/1.1\r\n")
+            && !request
+                .split("\r\n\r\n")
+                .next()
+                .unwrap_or_default()
+                .lines()
+                .any(|line| line.to_ascii_lowercase().starts_with("host:"))
+        {
+            let (line, rest) = request.split_once("\r\n").unwrap_or((request, ""));
+            return exchange_raw(
+                settings,
+                peer,
+                &format!("{line}\r\nHost: example.test\r\n{rest}"),
+            )
+            .await;
+        }
+        exchange_raw(settings, peer, request).await
+    }
+
+    async fn exchange_raw(settings: WebSettings, peer: &str, request: &str) -> String {
         let (mut client, server) = tokio::io::duplex(65536);
         let peer = peer.parse().unwrap();
         let task = tokio::spawn(async move {
@@ -2257,10 +2540,13 @@ mod tests {
         let odd = exchange(
             settings.clone(),
             "198.51.100.2:2003",
-            "GET /api/v1/session/verify?t=%22%3E%3Cscript%3E HTTP/1.1\r\nConnection: close\r\n\r\n",
+            "GET /api/v1/session/verify?t=%22%3E%3Cscript%3E HTTP/1.1\r\nHost: web.example\r\nConnection: close\r\n\r\n",
         )
         .await;
-        assert!(odd.contains("\"url\":\"/api/v1/session/verify\""));
+        assert!(
+            odd.contains("\"url\":\"http://web.example/api/v1/session/verify\""),
+            "{odd}"
+        );
         assert!(!odd.contains("script"));
 
         let acme = exchange(

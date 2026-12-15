@@ -40,7 +40,7 @@ impl Default for Persona {
             mail_distro_tag: "Ubuntu".into(),
             netbios_name: "UBUNTU-SRV".into(),
             workgroup: "WORKGROUP".into(),
-            mac: [0x02, 0x00, 0x00, 0x24, 0x04, 0x01],
+            mac: [0xfa, 0x16, 0x3e, 0x24, 0x04, 0x01],
             rdp_product: "xrdp".into(),
             rdp_version: "0.9.24".into(),
             rdp_nla: true,
@@ -83,7 +83,7 @@ impl Persona {
         let digest = digest(&SHA256, seed);
         let mut rng = SeedRng::new(digest.as_ref());
         let profile = rng.next() % 3;
-        let patch = rng.next() % 3;
+        let patch = rng.next() % 5;
 
         let (
             os_name,
@@ -103,20 +103,34 @@ impl Persona {
                     "Ubuntu 24.04.1 LTS",
                     "Ubuntu 24.04.2 LTS",
                     "Ubuntu 24.04.3 LTS",
+                    "Ubuntu 24.04.4 LTS",
+                    "Ubuntu 24.04.4 LTS",
                 ],
                 "24.04",
-                ["6.8.0-41-generic", "6.8.0-45-generic", "6.8.0-48-generic"],
+                [
+                    "6.8.0-41-generic",
+                    "6.8.0-45-generic",
+                    "6.8.0-48-generic",
+                    "6.8.0-59-generic",
+                    "6.8.0-63-generic",
+                ],
                 [
                     "9.6p1 Ubuntu-3ubuntu13.5",
                     "9.6p1 Ubuntu-3ubuntu13.8",
                     "9.6p1 Ubuntu-3ubuntu13.9",
+                    "9.6p1 Ubuntu-3ubuntu13.13",
+                    "9.6p1 Ubuntu-3ubuntu13.14",
                 ],
                 [
                     "5.5.5-10.11.8-MariaDB-0ubuntu0.24.04.1",
                     "5.5.5-10.11.10-MariaDB-0ubuntu0.24.04.1",
                     "5.5.5-10.11.11-MariaDB-0ubuntu0.24.04.1",
+                    "5.5.5-10.11.13-MariaDB-0ubuntu0.24.04.1",
+                    "5.5.5-10.11.14-MariaDB-0ubuntu0.24.04.1",
                 ],
                 [
+                    "nginx/1.24.0 (Ubuntu)",
+                    "nginx/1.24.0 (Ubuntu)",
                     "nginx/1.24.0 (Ubuntu)",
                     "nginx/1.24.0 (Ubuntu)",
                     "nginx/1.24.0 (Ubuntu)",
@@ -130,24 +144,34 @@ impl Persona {
                     "Ubuntu 22.04.4 LTS",
                     "Ubuntu 22.04.5 LTS",
                     "Ubuntu 22.04.5 LTS",
+                    "Ubuntu 22.04.5 LTS",
+                    "Ubuntu 22.04.5 LTS",
                 ],
                 "22.04",
                 [
                     "5.15.0-105-generic",
                     "5.15.0-119-generic",
                     "5.15.0-124-generic",
+                    "5.15.0-139-generic",
+                    "5.15.0-140-generic",
                 ],
                 [
                     "8.9p1 Ubuntu-3ubuntu0.10",
                     "8.9p1 Ubuntu-3ubuntu0.11",
                     "8.9p1 Ubuntu-3ubuntu0.13",
+                    "8.9p1 Ubuntu-3ubuntu0.17",
+                    "8.9p1 Ubuntu-3ubuntu0.18",
                 ],
                 [
                     "5.5.5-10.6.18-MariaDB-0ubuntu0.22.04.1",
                     "5.5.5-10.6.19-MariaDB-0ubuntu0.22.04.1",
                     "5.5.5-10.6.20-MariaDB-0ubuntu0.22.04.1",
+                    "5.5.5-10.6.28-MariaDB-0ubuntu0.22.04.1",
+                    "5.5.5-10.6.30-MariaDB-0ubuntu0.22.04.1",
                 ],
                 [
+                    "nginx/1.18.0 (Ubuntu)",
+                    "nginx/1.18.0 (Ubuntu)",
                     "nginx/1.18.0 (Ubuntu)",
                     "nginx/1.18.0 (Ubuntu)",
                     "nginx/1.18.0 (Ubuntu)",
@@ -161,20 +185,38 @@ impl Persona {
                     "Debian GNU/Linux 12 (bookworm)",
                     "Debian GNU/Linux 12 (bookworm)",
                     "Debian GNU/Linux 12 (bookworm)",
+                    "Debian GNU/Linux 12 (bookworm)",
+                    "Debian GNU/Linux 12 (bookworm)",
                 ],
                 "12",
-                ["6.1.0-18-amd64", "6.1.0-21-amd64", "6.1.0-25-amd64"],
+                [
+                    "6.1.0-18-amd64",
+                    "6.1.0-21-amd64",
+                    "6.1.0-25-amd64",
+                    "6.1.0-32-amd64",
+                    "6.1.0-35-amd64",
+                ],
                 [
                     "9.2p1 Debian-2+deb12u2",
                     "9.2p1 Debian-2+deb12u3",
                     "9.2p1 Debian-2+deb12u5",
+                    "9.2p1 Debian-2+deb12u9",
+                    "9.2p1 Debian-2+deb12u10",
                 ],
                 [
                     "5.5.5-10.11.6-MariaDB-0+deb12u1",
                     "5.5.5-10.11.8-MariaDB-0+deb12u1",
                     "5.5.5-10.11.11-MariaDB-0+deb12u1",
+                    "5.5.5-10.11.13-MariaDB-0+deb12u1",
+                    "5.5.5-10.11.14-MariaDB-0+deb12u1",
                 ],
-                ["nginx/1.22.1", "nginx/1.22.1", "nginx/1.22.1"],
+                [
+                    "nginx/1.22.1",
+                    "nginx/1.22.1",
+                    "nginx/1.22.1",
+                    "nginx/1.22.1",
+                    "nginx/1.22.1",
+                ],
                 "Debian",
             ),
         };
@@ -183,7 +225,7 @@ impl Persona {
         for byte in &mut mac {
             *byte = rng.next() as u8;
         }
-        mac[0] = (mac[0] | 0x02) & 0xfe;
+        mac[..3].copy_from_slice(&[0xfa, 0x16, 0x3e]);
         let hostnames = ["WEB01", "FILE-SRV", "APP-SERVER", "SRV01", "MAIL01"];
         let workgroups = ["WORKGROUP", "OFFICE", "HOME", "CORP"];
         let rdp_version = match profile {
@@ -289,5 +331,16 @@ mod tests {
             first.host_seed(),
             Persona::from_seed(b"deployment-b").host_seed()
         );
+    }
+
+    #[test]
+    fn persona_macs_use_the_neutron_prefix_and_remain_seeded() {
+        let first = Persona::from_seed(b"deployment-a");
+        let repeated = Persona::from_seed(b"deployment-a");
+        let different = Persona::from_seed(b"deployment-b");
+
+        assert_eq!(&first.mac[..3], &[0xfa, 0x16, 0x3e]);
+        assert_eq!(first.mac, repeated.mac);
+        assert_ne!(first.mac, different.mac);
     }
 }
