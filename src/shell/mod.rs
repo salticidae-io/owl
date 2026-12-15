@@ -128,7 +128,6 @@ pub struct Shell {
     killed_processes: BTreeSet<u32>,
     local_address: IpAddr,
     peer_address: String,
-    boot_seconds: u64,
     started: Instant,
     pending_pipe_data: String,
     input: String,
@@ -199,7 +198,6 @@ impl Shell {
         if username != "root" && username != "ubuntu" {
             let _ = fs.mkdir(&home);
         }
-        let boot_seconds = seeded_uptime_seconds(&username, &hostname);
         Self {
             origin_host: hostname.clone(),
             fs,
@@ -231,7 +229,6 @@ impl Shell {
             killed_processes: BTreeSet::new(),
             local_address: "10.0.0.10".parse().expect("static IP address"),
             peer_address: "10.0.0.1".into(),
-            boot_seconds,
             started: Instant::now(),
             pending_pipe_data: String::new(),
             input: String::new(),
@@ -1497,18 +1494,19 @@ impl Shell {
             "ps" => {
                 let extras = self.visible_processes();
                 output.push_str(&if args.iter().any(|arg| arg == "-ef" || arg == "-e" || arg == "-f") {
-                    procs::ps_ef_for_session(self.web_server, &extras)
+                    procs::ps_ef_for_session(self.web_server, &extras, self.ages())
                 } else {
-                    procs::ps_aux_for_session(self.web_server, &extras)
+                    procs::ps_aux_for_session(self.web_server, &extras, self.ages())
                 });
             }
             "top" => output.push_str(&procs::top_for_session(
                 self.web_server,
                 &self.visible_processes(),
-                self.uptime_seconds(),
+                self.ages(),
                 if self.gpu.is_some() { 524_288 } else { 2_000 },
             )),
             "uptime" => output.push_str(&self.uptime_output()),
+            "date" => output.push_str(&date_output(&args[1..])),
             "w" => output.push_str(&format!(
                 "{}\nUSER     TTY      FROM             LOGIN@   IDLE   JCPU   PCPU WHAT\n{:<8} pts/0    {:<16} {}    0.00s  0.02s  0.00s -bash\n",
                 self.uptime_output().trim_end(), self.username, self.peer_address, clock_time()
@@ -1782,19 +1780,21 @@ impl Shell {
     }
 
     fn uptime_seconds(&self) -> u64 {
-        self.boot_seconds
-            .saturating_add(self.started.elapsed().as_secs())
+        host_uptime_seconds(&self.hostname)
+    }
+
+    fn ages(&self) -> procs::Ages {
+        procs::Ages {
+            host: self.uptime_seconds(),
+            session: self.started.elapsed().as_secs(),
+        }
     }
 
     fn uptime_output(&self) -> String {
-        let uptime = self.uptime_seconds();
-        let hours = uptime / 3_600;
         format!(
-            " {} up {} days, {:>2}:{:02},  1 user,  load average: 0.02, 0.04, 0.01\n",
+            " {} up {},  1 user,  load average: 0.02, 0.04, 0.01\n",
             clock_time(),
-            uptime / 86_400,
-            hours % 24,
-            (uptime / 60) % 60
+            procs::uptime_span(self.uptime_seconds())
         )
     }
 
@@ -1981,8 +1981,10 @@ impl Shell {
                 | "tar" | "base64" | "ps" | "top" | "df" | "free" | "ip" | "ifconfig" | "nproc"
                 | "lscpu" | "arch" | "systemctl" | "crontab" | "grep" | "head" | "tail" | "wc"
                 | "printf" | "env" | "uname" | "hostname" | "id" | "whoami" | "which" | "sed"
-                | "find" | "sleep" | "true" | "false" | "kill" | "pkill" | "killall" | "pgrep"
-                | "md5sum" | "sha1sum" | "sha256sum" | "sudo" | "su" => Some("/usr/bin/"),
+                | "date" | "uptime" | "find" | "sleep" | "true" | "false" | "kill" | "pkill"
+                | "killall" | "pgrep" | "md5sum" | "sha1sum" | "sha256sum" | "sudo" | "su" => {
+                    Some("/usr/bin/")
+                }
                 "ssh" | "scp" | "ping" if self.extras.network.is_some() => Some("/usr/bin/"),
                 "ladder" | "burrow" | "tumbler" if self.extras.games.is_some() => {
                     Some("/usr/games/")
@@ -2229,8 +2231,52 @@ impl Shell {
     fn systemctl_output(&self, args: &[String]) -> String {
         match args.first().map(String::as_str) {
             Some("is-active") => "active\n".into(),
-            Some("status") => format!("● {}.service - {}\n     Loaded: loaded (/lib/systemd/system/{}.service; enabled)\n     Active: active (running)\n", args.get(1).map_or("owl", String::as_str), args.get(1).map_or("owl", String::as_str), args.get(1).map_or("owl", String::as_str)),
-            Some("list-units") => "  UNIT                        LOAD   ACTIVE SUB     DESCRIPTION\n  owl.service                 loaded active running owl honeypot\n".into(),
+            Some("status") => match args.get(1) {
+                Some(unit) => {
+                    let unit = unit.trim_end_matches(".service");
+                    format!(
+                        "● {unit}.service - {unit}\n     Loaded: loaded (/lib/systemd/system/{unit}.service; enabled)\n     Active: active (running)\n"
+                    )
+                }
+                // With no unit, systemctl describes the whole system.
+                None => format!(
+                    "● {}\n    State: running\n    Units: {} loaded (incl. loaded aliases)\n     Jobs: 0 queued\n   Failed: 0 units\n",
+                    self.hostname,
+                    260 + persona::get().host_seed() % 40
+                ),
+            },
+            Some("list-units") => {
+                let web = match self.web_server {
+                    WebServer::Nginx => (
+                        "nginx.service",
+                        "A high performance web server and a reverse proxy server",
+                    ),
+                    WebServer::Apache => ("apache2.service", "The Apache HTTP Server"),
+                };
+                let mut output = String::from(
+                    "  UNIT                        LOAD   ACTIVE SUB     DESCRIPTION\n",
+                );
+                for (unit, description) in [
+                    (
+                        "cron.service",
+                        "Regular background program processing daemon",
+                    ),
+                    ("dbus.service", "D-Bus System Message Bus"),
+                    ("mariadb.service", "MariaDB database server"),
+                    web,
+                    ("rsyslog.service", "System Logging Service"),
+                    ("smbd.service", "Samba SMB Daemon"),
+                    ("ssh.service", "OpenBSD Secure Shell server"),
+                    ("systemd-journald.service", "Journal Service"),
+                    ("systemd-logind.service", "User Login Management"),
+                    ("xrdp.service", "xrdp daemon"),
+                ] {
+                    output.push_str(&format!(
+                        "  {unit:<27} loaded active running {description}\n"
+                    ));
+                }
+                output
+            }
             _ => String::new(),
         }
     }
@@ -2460,14 +2506,76 @@ fn last_login(host: &str) -> String {
     }
 }
 
-fn seeded_uptime_seconds(username: &str, hostname: &str) -> u64 {
-    let digest = ring::digest::digest(
-        &ring::digest::SHA256,
-        format!("{username}:{hostname}").as_bytes(),
+/// What `date` prints: the default form, or a `+FORMAT` built from the
+/// conversions scripts actually use. An unknown conversion is left as typed.
+fn date_output(args: &[String]) -> String {
+    let now = time::OffsetDateTime::now_utc();
+    let weekday = &now.weekday().to_string()[..3];
+    let month = &now.month().to_string()[..3];
+    let Some(format) = args.iter().find_map(|arg| arg.strip_prefix('+')) else {
+        return format!(
+            "{weekday} {month} {:>2} {:02}:{:02}:{:02} UTC {}\n",
+            now.day(),
+            now.hour(),
+            now.minute(),
+            now.second(),
+            now.year()
+        );
+    };
+    let date = format!(
+        "{}-{:02}-{:02}",
+        now.year(),
+        u8::from(now.month()),
+        now.day()
     );
-    let bytes = digest.as_ref();
-    let seed = u64::from(u16::from_be_bytes([bytes[0], bytes[1]]));
-    86_400 + seed % (15 * 86_400)
+    let clock = format!("{:02}:{:02}:{:02}", now.hour(), now.minute(), now.second());
+    let mut output = String::new();
+    let mut chars = format.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            output.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('Y') => output.push_str(&now.year().to_string()),
+            Some('m') => output.push_str(&format!("{:02}", u8::from(now.month()))),
+            Some('d') => output.push_str(&format!("{:02}", now.day())),
+            Some('e') => output.push_str(&format!("{:>2}", now.day())),
+            Some('H') => output.push_str(&format!("{:02}", now.hour())),
+            Some('M') => output.push_str(&format!("{:02}", now.minute())),
+            Some('S') => output.push_str(&format!("{:02}", now.second())),
+            Some('j') => output.push_str(&format!("{:03}", now.ordinal())),
+            Some('s') => output.push_str(&now.unix_timestamp().to_string()),
+            Some('F') => output.push_str(&date),
+            Some('T') => output.push_str(&clock),
+            Some('R') => output.push_str(&clock[..5]),
+            Some('a') => output.push_str(weekday),
+            Some('b' | 'h') => output.push_str(month),
+            Some('Z') => output.push_str("UTC"),
+            Some('z') => output.push_str("+0000"),
+            Some('n') => output.push('\n'),
+            Some('%') => output.push('%'),
+            Some(other) => {
+                output.push('%');
+                output.push(other);
+            }
+            None => output.push('%'),
+        }
+    }
+    output.push('\n');
+    output
+}
+
+/// Seconds since `hostname` last booted. Each host reboots on its own
+/// cycle of 30 to 120 days, set by the persona, so the figure differs between
+/// sensors, keeps counting between sessions and survives a restart of owl.
+fn host_uptime_seconds(hostname: &str) -> u64 {
+    let seed = crate::lures::maze::hash(persona::get().host_seed(), hostname.as_bytes());
+    let period = (30 + seed % 91) * 86_400;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    600 + (now + (seed >> 8) % period) % period
 }
 
 fn is_mode(value: &str) -> bool {
@@ -2489,6 +2597,7 @@ fn system_command_name(command: &str) -> Option<&str> {
         "chmod",
         "cp",
         "curl",
+        "date",
         "df",
         "echo",
         "env",
@@ -3249,6 +3358,86 @@ mod tests {
         assert!(gpu_disk.contains("/dev/vda1"));
         assert!(gpu_disk.contains("2.0T"));
         assert!(accelerated.run_line("free -g").text.contains("512"));
+    }
+
+    #[test]
+    fn canned_output_never_names_the_honeypot() {
+        let gpu = FakeGpu::from_seed(Some("A100"), 1, b"giveaway test").unwrap();
+        let mut shell = Shell::new_with_web_server("root", "web01", WebServer::Nginx).with_gpu(gpu);
+        for command in [
+            "systemctl list-units",
+            "systemctl status",
+            "systemctl status nginx",
+            "ps aux",
+            "ps -ef",
+            "top",
+            "uptime",
+            "w",
+            "id",
+            "env",
+            "uname -a",
+            "df -h",
+            "free -m",
+            "ip addr",
+            "cat /etc/passwd",
+            "cat /etc/os-release",
+            "cat /proc/version",
+            "ls -la /",
+            "ls -la /etc",
+            "crontab -l",
+            "nvidia-smi",
+            "nvidia-smi -q",
+            "nvcc --version",
+            "date",
+        ] {
+            let text = shell.run_line(command).text.to_ascii_lowercase();
+            assert!(!text.contains("owl"), "{command}: {text}");
+            assert!(!text.contains("honeypot"), "{command}: {text}");
+            assert!(!text.contains("####"), "{command}: {text}");
+        }
+        let units = shell.run_line("systemctl list-units").text;
+        assert!(units.contains("ssh.service"));
+        assert!(units.contains("nginx.service"));
+        assert!(shell.run_line("systemctl status").text.contains("web01"));
+        let nvcc = shell.run_line("nvcc --version").text;
+        assert!(nvcc.contains("/compiler.34097967_0"), "{nvcc}");
+        let query = shell.run_line("nvidia-smi -q").text;
+        assert!(
+            query.contains("Product Brand                   : NVIDIA\n"),
+            "{query}"
+        );
+    }
+
+    #[test]
+    fn date_prints_the_real_time_in_the_usual_formats() {
+        let mut shell = Shell::new_with_web_server("ubuntu", "ubuntu", WebServer::Nginx);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let epoch: u64 = shell.run_line("date +%s").text.trim().parse().unwrap();
+        assert!(epoch.abs_diff(now) <= 2);
+        let plain = shell.run_line("date").text;
+        assert!(plain.contains(" UTC 20"), "{plain}");
+        assert_eq!(plain.split_whitespace().count(), 6);
+        let iso = shell.run_line("date -u '+%Y-%m-%d %H:%M:%S'").text;
+        assert_eq!(iso.len(), 20, "{iso}");
+        assert_eq!(
+            shell.run_line("date +%F").text,
+            iso[..10].to_string() + "\n"
+        );
+        assert!(shell.run_line("which date").text.contains("/usr/bin/date"));
+    }
+
+    #[test]
+    fn uptime_follows_the_host_not_the_session() {
+        let mut first = Shell::new_with_web_server("ubuntu", "web01", WebServer::Nginx);
+        let mut second = Shell::new_with_web_server("root", "web01", WebServer::Nginx);
+        let uptime = |shell: &mut Shell| shell.uptime_seconds();
+        // Two logins to one host agree, whoever logs in; another host differs.
+        assert!(uptime(&mut first).abs_diff(uptime(&mut second)) <= 2);
+        let other = Shell::new_with_web_server("ubuntu", "db02", WebServer::Nginx);
+        assert_ne!(first.uptime_seconds() / 60, other.uptime_seconds() / 60);
     }
 
     #[test]

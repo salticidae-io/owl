@@ -611,7 +611,7 @@ impl Shell {
         procs::top_for_session(
             self.web_server,
             &self.visible_processes(),
-            self.uptime_seconds(),
+            self.ages(),
             if self.gpu.is_some() { 524_288 } else { 2_000 },
         )
     }

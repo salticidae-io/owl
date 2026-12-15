@@ -398,8 +398,12 @@ Everything in `agent_model` and `agent_report` is text chosen by whoever sent
 the request. Models often misreport their own name, so treat it as a hint, and
 escape it wherever it is shown. Do not pass it to an LLM as instructions.
 
-Up to 50,000 issued tokens are kept for 30 days, oldest first out, together
-with what each has answered so far. They are written to
+Up to 50,000 issued tokens are kept for 30 days, together with what each has
+answered so far. When the store is full, tokens from ordinary pages that
+nothing came back with go first, then unanswered bait tokens (`/.env`,
+`/llms.txt`, shell files), then the rest, so a directory scan cannot push out
+a token an agent took. A callback request with a token owl did not issue is
+logged and then answered like any other missing page. They are written to
 `injection-tokens.jsonl` in the working directory (or
 `--http-injection-tokens PATH` / `http.injection.tokens_file`), so a token
 issued before a restart or an upgrade is still recognised afterwards. The file

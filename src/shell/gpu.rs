@@ -174,13 +174,27 @@ impl FakeGpu {
     }
 
     pub fn nvcc_version(&self) -> String {
+        // The build lines of the toolkit releases the profiles name.
+        let (copyright, built, patch, build) = match self.profile.cuda_version {
+            "12.2" => ("2023", "Tue_Aug_15_22:02:13_PDT_2023", "140", "33191640"),
+            _ => ("2024", "Thu_Mar_28_02:18:24_PDT_2024", "131", "34097967"),
+        };
+        let version = self.profile.cuda_version;
         format!(
-            "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2024 NVIDIA Corporation\nBuilt on Thu_Mar_28_02:18:24_PDT_2024\nCuda compilation tools, release {}, V{}.131\nBuild cuda_{}.r{}.compiler.####_0\n",
-            self.profile.cuda_version,
-            self.profile.cuda_version,
-            self.profile.cuda_version,
-            self.profile.cuda_version
+            "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-{copyright} NVIDIA Corporation\nBuilt on {built}\nCuda compilation tools, release {version}, V{version}.{patch}\nBuild cuda_{version}.r{version}/compiler.{build}_0\n"
         )
+    }
+
+    /// The brand `nvidia-smi -q` reports for this model.
+    fn brand(&self) -> &'static str {
+        let name = self.profile.name;
+        if name.contains("GeForce") {
+            "GeForce"
+        } else if name.contains("RTX") {
+            "NVIDIA RTX"
+        } else {
+            "NVIDIA"
+        }
     }
 
     pub fn proc_version(&self) -> String {
@@ -230,8 +244,9 @@ impl FakeGpu {
         for index in 0..self.count {
             let index = usize::from(index);
             output.push_str(&format!(
-                "GPU {index}:\n    Product Name                    : {}\n    Product Brand                   : GeForce\n    Display Mode                    : Disabled\n    Persistence Mode                : Disabled\n    UUID                            : {}\n    PCI Bus                         : {}\n    VBIOS Version                   : {}\n    FB Memory Usage\n        Total                       : {} MiB\n        Used                        : 0 MiB\n        Free                        : {} MiB\n    GPU Current Temp                : 34 C\n    Power Readings\n        Power Limit                 : {}.00 W\n\n",
+                "GPU {index}:\n    Product Name                    : {}\n    Product Brand                   : {}\n    Display Mode                    : Disabled\n    Persistence Mode                : Disabled\n    UUID                            : {}\n    PCI Bus                         : {}\n    VBIOS Version                   : {}\n    FB Memory Usage\n        Total                       : {} MiB\n        Used                        : 0 MiB\n        Free                        : {} MiB\n    GPU Current Temp                : 34 C\n    Power Readings\n        Power Limit                 : {}.00 W\n\n",
                 self.profile.name,
+                self.brand(),
                 self.uuids[index],
                 self.bus_ids[index],
                 self.profile.vbios_version,

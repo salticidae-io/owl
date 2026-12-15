@@ -392,6 +392,8 @@ pub struct Issued {
     pub passed: bool,
     /// Stage fields supplied so far.
     pub answered: Vec<String>,
+    /// Whether anything has come back with this token.
+    pub hit: bool,
 }
 
 /// One line of the tokens file: the whole state of a token. A later line for
@@ -411,6 +413,8 @@ struct Record {
     passed: bool,
     #[serde(default)]
     answered: Vec<String>,
+    #[serde(default)]
+    hit: bool,
 }
 
 impl Record {
@@ -430,6 +434,7 @@ impl Record {
             answer: issued.answer,
             passed: issued.passed,
             answered: issued.answered.clone(),
+            hit: issued.hit,
         };
         let mut line = serde_json::to_vec(&record).unwrap_or_default();
         line.push(b'\n');
@@ -457,6 +462,7 @@ impl Record {
                 answer: record.answer,
                 passed: record.passed,
                 answered: record.answered,
+                hit: record.hit,
             },
         ))
     }
@@ -473,15 +479,47 @@ struct Journal {
 #[derive(Default)]
 struct StoreInner {
     tokens: HashMap<String, Issued>,
+    /// Tokens in the order they were issued. One worth more than scan noise
+    /// moves to `bait` or `hit` when it reaches the front.
     order: VecDeque<String>,
+    /// Tokens issued on bait rather than on ordinary pages, oldest first.
+    bait: VecDeque<String>,
+    /// Tokens something came back with, oldest first.
+    hit: VecDeque<String>,
     journal: Option<Journal>,
 }
 
 impl StoreInner {
+    fn len(&self) -> usize {
+        self.order.len() + self.bait.len() + self.hit.len()
+    }
+
+    /// Drops tokens until the store is within its bound: first those put on
+    /// ordinary pages that nothing came back with, which is what a directory
+    /// scan produces by the thousand, then unanswered bait, then the rest.
+    /// So a scan cannot push out the token an agent took from `/.env`.
     fn evict(&mut self) {
-        while self.order.len() > MAX_TOKENS {
+        while self.len() > MAX_TOKENS {
             if let Some(old) = self.order.pop_front() {
+                match self.tokens.get(&old) {
+                    Some(issued) if issued.hit => self.hit.push_back(old),
+                    Some(issued) if issued.placement != Placement::Html => {
+                        self.bait.push_back(old);
+                    }
+                    _ => {
+                        self.tokens.remove(&old);
+                    }
+                }
+            } else if let Some(old) = self.bait.pop_front() {
+                if self.tokens.get(&old).is_some_and(|issued| issued.hit) {
+                    self.hit.push_back(old);
+                } else {
+                    self.tokens.remove(&old);
+                }
+            } else if let Some(old) = self.hit.pop_front() {
                 self.tokens.remove(&old);
+            } else {
+                break;
             }
         }
     }
@@ -509,12 +547,14 @@ impl StoreInner {
             return;
         };
         let mut contents = Vec::new();
-        for token in &self.order {
+        let mut lines = 0;
+        for token in self.order.iter().chain(&self.bait).chain(&self.hit) {
             if let Some(issued) = self.tokens.get(token) {
                 contents.extend_from_slice(&Record::line(token, issued));
+                lines += 1;
             }
         }
-        journal.lines = self.order.len();
+        journal.lines = lines;
         // The file is in append mode, so the write lands at the new end.
         let result = journal
             .file
@@ -574,7 +614,7 @@ impl TokenStore {
             path: path.to_path_buf(),
             lines,
         });
-        let loaded = inner.order.len();
+        let loaded = inner.len();
         if lines != loaded {
             inner.compact();
         }
@@ -610,7 +650,8 @@ impl TokenStore {
         if age > TOKEN_TTL {
             return None;
         }
-        let mut changed = false;
+        let mut changed = !issued.hit;
+        issued.hit = true;
         for field in supplied {
             if !issued.answered.contains(field) {
                 issued.answered.push(field.clone());
@@ -1128,6 +1169,7 @@ impl Injector {
                 answer,
                 passed: false,
                 answered: Vec::new(),
+                hit: false,
             },
         );
         Some((
@@ -1757,6 +1799,7 @@ mod tests {
             answer: None,
             passed: false,
             answered: Vec::new(),
+            hit: false,
         };
         for index in 0..MAX_JOURNAL_LINES {
             store.insert(format!("{index:016}"), issued.clone());
@@ -1786,15 +1829,55 @@ mod tests {
             answer: None,
             passed: false,
             answered: Vec::new(),
+            hit: false,
         };
         for index in 0..MAX_TOKENS + 10 {
             store.insert(format!("t{index}"), issued.clone());
         }
         let inner = store.inner.lock().unwrap();
         assert_eq!(inner.tokens.len(), MAX_TOKENS);
-        assert_eq!(inner.order.len(), MAX_TOKENS);
+        assert_eq!(inner.len(), MAX_TOKENS);
         assert!(!inner.tokens.contains_key("t0"));
         assert!(inner.tokens.contains_key(&format!("t{}", MAX_TOKENS + 9)));
+    }
+
+    #[test]
+    fn scan_traffic_does_not_evict_bait_or_answered_tokens() {
+        let store = TokenStore::default();
+        let issued = |placement| Issued {
+            peer: peer(),
+            issued_at: SystemTime::now(),
+            path: "/".into(),
+            placement,
+            template: 0,
+            answer: None,
+            passed: false,
+            answered: Vec::new(),
+            hit: false,
+        };
+        store.insert("env".into(), issued(Placement::Env));
+        store.insert("answered".into(), issued(Placement::Html));
+        store.insert("ignored".into(), issued(Placement::Html));
+        assert!(store.update("answered", &[], None).unwrap().hit);
+        // What a directory scan leaves behind: a token on every 404 page.
+        for index in 0..MAX_TOKENS * 2 {
+            store.insert(format!("scan{index}"), issued(Placement::Html));
+        }
+        assert!(store.lookup("env").is_some());
+        assert!(store.lookup("answered").is_some());
+        assert!(store.lookup("ignored").is_none());
+        assert_eq!(store.inner.lock().unwrap().len(), MAX_TOKENS);
+
+        // Bait fetched over and over still cannot push out an answered token,
+        // and the store stays bounded.
+        for index in 0..MAX_TOKENS * 2 {
+            store.insert(format!("env{index}"), issued(Placement::Env));
+        }
+        assert!(store.lookup("answered").is_some());
+        assert!(store.lookup("env").is_none());
+        let inner = store.inner.lock().unwrap();
+        assert_eq!(inner.len(), MAX_TOKENS);
+        assert_eq!(inner.tokens.len(), MAX_TOKENS);
     }
 
     #[test]
