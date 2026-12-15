@@ -67,19 +67,20 @@ async fn serve(
 ) -> io::Result<()> {
     loop {
         let (stream, peer) = listener.accept().await?;
+        crate::rotation::note_accept(&stream);
         let service = if implicit_tls { "imaps" } else { "imap" };
         let Some(stream) = crate::central::admit(&settings.events, service, stream, peer) else {
             continue;
         };
         let settings = settings.clone();
         let acceptor = acceptor.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::persona::inherit(async move {
             if let Err(error) =
                 handle_connection(stream, peer, settings, acceptor, implicit_tls).await
             {
                 log::debug!("IMAP connection from {peer} ended: {error}");
             }
-        });
+        }));
     }
 }
 
@@ -546,9 +547,9 @@ where
     let mut reader = BufReader::new(stream);
     if greet {
         let greeting = format!(
-            "* OK [CAPABILITY {}] Dovecot ({}) ready.\r\n",
+            "* OK [CAPABILITY {}] Dovecot{} ready.\r\n",
             session.capabilities(starttls),
-            persona::get().mail_distro_tag
+            persona::get().mail_tag_suffix()
         );
         write(&mut reader, greeting.as_bytes()).await?;
     }

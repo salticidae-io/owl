@@ -20,6 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod decoys;
 mod extra;
+mod routeros;
 
 /// Stands for a dollar sign that was inside single quotes, until words are
 /// expanded.
@@ -189,7 +190,7 @@ impl Shell {
             format!("/home/{username}")
         };
         let current_persona = persona::get();
-        let mut fs = FakeFs::for_web_server_with_persona(web_server, current_persona);
+        let mut fs = FakeFs::for_web_server_with_persona(web_server, &current_persona);
         let gpu = gpu::get().cloned();
         if let Some(gpu) = &gpu {
             fs.add_gpu(gpu);
@@ -398,6 +399,9 @@ impl Shell {
         if let Some(remote) = &self.remote {
             return remote.prompt();
         }
+        if persona::get().is_routeros() {
+            return format!("[{}@MikroTik] > ", self.username);
+        }
         if let Some((name, _)) = &self.play {
             return format!("{name}> ");
         }
@@ -423,6 +427,9 @@ impl Shell {
     }
 
     pub fn greeting(&mut self) -> String {
+        if persona::get().is_routeros() {
+            return format!("{}\r\n{}", routeros::BANNER, self.prompt());
+        }
         let mut notice = String::new();
         if let Some(canary) = self.canary.as_mut()
             && let Some((text, injected)) =
@@ -1036,6 +1043,9 @@ impl Shell {
             };
         }
         let line = &self.substitute(line, depth);
+        if persona::get().is_routeros() {
+            return routeros::run(line, &self.hostname);
+        }
         let tokens = tokenize(line);
         let mut words: Vec<String> = Vec::new();
         let mut output = String::new();
@@ -1466,23 +1476,28 @@ impl Shell {
                 }
             },
             "busybox" => {
-                if args.len() == 1 {
-                    output.push_str(persona::get().busybox_banner());
-                    output.push_str(
-                        "\n\nUsage: busybox [function [arguments]...]\n   or: [function] [arguments]...\n\n",
-                    );
-                } else {
-                    let applet = args[1].rsplit('/').next().unwrap_or(&args[1]);
-                    if is_busybox_applet(applet) {
-                        let mut applet_args = args[1..].to_vec();
-                        applet_args[0] = applet.to_string();
-                        let result = self.run_command(&applet_args, stdin, depth + 1);
-                        output.push_str(&result.text);
-                        status = result.status;
+                if let Some(banner) = persona::get().busybox_banner() {
+                    if args.len() == 1 {
+                        output.push_str(banner);
+                        output.push_str(
+                            "\n\nUsage: busybox [function [arguments]...]\n   or: [function] [arguments]...\n\n",
+                        );
                     } else {
-                        output.push_str(&format!("{applet}: applet not found\n"));
-                        status = 127;
+                        let applet = args[1].rsplit('/').next().unwrap_or(&args[1]);
+                        if is_busybox_applet(applet) {
+                            let mut applet_args = args[1..].to_vec();
+                            applet_args[0] = applet.to_string();
+                            let result = self.run_command(&applet_args, stdin, depth + 1);
+                            output.push_str(&result.text);
+                            status = result.status;
+                        } else {
+                            output.push_str(&format!("{applet}: applet not found\n"));
+                            status = 127;
+                        }
                     }
+                } else {
+                    output.push_str("bash: busybox: command not found\n");
+                    status = 127;
                 }
             }
             "head" | "tail" | "grep" | "egrep" | "fgrep" | "wc" => {
@@ -2899,7 +2914,9 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::Shell;
     use crate::config::WebServer;
+    use crate::persona::{self, Persona};
     use crate::shell::gpu::FakeGpu;
+    use std::sync::Arc;
 
     #[test]
     fn returns_fake_system_command_output() {
@@ -2946,6 +2963,73 @@ mod tests {
             assert!(bytes.starts_with(b"\x7fELF\x02\x01\x01"), "{path}");
             assert_eq!(&bytes[18..20], &[0x3e, 0x00], "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn busybox_is_missing_for_profiles_without_it() {
+        for os_id in ["rhel", "arch"] {
+            let persona = (0u32..10_000)
+                .map(|seed| Persona::from_seed(&seed.to_be_bytes()))
+                .find(|persona| persona.os_id == os_id)
+                .expect("profile should be reachable");
+            persona::scope(Some(Arc::new(persona)), async {
+                let mut shell = Shell::new_with_web_server("ubuntu", "ubuntu", WebServer::Nginx);
+                let result = shell.run_line("busybox");
+                assert_eq!(result.status, 127);
+                assert_eq!(result.text, "bash: busybox: command not found\n");
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn routeros_shell_uses_mikrotik_prompt_commands_and_exit() {
+        let persona = Persona::for_kind(crate::persona::PersonaKind::MikroTik, b"router-test");
+        persona::scope(Some(Arc::new(persona)), async {
+            let mut shell = Shell::new_with_web_server("user", "router", WebServer::Nginx);
+            assert_eq!(shell.prompt(), "[user@MikroTik] > ");
+            assert!(shell.greeting().contains("MikroTik RouterOS"));
+            for command in [
+                "/system resource print",
+                "/system identity print",
+                "/system routerboard print",
+                "/system package print",
+                "/ip address print",
+                "/ip cloud print",
+                "/ip service print",
+                "/interface print",
+                "/user print",
+                "/export",
+                "/ip firewall filter print",
+            ] {
+                assert_eq!(shell.run_line(command).status, 0, "{command}");
+            }
+            assert!(
+                shell
+                    .run_line("/system resource print")
+                    .text
+                    .contains("uptime:")
+            );
+            assert!(
+                shell
+                    .run_line("/system identity print")
+                    .text
+                    .contains("name: router")
+            );
+            assert!(
+                shell
+                    .run_line("/ip cloud print")
+                    .text
+                    .contains("ddns-enabled: no")
+            );
+            let unknown = shell.run_line("uname -a");
+            assert_eq!(unknown.status, 1);
+            assert_eq!(unknown.text, "bad command name uname (line 1 column 1)\n");
+            let quit = shell.run_line("quit");
+            assert!(quit.exit);
+            assert_eq!(quit.text, "");
+        })
+        .await;
     }
 
     #[test]

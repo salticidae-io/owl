@@ -63,65 +63,6 @@
         - owl_fwknop_enabled | default(false) | bool
         - owl_fwknop_knock | default(true) | bool
 
-    - name: Send the SPA knock using a temporary private client config
-      when:
-        - owl_fwknop_enabled | default(false) | bool
-        - owl_fwknop_knock | default(true) | bool
-        - not ansible_check_mode
-      block:
-        - name: Create a temporary fwknop client config file
-          ansible.builtin.tempfile:
-            state: file
-            prefix: owl-fwknop-
-            suffix: .rc
-          delegate_to: localhost
-          register: owl_fwknop_client_config
-
-        - name: Write the temporary fwknop client config
-          ansible.builtin.copy:
-            dest: "{{ owl_fwknop_client_config.path }}"
-            content: |
-              [default]
-              USE_HMAC Y
-              KEY_BASE64 {{ owl_fwknop_key }}
-              HMAC_KEY_BASE64 {{ owl_fwknop_hmac_key }}
-            mode: "0600"
-          delegate_to: localhost
-          no_log: true
-
-        - name: Send an SPA packet to open the administrative SSH port
-          ansible.builtin.command:
-            argv:
-              - fwknop
-              - --rc-file
-              - "{{ owl_fwknop_client_config.path }}"
-              - --no-save-args
-              - --access
-              - "tcp/{{ owl_fwknop_protected_port | default(ansible_port | default(22)) }}"
-              - --resolve-ip-https
-              - --wget-cmd
-              - "{{ owl_fwknop_wget_dir }}/wget"
-              - --destination
-              - "{{ ansible_host | default(inventory_hostname) }}"
-              - --server-port
-              - "{{ owl_fwknop_spa_port | default(62201) }}"
-              - --server-proto
-              - udp
-              - --use-hmac
-          delegate_to: localhost
-          no_log: true
-          changed_when: true
-
-      always:
-        - name: Remove the temporary fwknop client config
-          ansible.builtin.file:
-            path: "{{ owl_fwknop_client_config.path }}"
-            state: absent
-          delegate_to: localhost
-          when:
-            - owl_fwknop_client_config is defined
-            - owl_fwknop_client_config.path is defined
-
 - name: Resolve the owl release on the controller
   hosts: localhost
   connection: local
@@ -195,9 +136,19 @@
 - name: Deploy owl to honeypots
   hosts: owl
   become: "{{ (owl_install_mode | default('system')) == 'system' }}"
-  gather_facts: true
+  gather_facts: false
   serial: "{{ owl_serial | default(1) }}"
   max_fail_percentage: 0
+  pre_tasks:
+    - name: Send this host's fwknop SPA knock before connecting
+      ansible.builtin.include_tasks: tasks/fwknop_knock.yml
+      when:
+        - owl_fwknop_enabled | default(false) | bool
+        - owl_fwknop_knock | default(true) | bool
+
+    - name: Gather facts after opening the SSH port
+      ansible.builtin.setup:
+
   tasks:
     - name: Validate the installation mode
       ansible.builtin.assert:

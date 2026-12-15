@@ -24,19 +24,20 @@ pub async fn serve(
     log::info!("Telnet honeypot listening on {address}");
     loop {
         let (stream, peer) = listener.accept().await?;
+        crate::rotation::note_accept(&stream);
         let Some(stream) = crate::central::admit(&events, "telnet", stream, peer) else {
             continue;
         };
         let events = events.clone();
         let hostname = hostname.clone();
         let extras = extras.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::persona::inherit(async move {
             if let Err(error) =
                 handle_client(stream, peer, events, hostname, web_server, extras).await
             {
                 log::debug!("Telnet client {peer} disconnected: {error}");
             }
-        });
+        }));
     }
 }
 

@@ -75,15 +75,16 @@ pub async fn serve_session(listener: TcpListener, events: EventLogger) -> io::Re
     log::info!("NetBIOS session service listening on {address}");
     loop {
         let (stream, peer) = listener.accept().await?;
+        crate::rotation::note_accept(&stream);
         let Some(stream) = crate::central::admit(&events, "netbios", stream, peer) else {
             continue;
         };
         let events = events.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::persona::inherit(async move {
             if let Err(error) = handle_session(stream, peer, events).await {
                 log::debug!("NetBIOS session from {peer} ended: {error}");
             }
-        });
+        }));
     }
 }
 

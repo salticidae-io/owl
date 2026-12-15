@@ -5,6 +5,7 @@ pub(crate) mod sftp;
 use crate::config::WebServer;
 use crate::events::EventLogger;
 use crate::lures::injection::Injector;
+use crate::persona::Persona;
 use crate::services::ssh::recording::Recorder;
 use crate::services::ssh::scp::ScpSession;
 use crate::services::ssh::sftp::{SftpSession, Upload};
@@ -67,6 +68,338 @@ pub(crate) fn openssh_preferred() -> russh::Preferred {
             russh::mac::HMAC_SHA1,
         ]),
         compression: Cow::Borrowed(&[russh::compression::NONE, russh::compression::ZLIB_LEGACY]),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AlgorithmFamily {
+    OpenSsh,
+    DebianBeforeOpenSsh96,
+    Rhel9,
+    Rhel8,
+    Arch,
+    CentOs7,
+    RouterOs,
+}
+
+impl AlgorithmFamily {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenSsh => "openssh-modern",
+            Self::DebianBeforeOpenSsh96 => "debian-openssh-8",
+            Self::Rhel9 => "rhel9-openssh-8.7",
+            Self::Rhel8 => "rhel8-openssh-8.0",
+            Self::Arch => "arch-openssh-10",
+            Self::CentOs7 => "centos7-openssh-7.4",
+            Self::RouterOs => "routeros",
+        }
+    }
+}
+
+fn openssh_version(persona: &Persona) -> Option<(u8, u8)> {
+    let version = persona.ssh_banner.split_once("OpenSSH_")?.1;
+    let (major, minor) = version.split_once('.')?;
+    let minor = minor
+        .chars()
+        .take_while(|character| character.is_ascii_digit())
+        .collect::<String>();
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+fn algorithm_family(persona: &Persona) -> AlgorithmFamily {
+    if persona.os_id == "routeros" {
+        return AlgorithmFamily::RouterOs;
+    }
+
+    match (persona.os_id.as_str(), openssh_version(persona)) {
+        ("debian", Some((8, 4) | (7, 9))) => AlgorithmFamily::DebianBeforeOpenSsh96,
+        ("rhel", Some((8, 7))) => AlgorithmFamily::Rhel9,
+        ("rhel", Some((8, 0))) => AlgorithmFamily::Rhel8,
+        ("arch", Some((10, 0))) => AlgorithmFamily::Arch,
+        ("centos", Some((7, 4))) => AlgorithmFamily::CentOs7,
+        _ => AlgorithmFamily::OpenSsh,
+    }
+}
+
+pub(crate) fn algorithm_family_name(persona: &Persona) -> &'static str {
+    algorithm_family(persona).as_str()
+}
+
+fn configured_preferred(
+    kex_names: &[&str],
+    key: Vec<russh::keys::Algorithm>,
+    cipher_names: &[&str],
+    mac_names: &[&str],
+    compression_names: &[&str],
+) -> russh::Preferred {
+    let kex = kex_names
+        .iter()
+        .map(|name| match *name {
+            "ext-info-s" => russh::kex::EXTENSION_SUPPORT_AS_SERVER,
+            "kex-strict-s-v00@openssh.com" => russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+            name => russh::kex::Name::try_from(name)
+                .expect("configured SSH KEX algorithms must be supported by russh"),
+        })
+        .collect();
+    let cipher = cipher_names
+        .iter()
+        .map(|name| {
+            russh::cipher::Name::try_from(*name)
+                .unwrap_or_else(|_| panic!("russh does not support configured SSH cipher {name}"))
+        })
+        .collect();
+    let mac = mac_names
+        .iter()
+        .map(|name| {
+            russh::mac::Name::try_from(*name)
+                .unwrap_or_else(|_| panic!("russh does not support configured SSH MAC {name}"))
+        })
+        .collect();
+    let compression = compression_names
+        .iter()
+        .map(|name| {
+            russh::compression::Name::try_from(*name).unwrap_or_else(|_| {
+                panic!("russh does not support configured SSH compression algorithm {name}")
+            })
+        })
+        .collect();
+
+    russh::Preferred {
+        kex: Cow::Owned(kex),
+        host_key_certificates: Cow::Borrowed(&[]),
+        key: Cow::Owned(key),
+        cipher: Cow::Owned(cipher),
+        mac: Cow::Owned(mac),
+        compression: Cow::Owned(compression),
+    }
+}
+
+fn rsa_ecdsa_ed25519_keys(include_ssh_rsa: bool) -> Vec<russh::keys::Algorithm> {
+    let mut keys = vec![
+        russh::keys::Algorithm::Rsa {
+            hash: Some(HashAlg::Sha512),
+        },
+        russh::keys::Algorithm::Rsa {
+            hash: Some(HashAlg::Sha256),
+        },
+    ];
+    if include_ssh_rsa {
+        keys.push(russh::keys::Algorithm::Rsa { hash: None });
+    }
+    keys.extend([
+        russh::keys::Algorithm::Ecdsa {
+            curve: russh::keys::EcdsaCurve::NistP256,
+        },
+        russh::keys::Algorithm::Ed25519,
+    ]);
+    keys
+}
+
+pub(crate) fn preferred_for(persona: &Persona) -> russh::Preferred {
+    const DEBIAN_LEGACY_KEX: &[&str] = &[
+        "curve25519-sha256",
+        "curve25519-sha256@libssh.org",
+        "ecdh-sha2-nistp256",
+        "ecdh-sha2-nistp384",
+        "ecdh-sha2-nistp521",
+        "diffie-hellman-group-exchange-sha256",
+        "diffie-hellman-group16-sha512",
+        "diffie-hellman-group18-sha512",
+        "diffie-hellman-group14-sha256",
+        "kex-strict-s-v00@openssh.com",
+    ];
+    const RHEL9_KEX: &[&str] = &[
+        "curve25519-sha256",
+        "curve25519-sha256@libssh.org",
+        "ecdh-sha2-nistp256",
+        "ecdh-sha2-nistp384",
+        "ecdh-sha2-nistp521",
+        "diffie-hellman-group-exchange-sha256",
+        "diffie-hellman-group14-sha256",
+        "diffie-hellman-group16-sha512",
+        "diffie-hellman-group18-sha512",
+        "kex-strict-s-v00@openssh.com",
+    ];
+    const RHEL8_KEX: &[&str] = &[
+        "curve25519-sha256",
+        "curve25519-sha256@libssh.org",
+        "ecdh-sha2-nistp256",
+        "ecdh-sha2-nistp384",
+        "ecdh-sha2-nistp521",
+        "diffie-hellman-group-exchange-sha256",
+        "diffie-hellman-group-exchange-sha1",
+        "diffie-hellman-group14-sha256",
+        "diffie-hellman-group14-sha1",
+        "diffie-hellman-group16-sha512",
+        "diffie-hellman-group18-sha512",
+        "kex-strict-s-v00@openssh.com",
+    ];
+    const ARCH_KEX: &[&str] = &[
+        "mlkem768x25519-sha256",
+        "curve25519-sha256",
+        "curve25519-sha256@libssh.org",
+        "ecdh-sha2-nistp256",
+        "ecdh-sha2-nistp384",
+        "ecdh-sha2-nistp521",
+        "ext-info-s",
+        "kex-strict-s-v00@openssh.com",
+    ];
+    const CENTOS7_KEX: &[&str] = &[
+        "curve25519-sha256",
+        "curve25519-sha256@libssh.org",
+        "ecdh-sha2-nistp256",
+        "ecdh-sha2-nistp384",
+        "ecdh-sha2-nistp521",
+        "diffie-hellman-group-exchange-sha256",
+        "diffie-hellman-group16-sha512",
+        "diffie-hellman-group18-sha512",
+        "diffie-hellman-group-exchange-sha1",
+        "diffie-hellman-group14-sha256",
+        "diffie-hellman-group14-sha1",
+    ];
+    const ROUTEROS_KEX: &[&str] = &[
+        "curve25519-sha256",
+        "curve25519-sha256@libssh.org",
+        "diffie-hellman-group-exchange-sha256",
+        "diffie-hellman-group14-sha256",
+        "diffie-hellman-group14-sha1",
+        "diffie-hellman-group-exchange-sha1",
+        "diffie-hellman-group1-sha1",
+    ];
+    const MODERN_CIPHERS: &[&str] = &[
+        "chacha20-poly1305@openssh.com",
+        "aes128-ctr",
+        "aes192-ctr",
+        "aes256-ctr",
+        "aes128-gcm@openssh.com",
+        "aes256-gcm@openssh.com",
+    ];
+    const MODERN_MACS: &[&str] = &[
+        "hmac-sha2-256-etm@openssh.com",
+        "hmac-sha2-512-etm@openssh.com",
+        "hmac-sha1-etm@openssh.com",
+        "hmac-sha2-256",
+        "hmac-sha2-512",
+        "hmac-sha1",
+    ];
+    const OPENSSH_COMPRESSION: &[&str] = &["none", "zlib@openssh.com"];
+
+    match algorithm_family(persona) {
+        AlgorithmFamily::OpenSsh => openssh_preferred(),
+        AlgorithmFamily::DebianBeforeOpenSsh96 => configured_preferred(
+            DEBIAN_LEGACY_KEX,
+            rsa_ecdsa_ed25519_keys(true),
+            MODERN_CIPHERS,
+            MODERN_MACS,
+            OPENSSH_COMPRESSION,
+        ),
+        AlgorithmFamily::Rhel9 => configured_preferred(
+            RHEL9_KEX,
+            rsa_ecdsa_ed25519_keys(false),
+            &[
+                "aes256-gcm@openssh.com",
+                "chacha20-poly1305@openssh.com",
+                "aes256-ctr",
+                "aes128-gcm@openssh.com",
+                "aes128-ctr",
+            ],
+            &[
+                "hmac-sha2-256-etm@openssh.com",
+                "hmac-sha1-etm@openssh.com",
+                "hmac-sha2-512-etm@openssh.com",
+                "hmac-sha2-256",
+                "hmac-sha1",
+                "hmac-sha2-512",
+            ],
+            OPENSSH_COMPRESSION,
+        ),
+        AlgorithmFamily::Rhel8 => configured_preferred(
+            RHEL8_KEX,
+            rsa_ecdsa_ed25519_keys(true),
+            &[
+                "aes256-gcm@openssh.com",
+                "chacha20-poly1305@openssh.com",
+                "aes256-ctr",
+                "aes128-gcm@openssh.com",
+                "aes128-ctr",
+                "aes256-cbc",
+                "aes128-cbc",
+            ],
+            &[
+                "hmac-sha2-256-etm@openssh.com",
+                "hmac-sha1-etm@openssh.com",
+                "hmac-sha2-512-etm@openssh.com",
+                "hmac-sha2-256",
+                "hmac-sha1",
+                "hmac-sha2-512",
+            ],
+            OPENSSH_COMPRESSION,
+        ),
+        AlgorithmFamily::Arch => configured_preferred(
+            ARCH_KEX,
+            rsa_ecdsa_ed25519_keys(false),
+            &[
+                "chacha20-poly1305@openssh.com",
+                "aes128-gcm@openssh.com",
+                "aes256-gcm@openssh.com",
+                "aes128-ctr",
+                "aes192-ctr",
+                "aes256-ctr",
+            ],
+            MODERN_MACS,
+            OPENSSH_COMPRESSION,
+        ),
+        AlgorithmFamily::CentOs7 => configured_preferred(
+            CENTOS7_KEX,
+            vec![
+                russh::keys::Algorithm::Rsa { hash: None },
+                russh::keys::Algorithm::Rsa {
+                    hash: Some(HashAlg::Sha512),
+                },
+                russh::keys::Algorithm::Rsa {
+                    hash: Some(HashAlg::Sha256),
+                },
+                russh::keys::Algorithm::Ecdsa {
+                    curve: russh::keys::EcdsaCurve::NistP256,
+                },
+                russh::keys::Algorithm::Ed25519,
+            ],
+            &[
+                "chacha20-poly1305@openssh.com",
+                "aes128-ctr",
+                "aes192-ctr",
+                "aes256-ctr",
+                "aes128-gcm@openssh.com",
+                "aes256-gcm@openssh.com",
+                "aes128-cbc",
+                "aes192-cbc",
+                "aes256-cbc",
+            ],
+            MODERN_MACS,
+            OPENSSH_COMPRESSION,
+        ),
+        AlgorithmFamily::RouterOs => configured_preferred(
+            ROUTEROS_KEX,
+            vec![
+                russh::keys::Algorithm::Rsa {
+                    hash: Some(HashAlg::Sha256),
+                },
+                russh::keys::Algorithm::Rsa { hash: None },
+                russh::keys::Algorithm::Ed25519,
+            ],
+            &[
+                "aes128-ctr",
+                "aes192-ctr",
+                "aes256-ctr",
+                "aes128-gcm@openssh.com",
+                "aes256-gcm@openssh.com",
+                "aes128-cbc",
+                "aes192-cbc",
+                "aes256-cbc",
+            ],
+            &["hmac-sha2-256", "hmac-sha1"],
+            &["none"],
+        ),
     }
 }
 
@@ -1175,11 +1508,13 @@ impl Drop for SshSession {
 #[cfg(test)]
 mod tests {
     use super::{
-        configure_openssh_auth_methods, openssh_preferred, openssh_reject, record_executed_command,
-        record_port_forward, record_uploads, ssh_password_accepted, user_specific_delay,
+        algorithm_family_name, configure_openssh_auth_methods, openssh_preferred, openssh_reject,
+        preferred_for, record_executed_command, record_port_forward, record_uploads,
+        ssh_password_accepted, user_specific_delay,
     };
     use crate::config::{LogFormat, WebServer};
     use crate::events::EventLogger;
+    use crate::persona::Persona;
     use crate::shell::Shell;
     use russh::server::Auth;
     use serde_json::Value;
@@ -1273,6 +1608,132 @@ mod tests {
                 .iter()
                 .all(|name| russh::compression::Name::try_from(name.as_ref()).is_ok())
         );
+    }
+
+    fn persona_with_ssh(os_id: &str, ssh_version: &str) -> Persona {
+        Persona {
+            os_id: os_id.into(),
+            ssh_banner: format!("SSH-2.0-{ssh_version}"),
+            ..Persona::default()
+        }
+    }
+
+    fn assert_algorithms_supported(preferred: &russh::Preferred) {
+        assert!(preferred.kex.iter().all(|name| {
+            let name: &str = name.as_ref();
+            matches!(name, "ext-info-s" | "kex-strict-s-v00@openssh.com")
+                || russh::kex::Name::try_from(name).is_ok()
+        }));
+        assert!(
+            preferred
+                .cipher
+                .iter()
+                .all(|name| russh::cipher::Name::try_from(name.as_ref()).is_ok())
+        );
+        assert!(
+            preferred
+                .mac
+                .iter()
+                .all(|name| russh::mac::Name::try_from(name.as_ref()).is_ok())
+        );
+        assert!(
+            preferred
+                .compression
+                .iter()
+                .all(|name| { russh::compression::Name::try_from(name.as_ref()).is_ok() })
+        );
+    }
+
+    #[test]
+    fn every_persona_algorithm_family_advertises_only_russh_supported_algorithms() {
+        let profiles = [
+            ("default", Persona::default()),
+            ("ubuntu-22.04", persona_with_ssh("ubuntu", "OpenSSH_8.9p1")),
+            ("debian-12", persona_with_ssh("debian", "OpenSSH_9.2p1")),
+            ("debian-11", persona_with_ssh("debian", "OpenSSH_8.4p1")),
+            ("debian-10", persona_with_ssh("debian", "OpenSSH_7.9p1")),
+            ("rhel-9", persona_with_ssh("rhel", "OpenSSH_8.7p1")),
+            ("rhel-8", persona_with_ssh("rhel", "OpenSSH_8.0p1")),
+            ("arch", persona_with_ssh("arch", "OpenSSH_10.0p1")),
+            ("centos-7", persona_with_ssh("centos", "OpenSSH_7.4p1")),
+            ("routeros", persona_with_ssh("routeros", "ROSSSH")),
+        ];
+
+        for (profile, persona) in profiles {
+            assert_algorithms_supported(&preferred_for(&persona));
+            assert!(!algorithm_family_name(&persona).is_empty(), "{profile}");
+        }
+    }
+
+    #[test]
+    fn persona_algorithm_families_match_their_server_fingerprints() {
+        let default = Persona::default();
+        let preferred = preferred_for(&default);
+        let modern = openssh_preferred();
+        assert_eq!(names(preferred.kex.as_ref()), names(modern.kex.as_ref()));
+        assert_eq!(names(preferred.key.as_ref()), names(modern.key.as_ref()));
+        assert_eq!(
+            names(preferred.cipher.as_ref()),
+            names(modern.cipher.as_ref())
+        );
+        assert_eq!(names(preferred.mac.as_ref()), names(modern.mac.as_ref()));
+        assert_eq!(
+            names(preferred.compression.as_ref()),
+            names(modern.compression.as_ref())
+        );
+        assert_eq!(algorithm_family_name(&default), "openssh-modern");
+
+        let debian11 = preferred_for(&persona_with_ssh("debian", "OpenSSH_8.4p1"));
+        let debian11_kex = names(debian11.kex.as_ref());
+        assert!(debian11_kex.contains(&"kex-strict-s-v00@openssh.com".to_string()));
+        assert!(!debian11_kex.contains(&"ext-info-s".to_string()));
+        assert!(names(debian11.key.as_ref()).contains(&"ssh-rsa".to_string()));
+
+        let debian10 = preferred_for(&persona_with_ssh("debian", "OpenSSH_7.9p1"));
+        assert!(names(debian10.key.as_ref()).contains(&"ssh-rsa".to_string()));
+
+        let rhel9 = preferred_for(&persona_with_ssh("rhel", "OpenSSH_8.7p1"));
+        assert!(!names(rhel9.key.as_ref()).contains(&"ssh-rsa".to_string()));
+        assert!(names(rhel9.kex.as_ref()).contains(&"kex-strict-s-v00@openssh.com".to_string()));
+
+        let arch = preferred_for(&persona_with_ssh("arch", "OpenSSH_10.0p1"));
+        let arch_kex = names(arch.kex.as_ref());
+        assert_eq!(
+            arch_kex.first().map(String::as_str),
+            Some("mlkem768x25519-sha256")
+        );
+        assert!(
+            !arch_kex
+                .iter()
+                .any(|name| name.starts_with("diffie-hellman-"))
+        );
+        assert!(arch_kex.contains(&"ext-info-s".to_string()));
+
+        for persona in [
+            persona_with_ssh("centos", "OpenSSH_7.4p1"),
+            persona_with_ssh("routeros", "ROSSSH"),
+        ] {
+            let preferred = preferred_for(&persona);
+            let kex = names(preferred.kex.as_ref());
+            assert!(!kex.contains(&"ext-info-s".to_string()));
+            assert!(!kex.contains(&"kex-strict-s-v00@openssh.com".to_string()));
+            assert!(kex.iter().any(|name| name.ends_with("-sha1")));
+            assert!(names(preferred.key.as_ref()).contains(&"ssh-rsa".to_string()));
+        }
+    }
+
+    #[test]
+    fn unknown_or_unparseable_personas_fall_back_to_modern_ssh_algorithms() {
+        for persona in [
+            persona_with_ssh("unknown", "OpenSSH_7.4p1"),
+            persona_with_ssh("centos", "not-an-openssh-version"),
+        ] {
+            assert_eq!(algorithm_family_name(&persona), "openssh-modern");
+            let preferred = preferred_for(&persona);
+            let modern = openssh_preferred();
+            assert_eq!(names(preferred.kex.as_ref()), names(modern.kex.as_ref()));
+            assert_eq!(names(preferred.key.as_ref()), names(modern.key.as_ref()));
+        }
     }
 
     #[test]

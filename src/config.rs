@@ -1,4 +1,5 @@
 use crate::lures::injection::{InjectionConfig, Placement};
+use crate::persona::PersonaKind;
 use clap::Parser;
 use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr};
@@ -41,6 +42,16 @@ pub struct CentralConfig {
     pub interval: Duration,
     /// The last good document, loaded at startup.
     pub cache: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct RotationConfig {
+    pub idle: Duration,
+    pub offline_min: Duration,
+    pub offline_max: Duration,
+    pub max_offline: usize,
+    pub only: Option<Vec<String>>,
+    pub personas: bool,
 }
 
 pub const DEFAULT_CENTRAL_CACHE: &str = "central/policy.json";
@@ -106,6 +117,7 @@ pub struct Config {
     pub no_netbios: bool,
     pub no_netbios_ns: bool,
     pub no_rdp: bool,
+    pub persona_kind: PersonaKind,
     pub persona_seed: Option<String>,
     pub persona_randomize: bool,
     pub fake_gpu: bool,
@@ -148,6 +160,7 @@ pub struct Config {
     pub chroot: Option<PathBuf>,
     pub keep_root: bool,
     pub central: Option<CentralConfig>,
+    pub rotation: Option<RotationConfig>,
 }
 
 #[derive(Default, Deserialize)]
@@ -188,6 +201,7 @@ struct FileConfig {
     logging: Option<LoggingFileConfig>,
     privileges: Option<PrivilegesFileConfig>,
     central: Option<CentralFileConfig>,
+    rotation: Option<RotationFileConfig>,
 }
 
 #[derive(Default, Deserialize)]
@@ -197,6 +211,18 @@ struct CentralFileConfig {
     public_key: Option<String>,
     interval_secs: Option<u64>,
     cache: Option<PathBuf>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RotationFileConfig {
+    enabled: Option<bool>,
+    idle_secs: Option<u64>,
+    offline_min_secs: Option<u64>,
+    offline_max_secs: Option<u64>,
+    max_offline: Option<usize>,
+    only: Option<Vec<String>>,
+    personas: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -316,6 +342,7 @@ struct PrivilegesFileConfig {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PersonaFileConfig {
+    profile: Option<String>,
     seed: Option<String>,
     randomize: Option<bool>,
 }
@@ -546,6 +573,9 @@ pub struct Cli {
     #[arg(long = "no-rdp", action = clap::ArgAction::SetTrue, overrides_with = "rdp")]
     no_rdp: bool,
     #[arg(long)]
+    /// Named device or distribution persona (default, centos7, gpu, mikrotik)
+    persona: Option<String>,
+    #[arg(long)]
     persona_seed: Option<String>,
     #[arg(long = "no-persona-random", action = clap::ArgAction::SetTrue)]
     no_persona_random: bool,
@@ -659,7 +689,53 @@ pub struct Cli {
     /// Where the last good central policy is kept (default central/policy.json)
     #[arg(long)]
     central_cache: Option<PathBuf>,
+    /// Occasionally take idle TCP services offline for a random period
+    #[arg(long = "rotate-services", action = clap::ArgAction::SetTrue)]
+    rotate_services: bool,
+    /// Seconds a service must be idle before it can rotate (default 14400)
+    #[arg(long)]
+    rotate_idle: Option<u64>,
+    /// Minimum seconds a service stays offline (default 1800)
+    #[arg(long)]
+    rotate_offline_min: Option<u64>,
+    /// Maximum seconds a service stays offline (default 14400)
+    #[arg(long)]
+    rotate_offline_max: Option<u64>,
+    /// Maximum services that may be offline at once (default 2)
+    #[arg(long)]
+    rotate_max_offline: Option<usize>,
+    /// Comma-separated service names to rotate (default: all supported services)
+    #[arg(long)]
+    rotate_only: Option<String>,
+    /// Change the persona when a rotated service returns online
+    #[arg(long = "rotate-personas", action = clap::ArgAction::SetTrue)]
+    rotate_personas: bool,
 }
+
+const DEFAULT_ROTATE_IDLE_SECS: u64 = 14_400;
+const DEFAULT_ROTATE_OFFLINE_MIN_SECS: u64 = 1_800;
+const DEFAULT_ROTATE_OFFLINE_MAX_SECS: u64 = 14_400;
+const DEFAULT_ROTATE_MAX_OFFLINE: usize = 2;
+const MAX_ROTATE_OFFLINE_SECS: u64 = 7 * 24 * 60 * 60;
+const ROTATABLE_SERVICES: &[&str] = &[
+    "mysql",
+    "http",
+    "https",
+    "imap",
+    "imaps",
+    "smtp",
+    "submission",
+    "smtps",
+    "netbios",
+    "rdp",
+    "docker",
+    "redis",
+    "jupyter",
+    "ray",
+    "telnet",
+    "ollama",
+    "kube",
+];
 
 impl Config {
     pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
@@ -759,11 +835,76 @@ impl Config {
         let mut central_public_key: Option<String> = None;
         let mut central_interval = DEFAULT_CENTRAL_INTERVAL_SECS;
         let mut central_cache = PathBuf::from(DEFAULT_CENTRAL_CACHE);
-        if let Some(path) = &cli.config {
+        let mut rotation_enabled = false;
+        let mut rotation_idle_secs = DEFAULT_ROTATE_IDLE_SECS;
+        let mut rotation_offline_min_secs = DEFAULT_ROTATE_OFFLINE_MIN_SECS;
+        let mut rotation_offline_max_secs = DEFAULT_ROTATE_OFFLINE_MAX_SECS;
+        let mut rotation_max_offline = DEFAULT_ROTATE_MAX_OFFLINE;
+        let mut rotation_only = None;
+        let mut rotation_personas = false;
+        let file_config = if let Some(path) = &cli.config {
             let contents = std::fs::read_to_string(path)
                 .map_err(|error| format!("cannot read config file {}: {error}", path.display()))?;
             let file: FileConfig = serde_saphyr::from_str(&contents)
                 .map_err(|error| format!("cannot parse config file {}: {error}", path.display()))?;
+            Some((path.clone(), file))
+        } else {
+            None
+        };
+        let file_persona_kind = file_config
+            .as_ref()
+            .and_then(|(_, file)| file.persona.as_ref())
+            .and_then(|persona| persona.profile.as_deref())
+            .map(PersonaKind::parse)
+            .transpose()?;
+        let persona_kind = cli
+            .persona
+            .as_deref()
+            .map(PersonaKind::parse)
+            .transpose()?
+            .or(file_persona_kind)
+            .unwrap_or_default();
+        match persona_kind {
+            PersonaKind::Default => {}
+            PersonaKind::CentOs7 => {
+                web_server = WebServer::Apache;
+                no_redis = false;
+                no_rdp = true;
+            }
+            PersonaKind::Gpu => {
+                fake_gpu = true;
+                no_mysql = true;
+                no_imap = true;
+                no_imaps = true;
+                no_smtp = true;
+                no_smtps = true;
+                no_submission = true;
+                no_netbios = true;
+                no_netbios_ns = true;
+                no_rdp = true;
+                no_docker = false;
+                no_redis = false;
+                no_jupyter = false;
+                no_ray = false;
+                no_ollama = false;
+            }
+            PersonaKind::MikroTik => {
+                no_mysql = true;
+                no_http = true;
+                no_https = true;
+                no_imap = true;
+                no_imaps = true;
+                no_smtp = true;
+                no_smtps = true;
+                no_submission = true;
+                no_netbios = true;
+                no_netbios_ns = true;
+                no_rdp = true;
+                no_redis = true;
+                no_telnet = false;
+            }
+        }
+        if let Some((path, file)) = file_config {
             if let Some(value) = file.hostname {
                 hostname = value;
             }
@@ -1046,6 +1187,21 @@ impl Config {
                 central_public_key = central.public_key.or(central_public_key);
                 central_interval = central.interval_secs.unwrap_or(central_interval);
                 central_cache = central.cache.unwrap_or(central_cache);
+            }
+            if let Some(rotation) = file.rotation {
+                if let Some(value) = rotation.enabled {
+                    rotation_enabled = value;
+                }
+                rotation_idle_secs = rotation.idle_secs.unwrap_or(rotation_idle_secs);
+                rotation_offline_min_secs = rotation
+                    .offline_min_secs
+                    .unwrap_or(rotation_offline_min_secs);
+                rotation_offline_max_secs = rotation
+                    .offline_max_secs
+                    .unwrap_or(rotation_offline_max_secs);
+                rotation_max_offline = rotation.max_offline.unwrap_or(rotation_max_offline);
+                rotation_only = rotation.only.or(rotation_only);
+                rotation_personas = rotation.personas.unwrap_or(rotation_personas);
             }
         }
 
@@ -1406,6 +1562,25 @@ impl Config {
         central_public_key = cli.central_public_key.or(central_public_key);
         central_interval = cli.central_interval.unwrap_or(central_interval);
         central_cache = cli.central_cache.unwrap_or(central_cache);
+        if cli.rotate_services {
+            rotation_enabled = true;
+        }
+        rotation_idle_secs = cli.rotate_idle.unwrap_or(rotation_idle_secs);
+        rotation_offline_min_secs = cli.rotate_offline_min.unwrap_or(rotation_offline_min_secs);
+        rotation_offline_max_secs = cli.rotate_offline_max.unwrap_or(rotation_offline_max_secs);
+        rotation_max_offline = cli.rotate_max_offline.unwrap_or(rotation_max_offline);
+        if let Some(value) = cli.rotate_only {
+            rotation_only = Some(
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .map(str::to_string)
+                    .collect(),
+            );
+        }
+        if cli.rotate_personas {
+            rotation_personas = true;
+        }
         let central = match (central_url, central_public_key) {
             (None, None) => None,
             (Some(url), Some(key)) => {
@@ -1524,6 +1699,15 @@ impl Config {
         if !(1..=1_073_741_824).contains(&capture_max_bytes) {
             return Err("capture max_bytes must be between 1 and 1073741824".into());
         }
+        let parsed_rotation = parse_rotation_config(
+            rotation_idle_secs,
+            rotation_offline_min_secs,
+            rotation_offline_max_secs,
+            rotation_max_offline,
+            rotation_only,
+            rotation_personas,
+        )?;
+        let rotation = rotation_enabled.then_some(parsed_rotation);
 
         Ok(Self {
             ssh_listen,
@@ -1573,6 +1757,7 @@ impl Config {
             no_rdp,
             persona_seed,
             persona_randomize,
+            persona_kind,
             fake_gpu,
             gpu_model,
             gpu_count,
@@ -1613,6 +1798,7 @@ impl Config {
             chroot,
             keep_root,
             central,
+            rotation,
         })
     }
 }
@@ -1668,6 +1854,62 @@ fn parse_socket(value: &str, name: &str) -> Result<SocketAddr, String> {
     value
         .parse()
         .map_err(|_| format!("{name} must be a socket address such as 0.0.0.0:1234"))
+}
+
+fn parse_rotation_config(
+    idle_secs: u64,
+    offline_min_secs: u64,
+    offline_max_secs: u64,
+    max_offline: usize,
+    only: Option<Vec<String>>,
+    personas: bool,
+) -> Result<RotationConfig, String> {
+    if idle_secs < 60 {
+        return Err("service rotation idle period must be at least 60 seconds".into());
+    }
+    if offline_min_secs < 60
+        || offline_min_secs > offline_max_secs
+        || offline_max_secs > MAX_ROTATE_OFFLINE_SECS
+    {
+        return Err(format!(
+            "service rotation offline period must be 60 to {MAX_ROTATE_OFFLINE_SECS} seconds, with minimum no greater than maximum"
+        ));
+    }
+    if max_offline == 0 {
+        return Err("service rotation max_offline must be at least 1".into());
+    }
+
+    let only = only
+        .filter(|names| !names.is_empty())
+        .map(|names| {
+            let mut selected = Vec::with_capacity(names.len());
+            for name in names {
+                let name = name.trim();
+                if name.is_empty() {
+                    return Err("service rotation only list contains an empty name".to_string());
+                }
+                if !ROTATABLE_SERVICES.contains(&name) {
+                    return Err(format!(
+                        "unknown service '{name}' in rotation only list; supported services: {}",
+                        ROTATABLE_SERVICES.join(", ")
+                    ));
+                }
+                if !selected.iter().any(|selected| selected == name) {
+                    selected.push(name.to_string());
+                }
+            }
+            Ok(selected)
+        })
+        .transpose()?;
+
+    Ok(RotationConfig {
+        idle: Duration::from_secs(idle_secs),
+        offline_min: Duration::from_secs(offline_min_secs),
+        offline_max: Duration::from_secs(offline_max_secs),
+        max_offline,
+        only,
+        personas,
+    })
 }
 
 fn parse_web_server(value: &str) -> Result<WebServer, String> {
@@ -2668,5 +2910,233 @@ mod tests {
             Config::parse_args(["owl", "--keep-root", "--user", "nobody"].map(str::to_string))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn service_rotation_is_opt_in_and_cli_overrides_yaml() {
+        let defaults = Config::parse_args(["owl".to_string()]).unwrap();
+        assert!(defaults.rotation.is_none());
+
+        let cli = Config::parse_args(
+            [
+                "owl",
+                "--rotate-services",
+                "--rotate-idle",
+                "600",
+                "--rotate-offline-min",
+                "90",
+                "--rotate-offline-max",
+                "120",
+                "--rotate-max-offline",
+                "3",
+                "--rotate-personas",
+                "--rotate-only",
+                "http, redis",
+            ]
+            .map(str::to_string),
+        )
+        .unwrap()
+        .rotation
+        .unwrap();
+        assert_eq!(cli.idle, Duration::from_secs(600));
+        assert_eq!(cli.offline_min, Duration::from_secs(90));
+        assert_eq!(cli.offline_max, Duration::from_secs(120));
+        assert_eq!(cli.max_offline, 3);
+        assert!(cli.personas);
+        assert_eq!(cli.only.unwrap().join(","), "http,redis");
+
+        let yaml = parse_yaml(
+            "rotation:\n  enabled: true\n  idle_secs: 900\n  offline_min_secs: 90\n  offline_max_secs: 180\n  max_offline: 1\n  only: [http, redis]\n  personas: true\n",
+            &["--rotate-idle", "1200", "--rotate-only", "https"],
+        )
+        .unwrap()
+        .rotation
+        .unwrap();
+        assert_eq!(yaml.idle, Duration::from_secs(1200));
+        assert_eq!(yaml.offline_min, Duration::from_secs(90));
+        assert_eq!(yaml.offline_max, Duration::from_secs(180));
+        assert_eq!(yaml.max_offline, 1);
+        assert!(yaml.personas);
+        assert_eq!(yaml.only.unwrap().join(","), "https");
+    }
+
+    #[test]
+    fn invalid_service_rotation_settings_are_rejected() {
+        for args in [
+            vec!["--rotate-services", "--rotate-idle", "59"],
+            vec!["--rotate-services", "--rotate-offline-min", "59"],
+            vec![
+                "--rotate-services",
+                "--rotate-offline-min",
+                "120",
+                "--rotate-offline-max",
+                "60",
+            ],
+            vec!["--rotate-services", "--rotate-offline-max", "604801"],
+            vec!["--rotate-services", "--rotate-max-offline", "0"],
+            vec!["--rotate-services", "--rotate-only", "http,unknown"],
+            vec!["--rotate-services", "--rotate-only", "http,"],
+        ] {
+            let args =
+                std::iter::once("owl".to_string()).chain(args.into_iter().map(str::to_string));
+            assert!(Config::parse_args(args).is_err());
+        }
+
+        assert!(parse_yaml("rotation:\n  enabled: true\n  only: [unknown]\n", &[]).is_err());
+        assert!(parse_yaml("rotation:\n  enabled: true\n  max_offline: 0\n", &[]).is_err());
+        assert!(parse_yaml("rotation:\n  only: [unknown]\n", &[]).is_err());
+    }
+
+    #[test]
+    fn default_persona_keeps_baseline_service_defaults() {
+        let defaults = Config::parse_args(["owl"].map(str::to_string)).unwrap();
+        let explicit_default = parse_yaml("persona:\n  profile: default\n", &[]).unwrap();
+
+        for config in [defaults, explicit_default] {
+            assert_eq!(config.persona_kind, crate::persona::PersonaKind::Default);
+            assert_eq!(config.web_server, WebServer::Nginx);
+            assert!(
+                !config.no_http
+                    && !config.no_https
+                    && !config.no_mysql
+                    && !config.no_imap
+                    && !config.no_imaps
+                    && !config.no_smtp
+                    && !config.no_smtps
+                    && !config.no_submission
+                    && !config.no_netbios
+                    && !config.no_netbios_ns
+                    && !config.no_rdp
+            );
+            assert!(
+                config.no_docker
+                    && config.no_redis
+                    && config.no_jupyter
+                    && config.no_ray
+                    && config.no_ollama
+                    && config.no_kube
+                    && config.no_telnet
+                    && !config.fake_gpu
+            );
+        }
+    }
+
+    #[test]
+    fn cli_persona_overrides_yaml_profile_and_names_are_case_insensitive() {
+        let config = parse_yaml("persona:\n  profile: centos7\n", &["--persona", "GPU"]).unwrap();
+        assert_eq!(config.persona_kind, crate::persona::PersonaKind::Gpu);
+        assert_eq!(config.web_server, WebServer::Nginx);
+        assert!(config.no_mysql);
+        assert!(config.fake_gpu);
+        assert!(!config.no_redis && !config.no_jupyter);
+
+        assert_eq!(
+            crate::persona::PersonaKind::parse(" MikroTik ").unwrap(),
+            crate::persona::PersonaKind::MikroTik
+        );
+        assert!(parse_yaml("persona:\n  profile: unknown\n", &[]).is_err());
+    }
+
+    #[test]
+    fn persona_presets_leave_unrelated_settings_alone() {
+        let gpu = Config::parse_args(["owl", "--persona", "gpu"].map(str::to_string)).unwrap();
+        assert!(!gpu.no_http && !gpu.no_https);
+        assert_eq!(gpu.web_server, WebServer::Nginx);
+
+        let mikrotik =
+            Config::parse_args(["owl", "--persona", "mikrotik"].map(str::to_string)).unwrap();
+        assert!(mikrotik.no_kube && mikrotik.no_docker && !mikrotik.fake_gpu);
+
+        let centos =
+            Config::parse_args(["owl", "--persona", "centos7"].map(str::to_string)).unwrap();
+        assert!(centos.no_kube && centos.no_docker && centos.no_jupyter && centos.no_telnet);
+        assert!(!centos.fake_gpu);
+    }
+
+    #[test]
+    fn explicit_settings_override_each_persona_preset() {
+        let mikrotik = Config::parse_args(
+            [
+                "owl",
+                "--persona",
+                "mikrotik",
+                "--http",
+                "--redis",
+                "--no-telnet",
+            ]
+            .map(str::to_string),
+        )
+        .unwrap();
+        assert!(!mikrotik.no_http && !mikrotik.no_redis && mikrotik.no_telnet);
+
+        let gpu = Config::parse_args(
+            [
+                "owl",
+                "--persona",
+                "gpu",
+                "--no-fake-gpu",
+                "--mysql",
+                "--rdp",
+            ]
+            .map(str::to_string),
+        )
+        .unwrap();
+        assert!(!gpu.fake_gpu && !gpu.no_mysql && !gpu.no_rdp);
+
+        let centos = parse_yaml(
+            "persona:\n  profile: centos7\nweb_server: nginx\n",
+            &["--no-redis", "--rdp"],
+        )
+        .unwrap();
+        assert_eq!(centos.web_server, WebServer::Nginx);
+        assert!(centos.no_redis);
+        assert!(!centos.no_rdp);
+    }
+
+    #[test]
+    fn named_personas_choose_service_defaults_and_explicit_settings_win() {
+        let centos =
+            Config::parse_args(["owl", "--persona", "centos7"].map(str::to_string)).unwrap();
+        assert_eq!(centos.persona_kind, crate::persona::PersonaKind::CentOs7);
+        assert_eq!(centos.web_server, WebServer::Apache);
+        assert!(!centos.no_http && !centos.no_https && !centos.no_mysql);
+        assert!(!centos.no_imap && !centos.no_smtp && !centos.no_submission);
+        assert!(!centos.no_redis && centos.no_rdp);
+
+        let gpu = Config::parse_args(["owl", "--persona", "gpu"].map(str::to_string)).unwrap();
+        assert_eq!(gpu.persona_kind, crate::persona::PersonaKind::Gpu);
+        assert!(gpu.fake_gpu);
+        assert!(!gpu.no_jupyter && !gpu.no_ray && !gpu.no_ollama && !gpu.no_docker);
+        assert!(!gpu.no_redis && gpu.no_mysql);
+        assert!(gpu.no_imap && gpu.no_imaps && gpu.no_smtp && gpu.no_smtps && gpu.no_submission);
+        assert!(gpu.no_netbios && gpu.no_netbios_ns && gpu.no_rdp);
+
+        let mikrotik =
+            Config::parse_args(["owl", "--persona", "mikrotik"].map(str::to_string)).unwrap();
+        assert_eq!(mikrotik.persona_kind, crate::persona::PersonaKind::MikroTik);
+        assert!(!mikrotik.no_telnet);
+        assert!(mikrotik.no_http && mikrotik.no_https && mikrotik.no_mysql);
+        assert!(mikrotik.no_imap && mikrotik.no_imaps && mikrotik.no_smtp);
+        assert!(mikrotik.no_smtps && mikrotik.no_submission);
+        assert!(mikrotik.no_netbios && mikrotik.no_netbios_ns && mikrotik.no_rdp);
+        assert!(mikrotik.no_redis);
+
+        assert!(Config::parse_args(["owl", "--persona", "unknown"].map(str::to_string)).is_err());
+
+        let yaml_profile = parse_yaml("persona:\n  profile: mikrotik\n", &[]).unwrap();
+        assert_eq!(
+            yaml_profile.persona_kind,
+            crate::persona::PersonaKind::MikroTik
+        );
+        assert!(!yaml_profile.no_telnet && yaml_profile.no_http && yaml_profile.no_mysql);
+
+        let explicit = parse_yaml(
+            "persona:\n  profile: centos7\nhttp:\n  enabled: false\nredis:\n  enabled: false\n",
+            &["--persona", "gpu", "--http", "--no-jupyter", "--no-docker"],
+        )
+        .unwrap();
+        assert_eq!(explicit.persona_kind, crate::persona::PersonaKind::Gpu);
+        assert!(!explicit.no_http && explicit.no_redis && explicit.no_jupyter);
+        assert!(explicit.fake_gpu && explicit.no_docker);
     }
 }

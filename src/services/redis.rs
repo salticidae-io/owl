@@ -19,16 +19,17 @@ pub async fn serve(listener: TcpListener, events: EventLogger) -> io::Result<()>
     let runtime = Arc::new(RedisRuntime::new((*persona::get()).clone(), address.port()));
     loop {
         let (stream, peer) = listener.accept().await?;
+        crate::rotation::note_accept(&stream);
         let Some(stream) = crate::central::admit(&events, "redis", stream, peer) else {
             continue;
         };
         let events = events.clone();
         let runtime = runtime.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::persona::inherit(async move {
             if let Err(error) = handle_client(stream, peer, events, &runtime).await {
                 log::debug!("Redis client {peer} disconnected: {error}");
             }
-        });
+        }));
     }
 }
 
@@ -86,6 +87,7 @@ struct RedisState {
 #[derive(Clone)]
 struct RedisRuntime {
     version: &'static str,
+    gcc: &'static str,
     kernel: String,
     port: u16,
     seed: u64,
@@ -105,6 +107,7 @@ impl RedisRuntime {
             .collect();
         Self {
             version: persona.redis_version(),
+            gcc: persona.gcc_version(),
             kernel: persona.kernel,
             port,
             seed,
@@ -122,11 +125,7 @@ impl RedisRuntime {
     }
 
     fn gcc_version(&self) -> &'static str {
-        match self.version {
-            "6.0.16" => "11.4.0",
-            _ if self.kernel.contains("amd64") => "12.2.0",
-            _ => "13.2.0",
-        }
+        self.gcc
     }
 }
 
@@ -447,18 +446,31 @@ mod tests {
 
     #[test]
     fn info_uses_distro_redis_versions() {
-        for (version_id, kernel, expected) in [
-            ("22.04", "5.15.0-119-generic", "6.0.16"),
-            ("12", "6.1.0-25-amd64", "7.0.15"),
+        for (os_id, version_id, expected, gcc) in [
+            ("ubuntu", "22.04", "6.0.16", "11.4.0"),
+            ("debian", "12", "7.0.15", "12.2.0"),
+            ("debian", "11", "6.0.16", "10.2.1"),
+            ("debian", "10", "5.0.14", "8.3.0"),
+            ("rhel", "9", "6.2.7", "11.5.0"),
+            ("rhel", "8", "5.0.3", "8.5.0"),
+            ("arch", "", "7.4.2", "14.2.1"),
         ] {
-            let persona = Persona {
-                os_version_id: version_id.into(),
-                kernel: kernel.into(),
-                ..Persona::default()
-            };
+            let persona = (0u32..10_000)
+                .map(|seed| Persona::from_seed(&seed.to_be_bytes()))
+                .find(|persona| {
+                    persona.os_id == os_id
+                        && if os_id == "rhel" {
+                            persona.os_version_id.split('.').next().unwrap_or_default()
+                                == version_id
+                        } else {
+                            persona.os_version_id == version_id
+                        }
+                })
+                .unwrap_or_else(|| panic!("{os_id} {version_id} profile should be reachable"));
             let mut state = RedisState::new(RedisRuntime::new(persona.clone(), 16379));
             let info = state.execute(&["INFO".into(), "server".into()]);
             assert!(info.contains(&format!("redis_version:{expected}")));
+            assert!(info.contains(&format!("gcc_version:{gcc}")));
             assert!(info.contains("tcp_port:16379"));
             assert!(info.contains(&format!("os:Linux {} x86_64", persona.kernel)));
         }

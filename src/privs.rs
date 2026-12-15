@@ -8,6 +8,10 @@ use nix::unistd::{
 use std::io;
 use std::path::Path;
 
+pub(crate) fn will_drop_privileges(config: &Config) -> bool {
+    geteuid().is_root() && !config.keep_root
+}
+
 pub fn drop_privileges(config: &Config) -> io::Result<()> {
     let effective_uid = geteuid();
     let is_root = effective_uid.is_root();

@@ -68,20 +68,36 @@ standard port, 3389.
 
 ### Service persona
 
-owl picks an Ubuntu 24.04, Ubuntu 22.04 or Debian 12 profile from the SSH host
-key. Banners and fake OS files stay the same across restarts, and different
-deployments can look different. Use `--persona-seed` to pick the seed yourself,
-or `--no-persona-random` to keep the original Ubuntu 24.04 identity. Response
-timing also varies a little per seed.
+owl picks an Ubuntu 24.04, Ubuntu 22.04, Debian 12, Debian 11 (bullseye), Debian
+10 (buster), RHEL 9, RHEL 8 or Arch Linux profile from the SSH host key. Banners
+and fake OS files stay the same across restarts, and different deployments can
+look different. Use `--persona-seed` to pick the seed yourself, or
+`--no-persona-random` to keep the original Ubuntu 24.04 identity. Response
+timing also varies a little per seed. Adding seed-selected distribution
+profiles can change an existing deployment's selected OS after upgrading; the
+named presets below are separate and do not change the default seeded selection.
+The simulated Linux shell still uses apt-oriented package behavior and
+Debian-style web-server paths even for RHEL, CentOS and Arch personas.
+
+Use `--persona centos7`, `--persona gpu` or `--persona mikrotik` (or set
+`persona.profile` in YAML) to select a named persona and its default services.
+Explicit service settings in YAML and then on the CLI override preset defaults.
+`centos7` uses Apache and enables Redis, with RDP disabled. `gpu` uses an
+Ubuntu 22.04 identity, enables the fake NVIDIA GPU, Jupyter, Ray, Ollama,
+Docker and Redis, and disables MySQL, mail, NetBIOS and RDP. `mikrotik` uses a
+RouterOS 7 identity and ROSSSH banner; it enables Telnet and disables HTTP(S),
+MariaDB, mail, NetBIOS, RDP and Redis. Its interactive shell is a small
+RouterOS CLI emulation for common print commands, not a Linux shell.
 
 RDP logs client metadata and whether it saw an NTLMSSP message. It never
 captures or stores RDP passwords.
 
 SSH keeps the Ed25519 key at `--host-key` for existing identity and persona
 seeding, and creates persistent `_ecdsa` (P-256) and `_rsa` (3072-bit) sibling
-keys with mode `0600`. The handshake advertises OpenSSH-style algorithm order
-for the KEX, host-key, cipher, MAC and compression algorithms supported by
-`russh`; unsupported algorithms such as UMAC are not offered.
+keys with mode `0600`. The handshake advertises a persona-specific order for
+KEX, host-key, cipher, MAC and compression algorithms. These approximate
+upstream OpenSSH and distro defaults within `russh`'s supported set; UMAC,
+sntrup, 3DES, Blowfish and CAST algorithms are not offered.
 
 ### Fake Linux environment
 
@@ -210,7 +226,8 @@ corresponding YAML list.
 | `--netbios` / `--no-netbios`, `--netbios-ns` / `--no-netbios-ns`, `--rdp` / `--no-rdp` | | Enable or disable NetBIOS, NBNS and RDP listeners |
 | `--health-listen ADDR:PORT` | off | Silent TCP port for load-balancer health checks: accepts and closes connections without logging (see below) |
 | `--persona-seed STRING` | SSH host-key based | Stable per-deployment persona seed |
-| `--no-persona-random` | | Use the original Ubuntu 24.04 identity instead of a seeded profile |
+| `--persona NAME` | seeded distribution | Select `centos7`, `gpu` or `mikrotik` and apply its service defaults; YAML service settings and then CLI options override them |
+| `--no-persona-random` | | Disable seed-derived persona variation; without a named preset this keeps the original Ubuntu 24.04 identity |
 | `--fake-gpu` / `--no-fake-gpu` | off | Add or remove an NVIDIA GPU profile from the fake SSH system |
 | `--gpu-model NAME` | seeded selection | GPU model: RTX 4090, RTX 3090, A100 80GB, H100 PCIe, L40S or RTX A6000 |
 | `--gpu-count N` | `1` | Number of fake GPUs (`1`–`8`) |
@@ -273,6 +290,34 @@ corresponding YAML list.
 | `--central-public-key KEY` | | Base64 Ed25519 public key the policy must be signed with |
 | `--central-interval SECS` | `60` | Seconds between policy fetches (10 to 86400) |
 | `--central-cache PATH` | `central/policy.json` | Where the last good policy is kept and loaded at startup |
+| `--rotate-services` | off | Periodically take idle TCP honeypot listeners offline |
+| `--rotate-idle SECS` | `14400` | Minimum inactivity before rotation is considered (at least 60) |
+| `--rotate-offline-min SECS` | `1800` | Minimum offline time (at least 60 seconds) |
+| `--rotate-offline-max SECS` | `14400` | Maximum offline time (at most 604800 seconds and no less than the minimum) |
+| `--rotate-max-offline N` | `2` | Maximum number of listeners offline at once (at least 1) |
+| `--rotate-only NAME,...` | all | Limit rotation to service names such as `http,redis` |
+| `--rotate-personas` | off | Change a rotated service's persona each time it returns online |
+
+Service rotation is also configurable in the `rotation:` YAML section. It
+applies to the enabled TCP services listed above except SSH, the health check,
+NetBIOS name service (UDP), and random ports. After the idle period, owl adds a
+random delay of up to half that period before taking the listener offline for a
+random duration between the configured minimum and maximum. While offline the
+port is closed; existing sessions remain active. When the maximum offline
+count is already reached, the service stays online and retries later.
+
+With `--rotate-personas` (or `rotation.personas: true`), each selected service
+starts with the process persona and gets a new randomized OS and service
+fingerprint each time it returns online. Existing connections keep the persona
+they started with, and services outside the rotation selection keep the process
+persona. The configured hostname does not change.
+
+Rotation closes and rebinds the listener. If owl drops from root to an
+unprivileged account, do not rotate a port below 1024 unless owl retains a
+capability to bind that port; otherwise it cannot return online after the first
+rotation. The startup check rejects this combination. Use `--keep-root` or run
+as a non-root account that retains `CAP_NET_BIND_SERVICE`. The default Telnet
+port (23) is such a port.
 
 NetBIOS and RDP listeners, persona controls, and their defaults are listed
 above. RDP also enables the shared TLS configuration, even when HTTPS is off.
@@ -1209,11 +1254,12 @@ In system mode, fwknop can require a Single Packet Authorization (SPA) knock
 before Ansible connects over SSH. Set `owl_fwknop_enabled: true` and provide
 `owl_fwknop_key` and `owl_fwknop_hmac_key` generated by `fwknop --key-gen`.
 Install `fwknop` and `wget` on the Ansible controller (`brew install fwknop
-wget` on macOS). Before connecting, the playbook sends the knock and uses
-`-R` to find the controller's public address. The keys are written to a
-temporary mode-0600 client config, which is deleted after the knock. Store the
-keys in Ansible Vault, not in a committed inventory. For example, encrypt
-`vault_owl_fwknop_key` and `vault_owl_fwknop_hmac_key` into
+wget` on macOS). The playbook sends each host's knock immediately before
+connecting to that host, and uses `-R` to find the controller's public address.
+The keys are written to a temporary mode-0600 client config, which is deleted
+after the knock. Store the keys in Ansible Vault, not in a committed inventory.
+For example, encrypt `vault_owl_fwknop_key` and
+`vault_owl_fwknop_hmac_key` into
 `ansible/host_vars/<host>/vault.yml` (git-ignored) with
 `ansible-vault encrypt`, reference them from the inventory as shown in
 `inventory.example.yml`, and run the playbook with

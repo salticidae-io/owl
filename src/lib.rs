@@ -11,6 +11,7 @@ mod health;
 mod lures;
 mod persona;
 mod privs;
+mod rotation;
 mod services;
 mod shell;
 mod tls;
@@ -38,6 +39,10 @@ use tokio::net::UdpSocket;
 
 /// Binds every enabled listener, drops privileges and serves until a listener fails.
 pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
+    let rotation = config
+        .rotation
+        .clone()
+        .map(|config| Arc::new(rotation::Rotation::new(config)));
     if config.capture_downloads {
         capture::install(capture::CaptureSettings {
             directory: config.capture_dir.clone(),
@@ -110,14 +115,14 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         &host_key_with_suffix(&config.host_key, "_rsa"),
         Algorithm::Rsa { hash: None },
     )?;
-    let persona = if config.persona_randomize {
-        if let Some(seed) = &config.persona_seed {
-            Persona::from_seed(seed.as_bytes())
-        } else {
-            Persona::from_seed(&host_key.public_key_bytes())
-        }
-    } else {
-        Persona::default()
+    let persona_seed = config.persona_seed.as_ref().map_or_else(
+        || host_key.public_key_bytes(),
+        |seed| seed.as_bytes().to_vec(),
+    );
+    let persona = match (config.persona_kind, config.persona_randomize) {
+        (crate::persona::PersonaKind::Default, false) => Persona::default(),
+        (kind, true) => Persona::for_kind(kind, &persona_seed),
+        (kind, false) => Persona::for_kind(kind, b"owl-fixed-persona"),
     };
     if !persona::install(persona) {
         return Err(
@@ -126,7 +131,8 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     }
     let persona = persona::get();
     log::info!(
-        "service persona: {} {}, kernel={}, SSH={}, MariaDB={}, NetBIOS={}, workgroup={}, RDP={} {}",
+        "service persona: kind={}, {} {}, kernel={}, SSH={}, MariaDB={}, NetBIOS={}, workgroup={}, RDP={} {}",
+        config.persona_kind.as_str(),
         persona.os_name,
         persona.os_version_id,
         persona.kernel,
@@ -137,6 +143,8 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         persona.rdp_product,
         persona.rdp_version
     );
+    let ssh_algorithm_family = ssh::algorithm_family_name(&persona);
+    log::info!("SSH algorithm family: {ssh_algorithm_family}");
     let gpu_seed = config.persona_seed.as_ref().map_or_else(
         || host_key.public_key_bytes(),
         |seed| seed.as_bytes().to_vec(),
@@ -165,11 +173,6 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
             gpu.profile.cuda_version
         );
     }
-    let docker_host = docker::DockerHost::new(
-        config.hostname.clone(),
-        gpu::get().is_some(),
-        (*persona).clone(),
-    );
     let mut random_port_seed = b"random-ports".to_vec();
     if let Some(seed) = &config.persona_seed {
         random_port_seed.extend_from_slice(seed.as_bytes());
@@ -273,6 +276,38 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     } else {
         Some(TcpListener::bind(config.kube_listen).await?)
     };
+    let rotation_listeners = [
+        ("mysql", mysql_listener.as_ref()),
+        ("http", http_listener.as_ref()),
+        ("https", https_listener.as_ref()),
+        ("imap", imap_listener.as_ref()),
+        ("imaps", imaps_listener.as_ref()),
+        ("smtp", smtp_listener.as_ref()),
+        ("submission", submission_listener.as_ref()),
+        ("smtps", smtps_listener.as_ref()),
+        ("netbios", netbios_listener.as_ref()),
+        ("rdp", rdp_listener.as_ref()),
+        ("docker", docker_listener.as_ref()),
+        ("redis", redis_listener.as_ref()),
+        ("jupyter", jupyter_listener.as_ref()),
+        ("ray", ray_listener.as_ref()),
+        ("telnet", telnet_listener.as_ref()),
+        ("ollama", ollama_listener.as_ref()),
+        ("kube", kube_listener.as_ref()),
+    ]
+    .map(|(name, listener)| {
+        Ok::<_, std::io::Error>((
+            name,
+            listener.map(|listener| listener.local_addr()).transpose()?,
+        ))
+    })
+    .into_iter()
+    .collect::<Result<Vec<_>, _>>()?;
+    rotation::ensure_rebindable(
+        rotation.as_deref(),
+        privs::will_drop_privileges(&config),
+        &rotation_listeners,
+    )?;
     let games = keys.clone().filter(|_| config.games);
     let network = config
         .ssh_pivot
@@ -313,7 +348,7 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         auth_rejection_time_initial: Some(Duration::ZERO),
         max_auth_attempts: 6,
         keys: vec![rsa_host_key, ecdsa_host_key, host_key],
-        preferred: ssh::openssh_preferred(),
+        preferred: ssh::preferred_for(&persona),
         ..Default::default()
     };
     ssh::configure_openssh_auth_methods(&mut ssh_config);
@@ -335,9 +370,18 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
 
     let mysql_events = events.clone();
     let mysql_hostname = config.hostname.clone();
+    let mysql_rotation = rotation.clone();
     let mysql_future = async move {
         if let Some(listener) = mysql_listener {
-            mysql::serve(listener, mysql_events, mysql_hostname, mysql_extras).await?;
+            rotation::serve("mysql", listener, mysql_rotation, |listener| {
+                mysql::serve(
+                    listener,
+                    mysql_events.clone(),
+                    mysql_hostname.clone(),
+                    mysql_extras.clone(),
+                )
+            })
+            .await?;
         } else {
             std::future::pending::<()>().await;
         }
@@ -345,37 +389,62 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     };
 
     let docker_events = events.clone();
-    let docker_host = docker_host.clone();
+    let docker_hostname = config.hostname.clone();
+    let docker_has_gpu = gpu::get().is_some();
+    let docker_rotation = rotation.clone();
     let docker_future = async move {
         if let Some(listener) = docker_listener {
-            docker::serve(listener, docker_events, docker_host).await?;
+            rotation::serve("docker", listener, docker_rotation, |listener| {
+                docker::serve(
+                    listener,
+                    docker_events.clone(),
+                    docker::DockerHost::new(
+                        docker_hostname.clone(),
+                        docker_has_gpu,
+                        (*persona::get()).clone(),
+                    ),
+                )
+            })
+            .await?;
         } else {
             std::future::pending::<()>().await;
         }
         Ok::<(), Box<dyn Error>>(())
     };
     let redis_events = events.clone();
+    let redis_rotation = rotation.clone();
     let redis_future = async move {
         if let Some(listener) = redis_listener {
-            redis::serve(listener, redis_events).await?;
+            rotation::serve("redis", listener, redis_rotation, |listener| {
+                redis::serve(listener, redis_events.clone())
+            })
+            .await?;
         } else {
             std::future::pending::<()>().await;
         }
         Ok::<(), Box<dyn Error>>(())
     };
     let jupyter_events = events.clone();
+    let jupyter_rotation = rotation.clone();
     let jupyter_future = async move {
         if let Some(listener) = jupyter_listener {
-            jupyter::serve_jupyter(listener, jupyter_events).await?;
+            rotation::serve("jupyter", listener, jupyter_rotation, |listener| {
+                jupyter::serve_jupyter(listener, jupyter_events.clone())
+            })
+            .await?;
         } else {
             std::future::pending::<()>().await;
         }
         Ok::<(), Box<dyn Error>>(())
     };
     let ray_events = events.clone();
+    let ray_rotation = rotation.clone();
     let ray_future = async move {
         if let Some(listener) = ray_listener {
-            jupyter::serve_ray(listener, ray_events).await?;
+            rotation::serve("ray", listener, ray_rotation, |listener| {
+                jupyter::serve_ray(listener, ray_events.clone())
+            })
+            .await?;
         } else {
             std::future::pending::<()>().await;
         }
@@ -384,15 +453,18 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     let telnet_events = events.clone();
     let telnet_hostname = config.hostname.clone();
     let telnet_web_server = config.web_server;
+    let telnet_rotation = rotation.clone();
     let telnet_future = async move {
         if let Some(listener) = telnet_listener {
-            telnet::serve(
-                listener,
-                telnet_events,
-                telnet_hostname,
-                telnet_web_server,
-                shell_extras,
-            )
+            rotation::serve("telnet", listener, telnet_rotation, |listener| {
+                telnet::serve(
+                    listener,
+                    telnet_events.clone(),
+                    telnet_hostname.clone(),
+                    telnet_web_server,
+                    shell_extras.clone(),
+                )
+            })
             .await?;
         } else {
             std::future::pending::<()>().await;
@@ -401,9 +473,13 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     };
 
     let netbios_events = events.clone();
+    let netbios_rotation = rotation.clone();
     let netbios_future = async move {
         if let Some(listener) = netbios_listener {
-            netbios::serve_session(listener, netbios_events).await?;
+            rotation::serve("netbios", listener, netbios_rotation, |listener| {
+                netbios::serve_session(listener, netbios_events.clone())
+            })
+            .await?;
         } else {
             std::future::pending::<()>().await;
         }
@@ -465,9 +541,13 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         })
     };
     let ollama_settings = decoy_settings(web::Mode::Ollama);
+    let ollama_rotation = rotation.clone();
     let ollama_future = async move {
         if let (Some(listener), Some(settings)) = (ollama_listener, ollama_settings) {
-            web::serve_http(listener, settings).await?;
+            rotation::serve("ollama", listener, ollama_rotation, |listener| {
+                web::serve_http(listener, settings.clone())
+            })
+            .await?;
         } else {
             std::future::pending::<()>().await;
         }
@@ -475,9 +555,13 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     };
     let kube_settings = decoy_settings(web::Mode::Kube);
     let http_settings = web_settings.clone();
+    let http_rotation = rotation.clone();
     let http_future = async move {
         if let Some(listener) = http_listener {
-            web::serve_http(listener, http_settings).await?;
+            rotation::serve("http", listener, http_rotation, |listener| {
+                web::serve_http(listener, http_settings.clone())
+            })
+            .await?;
         } else {
             std::future::pending::<()>().await;
         }
@@ -491,20 +575,28 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     };
     let http_tls_config = tls_config.as_ref().map(tls::http_server_config);
     let kube_tls_config = http_tls_config.clone();
+    let kube_rotation = rotation.clone();
     let kube_future = async move {
         if let (Some(listener), Some(settings), Some(tls_config)) =
             (kube_listener, kube_settings, kube_tls_config)
         {
-            web::serve_https(listener, settings, tls_config).await?;
+            rotation::serve("kube", listener, kube_rotation, |listener| {
+                web::serve_https(listener, settings.clone(), tls_config.clone())
+            })
+            .await?;
         } else {
             std::future::pending::<()>().await;
         }
         Ok::<(), Box<dyn Error>>(())
     };
     let https_tls_config = http_tls_config.clone();
+    let https_rotation = rotation.clone();
     let https_future = async move {
         if let (Some(listener), Some(tls_config)) = (https_listener, https_tls_config) {
-            web::serve_https(listener, https_settings, tls_config).await?;
+            rotation::serve("https", listener, https_rotation, |listener| {
+                web::serve_https(listener, https_settings.clone(), tls_config.clone())
+            })
+            .await?;
         } else {
             std::future::pending::<()>().await;
         }
@@ -513,9 +605,13 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
 
     let rdp_events = events.clone();
     let rdp_tls_config = tls_config.clone();
+    let rdp_rotation = rotation.clone();
     let rdp_future = async move {
         if let (Some(listener), Some(tls_config)) = (rdp_listener, rdp_tls_config) {
-            rdp::serve(listener, rdp_events, tls_config).await?;
+            rotation::serve("rdp", listener, rdp_rotation, |listener| {
+                rdp::serve(listener, rdp_events.clone(), tls_config.clone())
+            })
+            .await?;
         } else {
             std::future::pending::<()>().await;
         }
@@ -545,18 +641,26 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     let imaps_settings = imap_settings.clone();
     let smtp_settings = mail::MailSettings::new(events.clone(), config.hostname.clone());
     let imap_tls_config = tls_config.clone();
+    let imap_rotation = rotation.clone();
     let imap_future = async move {
         if let Some(listener) = imap_listener {
-            imap::serve_imap(listener, imap_settings, imap_tls_config).await?;
+            rotation::serve("imap", listener, imap_rotation, |listener| {
+                imap::serve_imap(listener, imap_settings.clone(), imap_tls_config.clone())
+            })
+            .await?;
         } else {
             std::future::pending::<()>().await;
         }
         Ok::<(), Box<dyn Error>>(())
     };
     let imaps_tls_config = tls_config.clone();
+    let imaps_rotation = rotation.clone();
     let imaps_future = async move {
         if let (Some(listener), Some(tls_config)) = (imaps_listener, imaps_tls_config) {
-            imap::serve_imaps(listener, imaps_settings, tls_config).await?;
+            rotation::serve("imaps", listener, imaps_rotation, |listener| {
+                imap::serve_imaps(listener, imaps_settings.clone(), tls_config.clone())
+            })
+            .await?;
         } else {
             std::future::pending::<()>().await;
         }
@@ -570,9 +674,13 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     .map(|(listener, mode)| {
         let settings = smtp_settings.clone();
         let tls_config = tls_config.clone();
+        let smtp_rotation = rotation.clone();
         async move {
             if let Some(listener) = listener {
-                smtp::serve(listener, settings, tls_config, mode).await?;
+                rotation::serve(mode.service(), listener, smtp_rotation, |listener| {
+                    smtp::serve(listener, settings.clone(), tls_config.clone(), mode)
+                })
+                .await?;
             } else {
                 std::future::pending::<()>().await;
             }
