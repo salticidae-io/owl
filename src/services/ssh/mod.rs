@@ -488,6 +488,8 @@ pub struct SshServer {
     db_attempts: crate::services::mysql::Attempts,
     /// Accepted passwords for each SSH address and username, shared across sessions.
     logins: Arc<Mutex<HashMap<(IpAddr, String), String>>>,
+    /// Bounded spray state for planting and recognizing one password per source.
+    spray: Arc<Mutex<SprayTracker>>,
 }
 
 /// Tunnels one session may have open at once.
@@ -519,6 +521,7 @@ impl SshServer {
             internal: None,
             db_attempts: Arc::default(),
             logins: Arc::new(Mutex::new(HashMap::new())),
+            spray: Arc::new(Mutex::new(SprayTracker::default())),
         }
     }
 
@@ -926,30 +929,107 @@ pub(crate) fn password_accepted(password: &str, attempts: usize) -> bool {
 }
 
 const MAX_SSH_LOGIN_PASSWORDS: usize = 100_000;
+const SPRAY_THRESHOLD: usize = 5;
+
+#[derive(Default)]
+struct SprayTracker {
+    attempts: HashMap<IpAddr, usize>,
+    planted_by_peer: HashMap<IpAddr, String>,
+    issued_passwords: HashMap<String, IpAddr>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PasswordDecision {
+    accepted: bool,
+    planted_password: bool,
+    planted_reuse: bool,
+    planted_for: Option<IpAddr>,
+}
 
 fn ssh_password_accepted(
+    tracker: &Mutex<SprayTracker>,
     logins: &Mutex<HashMap<(IpAddr, String), String>>,
     ip: IpAddr,
     user: &str,
     password: &str,
-) -> bool {
-    if !weak_passwords().contains(&password) {
-        return false;
+) -> PasswordDecision {
+    let Ok(mut tracker) = tracker.lock() else {
+        return PasswordDecision::default();
+    };
+    if tracker.attempts.len() >= MAX_SSH_LOGIN_PASSWORDS && !tracker.attempts.contains_key(&ip) {
+        tracker.attempts.clear();
+        tracker.planted_by_peer.clear();
+        tracker.issued_passwords.clear();
     }
+    let attempts = tracker.attempts.entry(ip).or_default();
+    *attempts = attempts.saturating_add(1);
+    let attempts = *attempts;
 
     let Ok(mut logins) = logins.lock() else {
-        return false;
+        return PasswordDecision::default();
     };
     let key = (ip, user.to_string());
     if let Some(accepted_password) = logins.get(&key) {
-        return accepted_password == password;
+        return PasswordDecision {
+            accepted: accepted_password == password,
+            ..PasswordDecision::default()
+        };
     }
 
-    if logins.len() >= MAX_SSH_LOGIN_PASSWORDS {
-        logins.clear();
+    if weak_passwords().contains(&password) {
+        if attempts >= SPRAY_THRESHOLD {
+            return PasswordDecision::default();
+        }
+        if logins.len() >= MAX_SSH_LOGIN_PASSWORDS {
+            logins.clear();
+        }
+        logins.insert(key, password.to_string());
+        return PasswordDecision {
+            accepted: true,
+            ..PasswordDecision::default()
+        };
     }
-    logins.insert(key, password.to_string());
-    true
+
+    if let Some(issued_for) = tracker.issued_passwords.get(password).copied() {
+        return PasswordDecision {
+            accepted: true,
+            planted_reuse: issued_for != ip,
+            planted_for: (issued_for != ip).then_some(issued_for),
+            ..PasswordDecision::default()
+        };
+    }
+    if let Some(planted_password) = tracker.planted_by_peer.get(&ip) {
+        return PasswordDecision {
+            accepted: planted_password == password,
+            ..PasswordDecision::default()
+        };
+    }
+
+    const COMMON_PASSWORDS: &[&str] = &[
+        "12345678",
+        "1234567890",
+        "qwerty123",
+        "password1",
+        "admin123",
+        "welcome1",
+        "letmein",
+        "changeme",
+    ];
+    let unusual = (6..=32).contains(&password.len())
+        && password.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+        && !COMMON_PASSWORDS.contains(&password);
+    let has_pinned_login = logins.keys().any(|(source, _)| *source == ip);
+    if attempts < SPRAY_THRESHOLD || has_pinned_login || !unusual {
+        return PasswordDecision::default();
+    }
+
+    tracker.planted_by_peer.insert(ip, password.to_string());
+    tracker.issued_passwords.insert(password.to_string(), ip);
+    PasswordDecision {
+        accepted: true,
+        planted_password: true,
+        ..PasswordDecision::default()
+    }
 }
 
 /// Accepts SSH connections, applying the central policy before the
@@ -1014,6 +1094,7 @@ async fn serve_tunnel(
             let extras = crate::services::mysql::DbExtras {
                 passwords: trail
                     .map_or_else(Vec::new, |trail| trail.db_password_candidates(&host.name)),
+                live_passwords: None,
                 handover: trail
                     .map_or_else(Vec::new, |trail| trail.handover(&host.name, Some(&network))),
                 seed_name: Some(host.name.clone()),
@@ -1107,12 +1188,36 @@ impl Handler for SshSession {
             .map_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |peer| {
                 peer.ip()
             });
-        let accepted =
-            !root_blocked && ssh_password_accepted(self.server.logins.as_ref(), ip, user, password);
+        let decision = if root_blocked {
+            PasswordDecision::default()
+        } else {
+            ssh_password_accepted(
+                self.server.spray.as_ref(),
+                self.server.logins.as_ref(),
+                ip,
+                user,
+                password,
+            )
+        };
+        let accepted = decision.accepted;
         let detail = format!("password={password} accepted={accepted}");
         let fields = Map::from_iter([
             ("password".to_string(), Value::String(password.to_string())),
             ("accepted".to_string(), Value::Bool(accepted)),
+            (
+                "planted_password".to_string(),
+                Value::Bool(decision.planted_password),
+            ),
+            (
+                "planted_reuse".to_string(),
+                Value::Bool(decision.planted_reuse),
+            ),
+            (
+                "planted_for".to_string(),
+                decision
+                    .planted_for
+                    .map_or(Value::Null, |source| Value::from(source.to_string())),
+            ),
         ]);
         self.events.record_with(
             "auth_password",
@@ -1508,9 +1613,9 @@ impl Drop for SshSession {
 #[cfg(test)]
 mod tests {
     use super::{
-        algorithm_family_name, configure_openssh_auth_methods, openssh_preferred, openssh_reject,
-        preferred_for, record_executed_command, record_port_forward, record_uploads,
-        ssh_password_accepted, user_specific_delay,
+        SPRAY_THRESHOLD, SprayTracker, algorithm_family_name, configure_openssh_auth_methods,
+        openssh_preferred, openssh_reject, preferred_for, record_executed_command,
+        record_port_forward, record_uploads, ssh_password_accepted, user_specific_delay,
     };
     use crate::config::{LogFormat, WebServer};
     use crate::events::EventLogger;
@@ -1767,43 +1872,79 @@ mod tests {
     }
 
     #[test]
-    fn ssh_rejects_nonweak_passwords_even_after_ten_attempts() {
+    fn ssh_rejects_common_passwords_after_the_spray_threshold() {
+        let tracker = Mutex::new(SprayTracker::default());
         let logins = Mutex::new(HashMap::new());
         let ip = "203.0.113.1".parse::<IpAddr>().unwrap();
         for _ in 0..10 {
-            assert!(!ssh_password_accepted(
-                &logins,
-                ip,
-                "root",
-                "not-a-weak-password"
-            ));
+            assert!(!ssh_password_accepted(&tracker, &logins, ip, "root", "password1").accepted);
         }
     }
 
     #[test]
     fn ssh_accepts_a_weak_password() {
+        let tracker = Mutex::new(SprayTracker::default());
         let logins = Mutex::new(HashMap::new());
         let ip = "203.0.113.1".parse::<IpAddr>().unwrap();
-        assert!(ssh_password_accepted(&logins, ip, "root", "ubuntu"));
+        assert!(ssh_password_accepted(&tracker, &logins, ip, "root", "ubuntu").accepted);
     }
 
     #[test]
     fn ssh_login_keeps_one_password_per_address_and_username() {
+        let tracker = Mutex::new(SprayTracker::default());
         let logins = Mutex::new(HashMap::new());
         let ip = "203.0.113.1".parse::<IpAddr>().unwrap();
-        assert!(ssh_password_accepted(&logins, ip, "root", "123456"));
-        assert!(!ssh_password_accepted(&logins, ip, "root", "password"));
-        assert!(ssh_password_accepted(&logins, ip, "root", "123456"));
+        assert!(ssh_password_accepted(&tracker, &logins, ip, "root", "123456").accepted);
+        assert!(!ssh_password_accepted(&tracker, &logins, ip, "root", "password").accepted);
+        assert!(ssh_password_accepted(&tracker, &logins, ip, "root", "123456").accepted);
     }
 
     #[test]
     fn ssh_login_passwords_are_independent_by_address_and_username() {
+        let tracker = Mutex::new(SprayTracker::default());
         let logins = Mutex::new(HashMap::new());
         let ip = "203.0.113.1".parse::<IpAddr>().unwrap();
         let other_ip = "203.0.113.2".parse::<IpAddr>().unwrap();
-        assert!(ssh_password_accepted(&logins, ip, "root", "123456"));
-        assert!(ssh_password_accepted(&logins, other_ip, "root", "password"));
-        assert!(ssh_password_accepted(&logins, ip, "ubuntu", "password"));
+        assert!(ssh_password_accepted(&tracker, &logins, ip, "root", "123456").accepted);
+        assert!(ssh_password_accepted(&tracker, &logins, other_ip, "root", "password").accepted);
+        assert!(ssh_password_accepted(&tracker, &logins, ip, "ubuntu", "password").accepted);
+    }
+
+    #[test]
+    fn ssh_plants_one_unusual_password_and_flags_cross_source_reuse() {
+        let tracker = Mutex::new(SprayTracker::default());
+        let logins = Mutex::new(HashMap::new());
+        let source = "203.0.113.1".parse::<IpAddr>().unwrap();
+        let other_source = "203.0.113.2".parse::<IpAddr>().unwrap();
+        let planted = "Operator-Seed-7";
+        for _ in 1..SPRAY_THRESHOLD {
+            assert!(!ssh_password_accepted(&tracker, &logins, source, "root", planted).accepted);
+        }
+        let issued = ssh_password_accepted(&tracker, &logins, source, "root", planted);
+        assert!(issued.accepted);
+        assert!(issued.planted_password);
+        assert!(
+            !ssh_password_accepted(&tracker, &logins, source, "root", "Different-Seed-9").accepted
+        );
+
+        let reuse = ssh_password_accepted(&tracker, &logins, other_source, "root", planted);
+        assert!(reuse.accepted);
+        assert!(reuse.planted_reuse);
+        assert_eq!(reuse.planted_for, Some(source));
+    }
+
+    #[test]
+    fn ssh_rejects_weak_passwords_once_the_spray_threshold_is_reached() {
+        let tracker = Mutex::new(SprayTracker::default());
+        let logins = Mutex::new(HashMap::new());
+        let source = "203.0.113.3".parse::<IpAddr>().unwrap();
+        for _ in 1..SPRAY_THRESHOLD {
+            assert!(
+                !ssh_password_accepted(&tracker, &logins, source, "root", "wrong-password")
+                    .accepted
+            );
+        }
+        assert!(!ssh_password_accepted(&tracker, &logins, source, "root", "123456").accepted);
     }
 
     #[test]

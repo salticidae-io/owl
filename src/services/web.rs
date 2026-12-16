@@ -91,6 +91,9 @@ struct Response {
     status: u16,
     content_type: &'static str,
     body: Vec<u8>,
+    server: Option<&'static str>,
+    /// Do not alter this response with the honeypot's other lures.
+    verbatim: bool,
     extra_headers: Vec<(&'static str, String)>,
     /// Name of the bait endpoint that produced this response, if any.
     bait: Option<&'static str>,
@@ -119,6 +122,8 @@ impl Response {
             status,
             content_type,
             body: body.into(),
+            server: None,
+            verbatim: false,
             extra_headers: Vec::new(),
             bait: None,
             beacon: None,
@@ -305,20 +310,25 @@ where
                 continue;
             }
         }
-        let mut response = match &tarpit {
-            Some(active)
-                if crate::lures::maze::is_maze_path(&request.path)
-                    && matches!(request.method.as_str(), "GET" | "HEAD" | "POST") =>
-            {
-                maze_response(active, &request, crate::lures::maze::Trigger::Link)
+        let mut response = if is_aspnet_probe_path(&request) {
+            route_request(&request, &settings)
+        } else {
+            match &tarpit {
+                Some(active)
+                    if crate::lures::maze::is_maze_path(&request.path)
+                        && matches!(request.method.as_str(), "GET" | "HEAD" | "POST") =>
+                {
+                    maze_response(active, &request, crate::lures::maze::Trigger::Link)
+                }
+                _ => admin::route(&request, &settings, peer)
+                    .or_else(|| game_route(&request, &settings, peer))
+                    .or_else(|| leak_route(&request, &settings, peer))
+                    .unwrap_or_else(|| route_request(&request, &settings)),
             }
-            _ => admin::route(&request, &settings, peer)
-                .or_else(|| game_route(&request, &settings, peer))
-                .unwrap_or_else(|| route_request(&request, &settings)),
         };
         // Held until the response is written, like the drip permit below.
         let mut hold_permit = None;
-        if !is_validation {
+        if !is_validation && !response.verbatim {
             if let Some(bait) = &settings.sqli {
                 let inputs = injectable_inputs(&request);
                 let found = bait.inspect(
@@ -343,17 +353,22 @@ where
                 }
             }
         }
-        let _drip_permit = match &tarpit {
-            Some(active) => tarpit_response(active, peer, &request, &settings, &mut response),
-            None => None,
+        let _drip_permit = if response.verbatim {
+            None
+        } else {
+            match &tarpit {
+                Some(active) => tarpit_response(active, peer, &request, &settings, &mut response),
+                None => None,
+            }
         };
-        if settings.browser_beacon
+        if !response.verbatim
+            && settings.browser_beacon
             && request.method == "GET"
             && response.content_type.starts_with("text/html")
         {
             crate::lures::beacon::add_script(&mut response.body);
         }
-        let injected = if is_validation {
+        let injected = if is_validation || response.verbatim {
             None
         } else {
             inject(&settings, peer, &request, tls, &mut response)
@@ -751,6 +766,9 @@ fn route_request(request: &Request, settings: &WebSettings) -> Response {
             .push(("Allow", "GET, HEAD, POST, OPTIONS".to_string()));
         return response;
     }
+    if let Some(response) = aspnet_probe(request) {
+        return response;
+    }
     if let Some(token) = request.path.strip_prefix("/.well-known/acme-challenge/") {
         let body = settings
             .challenges
@@ -889,13 +907,154 @@ fn route_request(request: &Request, settings: &WebSettings) -> Response {
             "text/html; charset=utf-8",
             "<!doctype html><html><head><title>phpMyAdmin</title></head><body><h1>Welcome to phpMyAdmin</h1><form method=post><input name=pma_username><input type=password name=pma_password><button>Log in</button></form></body></html>",
         ),
-        "/.git/config" => Response::new(
-            200,
-            "text/plain; charset=utf-8",
-            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[remote \"origin\"]\n\turl = https://github.com/example/website.git\n",
-        ),
+        "/.git/config" => {
+            let config = settings
+                .decoys
+                .as_ref()
+                .filter(|decoys| decoys.has("git"))
+                .map_or_else(
+                    || {
+                        "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[remote \"origin\"]\n\turl = https://github.com/example/website.git\n".to_string()
+                    },
+                    |decoys| decoys.git_config(),
+                );
+            Response::new(200, "text/plain; charset=utf-8", config)
+        }
         _ => error_response(settings.persona, 404),
     }
+}
+
+const IIS_SERVER: &str = "Microsoft-IIS/10.0";
+const IIS_ASPNET_HEADERS: [(&str, &str); 3] = [
+    ("Cache-Control", "private"),
+    ("X-AspNet-Version", "4.0.30319"),
+    ("X-Powered-By", "ASP.NET"),
+];
+
+fn is_aspnet_probe_path(request: &Request) -> bool {
+    if !matches!(request.method.as_str(), "GET" | "HEAD" | "POST") {
+        return false;
+    }
+    let path = url_decode(&request.path).to_ascii_lowercase();
+    path.contains("(x(a))")
+        && path.contains("winsxs")
+        && (path.contains("aspnet_webadmin") || path.contains("logon.aspx"))
+}
+
+fn leak_route(request: &Request, settings: &WebSettings, peer: SocketAddr) -> Option<Response> {
+    if request.path == "/hooks" || request.path.starts_with("/hooks/") {
+        let body = String::from_utf8_lossy(&request.body);
+        let mut response = Response::new(200, "application/json", "{\"ok\":true}\n");
+        response.fields = Map::from_iter([
+            (
+                "hook_path".into(),
+                Value::from(crate::analysis::intel::cut_text(&request.path, 512)),
+            ),
+            ("hook_method".into(), Value::from(request.method.as_str())),
+            (
+                "hook_body".into(),
+                Value::from(crate::analysis::intel::cut_text(&body, 4096)),
+            ),
+        ]);
+        return Some(response);
+    }
+
+    if request.path == "/.env"
+        && (serves_injection(settings, Placement::Env)
+            || settings
+                .decoys
+                .as_ref()
+                .is_some_and(|decoys| decoys.has("llm")))
+    {
+        return None;
+    }
+
+    let keys = settings.keys.as_ref()?;
+    let (path, content_type, body) = match request.path.as_str() {
+        "/.env" => (
+            "env",
+            "text/plain; charset=utf-8",
+            crate::lures::leaks::env(keys, peer.ip(), &settings.hostname).into_bytes(),
+        ),
+        "/secrets.json" => (
+            "secrets.json",
+            "application/json",
+            crate::lures::leaks::secrets_json(keys, peer.ip(), &settings.hostname).into_bytes(),
+        ),
+        "/k8s/secrets.yaml" => (
+            "k8s/secrets.yaml",
+            "text/yaml; charset=utf-8",
+            crate::lures::leaks::kubernetes_secret(keys, peer.ip(), &settings.hostname)
+                .into_bytes(),
+        ),
+        "/site.zip" => (
+            "site.zip",
+            "application/zip",
+            crate::lures::leaks::site_zip(keys, peer.ip(), &settings.hostname),
+        ),
+        _ => return None,
+    };
+    let mut response = Response::new(200, content_type, body);
+    response.bait = Some("leak_file");
+    response.fields = Map::from_iter([
+        ("decoy".into(), Value::from("leak")),
+        ("leak_file".into(), Value::from(path)),
+    ]);
+    Some(response)
+}
+
+fn aspnet_probe(request: &Request) -> Option<Response> {
+    if !is_aspnet_probe_path(request) {
+        return None;
+    }
+
+    let path = url_decode(&request.path);
+    let marker = marker_from_path(&path);
+    let (status, body) = if marker.is_some() {
+        (200, Vec::new())
+    } else {
+        (
+            404,
+            b"<!DOCTYPE html><html><head><title>404 - File or directory not found.</title></head><body><h1>Server Error</h1><h2>404 - File or directory not found.</h2><p>The resource you are looking for might have been removed, had its name changed, or is temporarily unavailable.</p></body></html>".to_vec(),
+        )
+    };
+    let mut response = Response::new(status, "text/html; charset=utf-8", body);
+    response.server = Some(IIS_SERVER);
+    response.verbatim = true;
+    response.bait = Some("aspnet_marker");
+    response
+        .fields
+        .insert("exploit_echoed".to_string(), Value::Bool(marker.is_some()));
+    response.fields.insert(
+        "exploit_marker".to_string(),
+        marker
+            .as_ref()
+            .map_or(Value::Null, |value| Value::String(value.clone())),
+    );
+    response.extra_headers.extend(
+        IIS_ASPNET_HEADERS
+            .into_iter()
+            .map(|(name, value)| (name, value.to_string())),
+    );
+    if let Some(marker) = marker {
+        response.extra_headers.push(("X-Marker", marker));
+    }
+    Some(response)
+}
+
+fn marker_from_path(path: &str) -> Option<String> {
+    let lower = path.to_ascii_lowercase();
+    let start = lower.find("x-marker")? + "x-marker".len();
+    let value = path[start..].trim_start_matches(|character| {
+        matches!(character, '"' | '\'' | ',' | ' ' | '\t' | '“' | '”')
+    });
+    let length = value.bytes().take_while(u8::is_ascii_alphanumeric).count();
+    if !(1..=64).contains(&length) {
+        return None;
+    }
+    let marker = &value[..length];
+    matches!(value[length..].chars().next(), Some('"' | '\'' | '“' | '”'))
+        .then(|| marker.to_string())
 }
 
 /// Everything in a request that a site might put into a query: where SQL
@@ -1499,6 +1658,7 @@ fn status_text(status: u16) -> &'static str {
         206 => "Partial Content",
         302 => "Found",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -1537,11 +1697,15 @@ where
 {
     let status_text = status_text(response.status);
     // Neither server sends a validator with an error page or a redirect.
-    let etag = if matches!(response.status, 200 | 206) {
+    let etag = if response.server.is_none() && matches!(response.status, 200 | 206) {
         format!("ETag: {}\r\n", etag(persona, &response.body))
     } else {
         String::new()
     };
+    let server = response
+        .server
+        .map(str::to_string)
+        .unwrap_or_else(|| server_name(persona));
     let connection = if close { "close" } else { "keep-alive" };
     let mut output = Vec::with_capacity(response.body.len() + 512);
     match persona {
@@ -1549,9 +1713,7 @@ where
             output.extend_from_slice(
                 format!(
                     "HTTP/1.1 {} {}\r\nServer: {}\r\n",
-                    response.status,
-                    status_text,
-                    server_name(persona)
+                    response.status, status_text, server
                 )
                 .as_bytes(),
             );
@@ -1573,7 +1735,7 @@ where
                     response.status,
                     status_text,
                     httpdate::fmt_http_date(std::time::SystemTime::now()),
-                    server_name(persona)
+                    server
                 )
                 .as_bytes(),
             );
@@ -2343,8 +2505,128 @@ mod tests {
         )
     }
 
+    fn aspnet_probe_path(marker: &str) -> String {
+        format!(
+            "/%28X%28A%29%29/.../Windows/WinSxS/x86_netfx4-aspnet_webadmin_4.0.0/default.aspx/AppendHeader(%22X-Marker%22,%22{marker}%22)"
+        )
+    }
+
     const GPTBOT: &str = "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; GPTBot/1.2; +https://openai.com/gptbot)";
     const FIREFOX: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0";
+
+    #[tokio::test]
+    async fn aspnet_probe_echoes_safe_marker_with_iis_headers_and_event_fields() {
+        let (settings, log) = policy_settings(
+            "aspnet-marker",
+            json!({"version": 1, "serial": 1, "rules": []}),
+        );
+        let response = exchange(
+            settings,
+            "198.51.100.40:5000",
+            &get(&aspnet_probe_path("Ab12cd"), FIREFOX),
+        )
+        .await;
+
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.contains("Server: Microsoft-IIS/10.0\r\n"));
+        assert!(!response.to_ascii_lowercase().contains("server: nginx"));
+        assert!(response.contains("X-Marker: Ab12cd\r\n"));
+        assert!(response.contains("X-AspNet-Version: 4.0.30319\r\n"));
+        assert!(response.contains("X-Powered-By: ASP.NET\r\n"));
+        assert!(!response.contains("ETag:"));
+
+        let events = read_events(&log);
+        let event = events.first().expect("logged ASP.NET probe");
+        assert_eq!(event["http_bait"], "aspnet_marker");
+        assert_eq!(event["exploit_marker"], "Ab12cd");
+        assert_eq!(event["exploit_echoed"], true);
+        let _ = std::fs::remove_file(log);
+    }
+
+    #[tokio::test]
+    async fn aspnet_probe_matches_the_win_sxs_logon_path_variant() {
+        let (settings, log) = policy_settings(
+            "aspnet-logon",
+            json!({"version": 1, "serial": 1, "rules": []}),
+        );
+        let path = aspnet_probe_path("Logon8").replace("default.aspx", "logon.aspx");
+        let response = exchange(settings, "198.51.100.43:5000", &get(&path, FIREFOX)).await;
+
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.contains("X-Marker: Logon8\r\n"));
+        let _ = std::fs::remove_file(log);
+    }
+
+    #[tokio::test]
+    async fn aspnet_probe_rejects_malformed_markers_without_echoing_them() {
+        let (settings, log) = policy_settings(
+            "aspnet-invalid-marker",
+            json!({"version": 1, "serial": 1, "rules": []}),
+        );
+        for marker in ["abc%0d%0aSet-Cookie%3aevil", "abc_def"] {
+            let response = exchange(
+                settings.clone(),
+                "198.51.100.41:5000",
+                &get(&aspnet_probe_path(marker), FIREFOX),
+            )
+            .await;
+            assert!(response.starts_with("HTTP/1.1 404 Not Found"), "{response}");
+            assert!(response.contains("Server: Microsoft-IIS/10.0\r\n"));
+            assert!(response.contains("404 - File or directory not found."));
+            assert!(!response.contains("X-Marker:"));
+            assert!(response.contains("X-AspNet-Version: 4.0.30319\r\n"));
+            assert!(response.contains("X-Powered-By: ASP.NET\r\n"));
+        }
+
+        let events = read_events(&log);
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|event| {
+            event["http_bait"] == "aspnet_marker"
+                && event["exploit_echoed"] == false
+                && event["exploit_marker"].is_null()
+        }));
+        let _ = std::fs::remove_file(log);
+    }
+
+    #[tokio::test]
+    async fn unrelated_missing_paths_keep_the_configured_server_persona() {
+        let (settings, log) = policy_settings(
+            "aspnet-unrelated",
+            json!({"version": 1, "serial": 1, "rules": []}),
+        );
+        let response = exchange(settings, "198.51.100.44:5000", &get("/missing", FIREFOX)).await;
+
+        assert!(response.starts_with("HTTP/1.1 404 Not Found"), "{response}");
+        assert!(response.contains("Server: nginx/"));
+        assert!(!response.contains("Microsoft-IIS"));
+        assert!(!response.contains("X-Powered-By: ASP.NET"));
+        let _ = std::fs::remove_file(log);
+    }
+
+    #[tokio::test]
+    async fn aspnet_probe_bypasses_ai_tarpit_for_agent_user_agents() {
+        let (mut settings, log) =
+            policy_settings("aspnet-tarpit", tarpit_document(json!(["webhost"]), 0));
+        settings.browser_beacon = true;
+        let response = exchange(
+            settings,
+            "198.51.100.42:5000",
+            &get(&aspnet_probe_path("Tarpit7"), GPTBOT),
+        )
+        .await;
+
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.contains("Server: Microsoft-IIS/10.0\r\n"));
+        assert!(response.contains("X-Marker: Tarpit7\r\n"));
+        let event = read_events(&log)
+            .into_iter()
+            .next()
+            .expect("logged ASP.NET probe");
+        assert_eq!(event["exploit_echoed"], true);
+        assert!(event.get("tarpit_trigger").is_none());
+        assert!(event.get("tarpit_pages").is_none());
+        let _ = std::fs::remove_file(log);
+    }
 
     #[tokio::test]
     async fn ai_tarpit_stays_off_on_sensors_the_policy_does_not_name() {

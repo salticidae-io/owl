@@ -76,8 +76,15 @@ pub(super) fn route(
             if decoys.has("llm") && path.starts_with("/v1/") {
                 return llm(request, settings, decoys, false).map(|found| tagged(found, "llm"));
             }
+            if decoys.has("git") && path.starts_with("/hooks/") {
+                return Some(tagged(git_hook(request, decoys, peer), "git"));
+            }
+            if decoys.has("git") && (path == "/scm/site.git" || path.starts_with("/scm/site.git/"))
+            {
+                return Some(tagged(git_remote(request, settings, decoys, peer), "git"));
+            }
             if decoys.has("git") && path.starts_with("/.git/") && path != "/.git/config" {
-                return Some(tagged(git(request, settings, decoys), "git"));
+                return Some(tagged(git(request, settings, decoys, peer), "git"));
             }
             if decoys.has("api") && (path.starts_with("/api/v1") || path == "/graphql") {
                 return api(request, settings).map(|found| tagged(found, "api"));
@@ -536,28 +543,55 @@ fn graphql(request: &Request, seed: u64) -> Response {
 
 // ---- the repository ----
 
-fn git(request: &Request, settings: &WebSettings, decoys: &Decoys) -> Response {
+fn git(request: &Request, settings: &WebSettings, decoys: &Decoys, peer: SocketAddr) -> Response {
     let rest = request.path.strip_prefix("/.git/").unwrap_or("");
+    git_path(rest, settings, decoys, peer)
+}
+
+fn git_path(rest: &str, settings: &WebSettings, decoys: &Decoys, peer: SocketAddr) -> Response {
     let text = |body: String| Response::new(200, "text/plain", body);
-    let head = || decoys.git_head();
+    let head = || decoys.git_head(peer.ip());
+    let tag = || decoys.git_tag(peer.ip());
     let mut response = match rest {
         "HEAD" => text("ref: refs/heads/main\n".to_string()),
         "refs/heads/main" | "ORIG_HEAD" => text(format!("{}\n", head())),
-        "info/refs" => text(format!("{}\trefs/heads/main\n", head())),
+        "refs/heads/production" => text(format!("{}\n", decoys.git_production())),
+        "refs/tags/v1.0" => text(format!("{}\n", tag())),
+        "index" => Response::new(200, "application/octet-stream", decoys.git_index(peer.ip())),
+        "FETCH_HEAD" => text(decoys.git_fetch_head(peer.ip())),
+        "info/refs" => text(format!(
+            "{}\trefs/heads/main\n{}\trefs/heads/production\n{}\trefs/tags/v1.0\n",
+            head(),
+            decoys.git_production(),
+            tag()
+        )),
         "packed-refs" => text(format!(
-            "# pack-refs with: peeled fully-peeled sorted \n{} refs/heads/main\n",
-            head()
+            "# pack-refs with: peeled fully-peeled sorted \n{} refs/heads/main\n{} refs/heads/production\n{} refs/tags/v1.0\n",
+            head(),
+            decoys.git_production(),
+            tag()
         )),
         "objects/info/packs" => text("\n".to_string()),
+        "info/exclude" => text(
+            "# git ls-files --others --exclude-from=.git/info/exclude\n/vendor/\n.env.local\n"
+                .to_string(),
+        ),
         "description" => text(
             "Unnamed repository; edit this file 'description' to name the repository.\n"
                 .to_string(),
         ),
-        "COMMIT_EDITMSG" => text("remove credentials\n".to_string()),
-        "logs/HEAD" | "logs/refs/heads/main" => text(decoys.git_log()),
-        "" => error_response(settings.persona, 403),
+        "COMMIT_EDITMSG" => text(format!("{}\n", decoys.git_message(peer.ip()))),
+        "logs/HEAD" | "logs/refs/heads/main" => text(decoys.git_log(peer.ip())),
+        "" => Response::new(
+            200,
+            "text/html; charset=utf-8",
+            "<html><head><title>Index of /.git/</title></head><body><h1>Index of /.git/</h1><hr><pre><a href=\"../\">../</a>\n<a href=\"HEAD\">HEAD</a>\n<a href=\"config\">config</a>\n<a href=\"index\">index</a>\n<a href=\"objects/\">objects/</a>\n<a href=\"refs/\">refs/</a>\n</pre><hr></body></html>\n",
+        ),
+        _ if rest.starts_with("hooks/") && rest.ends_with(".sample") => {
+            text("#!/bin/sh\n# Sample Git hook.\nexit 0\n".to_string())
+        }
         _ => match rest.strip_prefix("objects/").map(|id| id.replace('/', "")) {
-            Some(id) => match decoys.git_object(&id) {
+            Some(id) => match decoys.git_object(peer.ip(), &id) {
                 Some((kind, object)) => {
                     let mut response = Response::new(200, "application/octet-stream", object);
                     response
@@ -573,6 +607,98 @@ fn git(request: &Request, settings: &WebSettings, decoys: &Decoys) -> Response {
     response.fields.insert(
         "git_path".into(),
         Value::from(crate::analysis::intel::cut_text(rest, 120)),
+    );
+    response.fields.insert(
+        "git_issue_tag".into(),
+        Value::from(decoys.git_issue_tag(peer.ip())),
+    );
+    response
+}
+
+fn git_remote(
+    request: &Request,
+    settings: &WebSettings,
+    decoys: &Decoys,
+    peer: SocketAddr,
+) -> Response {
+    let (expected_user, expected_password, remote_path) = decoys.git_remote();
+    let rest = request
+        .path
+        .strip_prefix(remote_path)
+        .unwrap_or("")
+        .trim_start_matches('/');
+    let credentials = request
+        .headers
+        .get("authorization")
+        .and_then(|authorization| {
+            let (scheme, encoded) = authorization.split_once(' ')?;
+            if !scheme.eq_ignore_ascii_case("basic") {
+                return None;
+            }
+            let decoded = crate::central::base64_decode(encoded.trim())?;
+            let decoded = String::from_utf8(decoded).ok()?;
+            let (user, password) = decoded.split_once(':')?;
+            Some((user.to_string(), password.to_string()))
+        });
+    let authenticated = credentials
+        .as_ref()
+        .is_some_and(|(user, password)| user == &expected_user && password == &expected_password);
+    let mut response = if authenticated {
+        git_path(rest, settings, decoys, peer)
+    } else {
+        let mut response = error_response(settings.persona, 401);
+        response
+            .extra_headers
+            .push(("WWW-Authenticate", "Basic realm=\"Git\"".to_string()));
+        response
+    };
+    response.fields.insert(
+        "git_path".into(),
+        Value::from(crate::analysis::intel::cut_text(rest, 120)),
+    );
+    response.fields.insert(
+        "git_remote_user".into(),
+        credentials
+            .as_ref()
+            .map_or(Value::Null, |(user, _)| Value::from(user.as_str())),
+    );
+    response.fields.insert(
+        "git_remote_password".into(),
+        credentials.as_ref().map_or(Value::Null, |(_, password)| {
+            Value::from(crate::analysis::intel::cut_text(password, 120))
+        }),
+    );
+    if let Some(service) = request_param(request, &["service"]) {
+        response
+            .fields
+            .insert("git_service".into(), Value::from(service));
+    }
+    response.fields.insert(
+        "git_issue_tag".into(),
+        Value::from(decoys.git_issue_tag(peer.ip())),
+    );
+    response
+}
+
+fn git_hook(request: &Request, decoys: &Decoys, peer: SocketAddr) -> Response {
+    let mut response = Response::json(200, &json!({"ok": true}));
+    response.fields.insert(
+        "hook_path".into(),
+        Value::from(crate::analysis::intel::cut_text(&request.path, 512)),
+    );
+    response
+        .fields
+        .insert("hook_method".into(), Value::from(request.method.as_str()));
+    response.fields.insert(
+        "hook_body".into(),
+        Value::from(crate::analysis::intel::cut_text(
+            &String::from_utf8_lossy(&request.body),
+            4_000,
+        )),
+    );
+    response.fields.insert(
+        "git_issue_tag".into(),
+        Value::from(decoys.git_issue_tag(peer.ip())),
     );
     response
 }
@@ -1116,17 +1242,86 @@ mod tests {
     fn decoy_settings(name: &str, mode: Mode) -> (WebSettings, std::path::PathBuf) {
         let log = temp_log(name);
         let mut settings = settings(WebServer::Nginx);
+        let games = Arc::new(crate::lures::games::Games::new("webhost", Duration::ZERO));
         settings.events =
-            EventLogger::new(Some(&log), LogFormat::Vector, "webhost".into(), None, None).unwrap();
+            EventLogger::new(Some(&log), LogFormat::Vector, "webhost".into(), None, None)
+                .unwrap()
+                .with_games(games.clone());
+        settings.keys = Some(games.clone());
         settings.decoys = Some(Arc::new(Decoys::new(
             "webhost",
             &[],
             crate::lures::decoys::NAMES.len(),
             Duration::ZERO,
-            None,
+            Some(games),
         )));
         settings.mode = mode;
         (settings, log)
+    }
+
+    #[tokio::test]
+    async fn leak_files_are_served_on_plain_sensors_and_callback_use_is_tagged() {
+        let log = temp_log("leaks");
+        let mut settings = settings(WebServer::Nginx);
+        let keys = Arc::new(crate::lures::games::Games::new("webhost", Duration::ZERO));
+        settings.events =
+            EventLogger::new(Some(&log), LogFormat::Vector, "webhost".into(), None, None)
+                .unwrap()
+                .with_games(keys.clone());
+        settings.keys = Some(keys.clone());
+
+        let env = get(&settings, "/.env").await;
+        assert!(env.starts_with("HTTP/1.1 200 OK"), "{env}");
+        assert!(body(&env).contains("DB_HOST=webhost"));
+        let password = body(&env)
+            .lines()
+            .find_map(|line| line.strip_prefix("DB_PASSWORD="))
+            .unwrap();
+        let canary = keys.check(password).unwrap();
+        assert_eq!(canary.source, "leak");
+        assert!(canary.fields().contains_key("canary_issue_tag"));
+
+        let secret = get(&settings, "/secrets.json").await;
+        let secret: Value = serde_json::from_str(body(&secret)).unwrap();
+        assert_eq!(secret["database"]["host"], "webhost");
+        assert_eq!(
+            keys.check(secret["api_key"].as_str().unwrap())
+                .unwrap()
+                .source,
+            "leak"
+        );
+
+        let kube = get(&settings, "/k8s/secrets.yaml").await;
+        assert!(body(&kube).contains("kind: Secret"));
+        assert!(
+            keys.check(
+                body(&kube)
+                    .lines()
+                    .find_map(|line| line.strip_prefix("  DB_PASSWORD: "))
+                    .unwrap()
+            )
+            .is_some()
+        );
+
+        let archive = get(&settings, "/site.zip").await;
+        assert!(
+            archive.contains("Content-Type: application/zip"),
+            "{archive}"
+        );
+        assert!(body(&archive).starts_with("PK\u{3}\u{4}"));
+        assert!(body(&archive).contains("config/database.php"));
+
+        let callback = post(&settings, "/hooks/deploy/used", "text/plain", password).await;
+        assert!(callback.starts_with("HTTP/1.1 200 OK"), "{callback}");
+        let events = read_events(&log);
+        let event = events
+            .iter()
+            .find(|event| event["hook_path"] == "/hooks/deploy/used")
+            .unwrap();
+        assert_eq!(event["hook_body"], password);
+        assert_eq!(event["canary_source"], "leak");
+        assert!(event["canary_issue_tag"].is_string());
+        let _ = std::fs::remove_file(log);
     }
 
     async fn get(settings: &WebSettings, target: &str) -> String {
@@ -1134,6 +1329,20 @@ mod tests {
             settings.clone(),
             PEER,
             &format!("GET {target} HTTP/1.1\r\nHost: webhost\r\nConnection: close\r\n\r\n"),
+        )
+        .await
+    }
+
+    async fn get_with_auth(settings: &WebSettings, target: &str, auth: Option<&str>) -> String {
+        let authorization = auth.map_or_else(String::new, |auth| {
+            format!("Authorization: Basic {auth}\r\n")
+        });
+        exchange(
+            settings.clone(),
+            PEER,
+            &format!(
+                "GET {target} HTTP/1.1\r\nHost: webhost\r\n{authorization}Connection: close\r\n\r\n"
+            ),
         )
         .await
     }
@@ -1235,6 +1444,23 @@ mod tests {
     async fn the_repository_can_be_walked_commit_by_commit() {
         let (settings, log) = decoy_settings("git", Mode::Site);
         assert!(body(&get(&settings, "/.git/HEAD").await).starts_with("ref: refs/heads/main"));
+        let index = get(&settings, "/.git/index").await;
+        assert!(index.starts_with("HTTP/1.1 200 OK"), "{index}");
+        assert!(index.contains("application/octet-stream"));
+        assert!(body(&index).starts_with("DIRC"));
+        for path in [
+            "/.git/",
+            "/.git/info/exclude",
+            "/.git/FETCH_HEAD",
+            "/.git/hooks/pre-commit.sample",
+            "/.git/refs/heads/production",
+        ] {
+            let response = get(&settings, path).await;
+            assert!(
+                response.starts_with("HTTP/1.1 200 OK"),
+                "{path}: {response}"
+            );
+        }
         let head = body(&get(&settings, "/.git/refs/heads/main").await)
             .trim()
             .to_string();
@@ -1266,6 +1492,93 @@ mod tests {
                 .iter()
                 .any(|event| event["git_object"] == "commit" && event["decoy"] == "git")
         );
+        let _ = std::fs::remove_file(log);
+    }
+
+    #[tokio::test]
+    async fn planted_git_remote_requires_and_logs_its_canary_token() {
+        let (settings, log) = decoy_settings("git-remote", Mode::Site);
+        let decoys = settings.decoys.as_ref().unwrap();
+        let (user, token, path) = decoys.git_remote();
+        let config = get(&settings, "/.git/config").await;
+        assert!(config.contains(&format!("https://{user}:{token}@webhost{path}")));
+
+        let target = format!("{path}/info/refs?service=git-upload-pack");
+        let challenged = get(&settings, &target).await;
+        assert!(
+            challenged.starts_with("HTTP/1.1 401 Unauthorized"),
+            "{challenged}"
+        );
+        assert!(challenged.contains("WWW-Authenticate: Basic realm=\"Git\"\r\n"));
+
+        let wrong = crate::services::web::base64_encode(format!("{user}:wrong").as_bytes());
+        let rejected = get_with_auth(&settings, &target, Some(&wrong)).await;
+        assert!(
+            rejected.starts_with("HTTP/1.1 401 Unauthorized"),
+            "{rejected}"
+        );
+
+        let auth = crate::services::web::base64_encode(format!("{user}:{token}").as_bytes());
+        let accepted = get_with_auth(&settings, &target, Some(&auth)).await;
+        assert!(accepted.starts_with("HTTP/1.1 200 OK"), "{accepted}");
+        assert!(accepted.contains("text/plain"));
+        assert!(body(&accepted).contains("refs/heads/main"));
+
+        let events = read_events(&log);
+        assert!(events.iter().any(|event| {
+            event["git_remote_user"] == user && event["git_remote_password"] == "wrong"
+        }));
+        assert!(events.iter().any(|event| {
+            event["git_remote_user"] == user
+                && event["git_remote_password"] == token
+                && event["git_service"] == "git-upload-pack"
+        }));
+        assert!(
+            events
+                .iter()
+                .any(|event| event["event_type"] == "canary_credential_used"
+                    && event["canary_source"] == "git")
+        );
+        let _ = std::fs::remove_file(log);
+    }
+
+    #[tokio::test]
+    async fn git_webhook_callback_logs_the_source_issue_tag() {
+        let (settings, log) = decoy_settings("git-hook", Mode::Site);
+        let decoys = settings.decoys.as_ref().unwrap();
+        let peer = PEER.parse::<SocketAddr>().unwrap().ip();
+        decoys.git_head(peer);
+        let credential = decoys
+            .live_passwords()
+            .lock()
+            .unwrap()
+            .front()
+            .cloned()
+            .unwrap();
+        let payload = r#"{"job":"deploy-42","status":"complete"}"#;
+        let response = post(
+            &settings,
+            &format!("/hooks/deploy/{credential}"),
+            "application/json",
+            payload,
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(body(&response).contains("\"ok\":true"));
+
+        let events = read_events(&log);
+        let event = events
+            .iter()
+            .find(|event| {
+                event["hook_path"]
+                    .as_str()
+                    .is_some_and(|path| path.contains(&credential))
+            })
+            .unwrap();
+        assert_eq!(event["canary_source"], "git");
+        assert_eq!(event["canary_issue_tag"], decoys.git_issue_tag(peer));
+        assert_eq!(event["hook_method"], "POST");
+        assert_eq!(event["hook_body"], payload);
         let _ = std::fs::remove_file(log);
     }
 

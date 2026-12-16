@@ -8,6 +8,7 @@ mod central;
 mod config;
 mod events;
 mod health;
+mod hooks;
 mod lures;
 mod persona;
 mod privs;
@@ -223,6 +224,20 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
             );
         }
     }
+    let hooks = config
+        .hooks
+        .as_ref()
+        .map(hooks::Hooks::new)
+        .transpose()
+        .map_err(std::io::Error::other)?
+        .map(Arc::new);
+    if let (Some(settings), Some(_)) = (&config.hooks, &hooks) {
+        log::info!(
+            "{} connection hook scripts enabled with {} workers",
+            settings.scripts.len(),
+            settings.workers
+        );
+    }
     let mut events = EventLogger::new(
         config.log_file.as_deref(),
         config.log_format,
@@ -232,6 +247,9 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     )?;
     if let Some(injector) = &injector {
         events = events.with_token_scanner(injector.store());
+    }
+    if let Some(hooks) = hooks {
+        events = events.with_hooks(hooks);
     }
     if let Some(policy) = &policy {
         events = events.with_policy(policy.clone());
@@ -252,14 +270,23 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     if let Some(keys) = &keys {
         events = events.with_games(keys.clone());
     }
+    let public_host = config
+        .acme_domains
+        .first()
+        .or_else(|| config.acme_ips.first())
+        .map_or(config.hostname.as_str(), String::as_str);
     let decoys = config.decoys.then(|| {
-        Arc::new(decoys::Decoys::new(
-            &config.hostname,
-            &config.decoy_names,
-            config.decoy_count,
-            decoys::TOKEN_PACE,
-            keys.clone(),
-        ))
+        Arc::new(
+            decoys::Decoys::new(
+                &config.hostname,
+                &config.decoy_names,
+                config.decoy_count,
+                decoys::TOKEN_PACE,
+                keys.clone(),
+            )
+            .with_public_host(public_host)
+            .with_callback_host(config.decoy_callback_host.as_deref().unwrap_or(public_host)),
+        )
     });
     if let Some(decoys) = &decoys {
         log::info!("decoys on this sensor: {}", decoys.chosen().join(", "));
@@ -322,15 +349,17 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     let loot = config
         .loot
         .then(|| Arc::new(loot::Loot::new(&config.hostname, loot::RATE)));
-    let mysql_extras = Arc::new(
-        trail
-            .as_ref()
-            .map_or_else(mysql::DbExtras::default, |trail| mysql::DbExtras {
-                passwords: trail.db_password_candidates(&config.hostname),
-                handover: trail.handover(&config.hostname, network.as_deref()),
-                seed_name: None,
-            }),
-    );
+    let mysql_passwords = trail.as_ref().map_or_else(Vec::new, |trail| {
+        trail.db_password_candidates(&config.hostname)
+    });
+    let mysql_extras = Arc::new(mysql::DbExtras {
+        passwords: mysql_passwords,
+        live_passwords: decoys.as_ref().map(|decoys| decoys.live_passwords()),
+        handover: trail.as_ref().map_or_else(Vec::new, |trail| {
+            trail.handover(&config.hostname, network.as_deref())
+        }),
+        seed_name: None,
+    });
     let shell_extras = shell::ShellExtras {
         network,
         games: games.clone(),

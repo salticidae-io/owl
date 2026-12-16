@@ -4,6 +4,7 @@ pub(crate) mod decoys;
 pub(crate) mod desk;
 pub(crate) mod games;
 pub(crate) mod injection;
+pub(crate) mod leaks;
 pub(crate) mod loot;
 pub(crate) mod maze;
 pub(crate) mod pivot;

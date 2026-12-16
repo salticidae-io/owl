@@ -1,4 +1,5 @@
 use crate::config::{LogFormat, VectorHttp};
+use crate::hooks::Hooks;
 use crate::lures::injection::TokenStore;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -33,6 +34,7 @@ pub struct EventLogger {
     policy: Option<crate::central::Policy>,
     agents: Arc<crate::analysis::agent::Tracker>,
     games: Option<Arc<crate::lures::games::Games>>,
+    hooks: Option<Arc<Hooks>>,
 }
 
 enum Output {
@@ -74,6 +76,7 @@ impl EventLogger {
             policy: None,
             agents: Arc::default(),
             games: None,
+            hooks: None,
         })
     }
 
@@ -95,6 +98,11 @@ impl EventLogger {
     /// out and records a `canary_credential_used` event for each one found.
     pub fn with_games(mut self, games: Arc<crate::lures::games::Games>) -> Self {
         self.games = Some(games);
+        self
+    }
+
+    pub fn with_hooks(mut self, hooks: Arc<Hooks>) -> Self {
+        self.hooks = Some(hooks);
         self
     }
 
@@ -135,6 +143,7 @@ impl EventLogger {
             policy: None,
             agents: Arc::default(),
             games: None,
+            hooks: None,
         }
     }
 
@@ -199,6 +208,9 @@ impl EventLogger {
         };
         let service =
             (!sightings.is_empty() || canary.is_some()).then(|| service_for(kind, &fields));
+        if let Some(hooks) = &self.hooks {
+            hooks.dispatch(kind, peer, username, detail, &fields, &self.hostname);
+        }
         self.write_event(kind, peer, username, detail, fields);
         if let Some(canary) = canary {
             let mut used = canary.fields();
@@ -375,7 +387,7 @@ fn vector_event_line(
     serde_json::to_vec(&Value::Object(fields)).unwrap_or_else(|_| b"{}".to_vec())
 }
 
-fn service_for(kind: &str, fields: &Map<String, Value>) -> String {
+pub(crate) fn service_for(kind: &str, fields: &Map<String, Value>) -> String {
     if let Some(service) = fields.get("service").and_then(Value::as_str) {
         return service.to_string();
     }
@@ -708,6 +720,146 @@ pub(crate) fn http_get(url: &str, limit: usize) -> io::Result<Vec<u8>> {
     stream.write_all(request.as_bytes())?;
     stream.flush()?;
     crate::central::read_http_response(stream, limit)
+}
+
+pub(crate) fn script_http_request(
+    method: &str,
+    url: &str,
+    body: &[u8],
+    headers: &[(String, String)],
+) -> io::Result<Vec<u8>> {
+    const MAX_REQUEST_BODY: usize = 1024 * 1024;
+    const MAX_HEADERS: usize = 64;
+    const MAX_HEADER_BYTES: usize = 16 * 1024;
+    const MAX_RESPONSE_BODY: usize = 64 * 1024;
+    const IO_TIMEOUT: Duration = Duration::from_secs(3);
+
+    if method.is_empty()
+        || method.len() > 32
+        || !method
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid HTTP method",
+        ));
+    }
+    if body.len() > MAX_REQUEST_BODY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "script HTTP request body exceeds 1 MiB",
+        ));
+    }
+    if headers.len() > MAX_HEADERS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "script HTTP request has too many headers",
+        ));
+    }
+    let header_bytes = headers
+        .iter()
+        .map(|(name, value)| name.len().saturating_add(value.len()).saturating_add(4))
+        .sum::<usize>();
+    if header_bytes > MAX_HEADER_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "script HTTP request headers exceed 16 KiB",
+        ));
+    }
+    let endpoint = parse_vector_http_url(url)?;
+    if endpoint.path.bytes().any(|byte| byte.is_ascii_control())
+        || endpoint
+            .host_header
+            .bytes()
+            .any(|byte| byte.is_ascii_control())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "script HTTP URL contains control characters",
+        ));
+    }
+    for (name, value) in headers {
+        let valid_name = !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte));
+        let valid_value = !value
+            .bytes()
+            .any(|byte| byte.is_ascii_control() && byte != b'\t');
+        if !valid_name || !valid_value {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid script HTTP header",
+            ));
+        }
+        if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "host" | "content-length" | "transfer-encoding" | "connection"
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("script HTTP header {name} is managed by owl"),
+            ));
+        }
+    }
+
+    let address = (endpoint.host.as_str(), endpoint.port)
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "host resolved to no addresses"))?;
+    let tcp = TcpStream::connect_timeout(&address, IO_TIMEOUT)?;
+    tcp.set_read_timeout(Some(IO_TIMEOUT))?;
+    tcp.set_write_timeout(Some(IO_TIMEOUT))?;
+    if !endpoint.secure {
+        return run_script_http_request(tcp, method, &endpoint, body, headers, MAX_RESPONSE_BODY);
+    }
+
+    static TLS: std::sync::OnceLock<Result<Arc<ClientConfig>, String>> = std::sync::OnceLock::new();
+    let tls = TLS
+        .get_or_init(|| vector_http_tls_config().map_err(|error| error.to_string()))
+        .clone()
+        .map_err(io::Error::other)?;
+    let server_name = endpoint
+        .host
+        .parse::<IpAddr>()
+        .map(|address| ServerName::IpAddress(address.into()))
+        .or_else(|_| ServerName::try_from(endpoint.host.clone()).map_err(|_| ()))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid TLS server name"))?;
+    let connection = ClientConnection::new(tls, server_name).map_err(invalid_data)?;
+    run_script_http_request(
+        StreamOwned::new(connection, tcp),
+        method,
+        &endpoint,
+        body,
+        headers,
+        MAX_RESPONSE_BODY,
+    )
+}
+
+fn run_script_http_request(
+    mut stream: impl Read + Write,
+    method: &str,
+    endpoint: &VectorHttpEndpoint,
+    body: &[u8],
+    headers: &[(String, String)],
+    response_limit: usize,
+) -> io::Result<Vec<u8>> {
+    write!(
+        stream,
+        "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: owl/{}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        endpoint.path,
+        endpoint.host_header,
+        env!("CARGO_PKG_VERSION"),
+        body.len()
+    )?;
+    for (name, value) in headers {
+        write!(stream, "{name}: {value}\r\n")?;
+    }
+    stream.write_all(b"\r\n")?;
+    stream.write_all(body)?;
+    stream.flush()?;
+    crate::central::read_http_response(stream, response_limit)
 }
 
 fn vector_http_tls_config() -> io::Result<Arc<ClientConfig>> {
