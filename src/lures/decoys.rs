@@ -9,7 +9,7 @@
 use crate::lures::games::Games;
 use crate::lures::maze::{Rng, hash};
 use crate::lures::pivot::{Host, Network};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -35,11 +35,44 @@ pub const THRESHOLD: usize = 3;
 const UNSEAL_WINDOW: Duration = Duration::from_secs(300);
 const UNSEALED_FOR: Duration = Duration::from_secs(120);
 /// Commits in the history behind `/.git/`.
-const COMMITS: usize = 32_768;
+const COMMITS: usize = 4_096;
+const SHARED_COMMITS: usize = COMMITS - LIVE_ENVS;
 /// Newest commits the reflog lists.
 const REFLOG: usize = 2_000;
 /// One commit in this many holds a key that is a canary.
 const CANARY_EVERY: usize = 64;
+/// Newest repository revisions point back to the sensor's MariaDB listener.
+const LIVE_ENVS: usize = 16;
+const ISSUE_NONCE: u32 = 0x8000_0000;
+const WEBHOOK_KIND: u32 = 0x4000_0000;
+const ISSUE_TAG_MASK: u32 = 0x03ff_ffff;
+const DEPLOY_NONCE: u32 = 0x7fff_fffd;
+const REMOTE_NONCE: u32 = 0x7fff_fffe;
+const GIT_REMOTE_PATH: &str = "/scm/site.git";
+const MAX_LIVE_PASSWORDS: usize = 256 * LIVE_ENVS;
+const COMMIT_MESSAGES: &[&str] = &[
+    "remove credentials",
+    "rotate api key",
+    "oops, remove password from .env",
+    "update config",
+    "revert accidental secret commit",
+    "fix db settings",
+    "rotate credentials after audit",
+    "cleanup",
+    "hotfix: wrong key in production",
+    "remove hardcoded token",
+    "add retry handling to payment client",
+    "update queue worker tests",
+    "refactor database connection setup",
+    "fix timezone in daily report",
+    "add health check to deployment",
+    "update composer dependencies",
+    "handle empty webhook response",
+    "reduce log volume in checkout",
+    "add service configuration",
+    "fix stale cache after user update",
+];
+const COMMIT_AUTHORS: &[&str] = &["Dana Whitfield", "Ravi Menon", "Sam Okoro", "deploy"];
 /// How long a reset link lasts, how long a code takes to arrive and lasts.
 const LINK_LIFE: u64 = 600;
 const CODE_DELAY: u64 = 20;
@@ -118,15 +151,39 @@ enum Object {
     Index,
 }
 
+enum TipObject {
+    Commit(usize),
+    Tree(usize),
+    Env(usize),
+    Gitignore,
+    Composer,
+    ConfigTree,
+    DatabaseConfig,
+    ServicesConfig,
+    Deploy,
+}
+
 struct Repository {
     commits: Vec<[u8; 20]>,
     trees: Vec<[u8; 20]>,
     objects: HashMap<[u8; 20], Object>,
 }
 
+struct Tip {
+    issue_tag: u32,
+    commits: Vec<[u8; 20]>,
+    trees: Vec<[u8; 20]>,
+    objects: HashMap<[u8; 20], TipObject>,
+}
+
+/// A bounded set of Git-decoy DB passwords that the MariaDB listener accepts.
+pub type LivePasswords = Arc<Mutex<VecDeque<String>>>;
+
 pub struct Decoys {
     seed: u64,
     hostname: String,
+    public_host: String,
+    callback_host: String,
     chosen: u8,
     pace: Duration,
     keys: Option<Arc<Games>>,
@@ -134,6 +191,8 @@ pub struct Decoys {
     vault: Mutex<HashMap<IpAddr, Unsealing>>,
     resets: Mutex<HashMap<IpAddr, Resets>>,
     repository: OnceLock<Repository>,
+    tips: Mutex<HashMap<IpAddr, Arc<Tip>>>,
+    live_passwords: LivePasswords,
 }
 
 impl Decoys {
@@ -168,6 +227,8 @@ impl Decoys {
         Self {
             seed,
             hostname: hostname.to_string(),
+            public_host: hostname.to_string(),
+            callback_host: hostname.to_string(),
             chosen,
             pace,
             keys,
@@ -175,7 +236,21 @@ impl Decoys {
             vault: Mutex::new(HashMap::new()),
             resets: Mutex::new(HashMap::new()),
             repository: OnceLock::new(),
+            tips: Mutex::new(HashMap::new()),
+            live_passwords: Arc::new(Mutex::new(VecDeque::new())),
         }
+    }
+
+    /// The public name used by credentials and remote URLs in the git decoy.
+    pub fn with_public_host(mut self, host: &str) -> Self {
+        self.public_host = host.to_string();
+        self
+    }
+
+    /// Host that webhook URLs in the Git decoy point back to.
+    pub fn with_callback_host(mut self, host: &str) -> Self {
+        self.callback_host = host.to_string();
+        self
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -570,18 +645,78 @@ impl Decoys {
         id
     }
 
-    fn env_blob(&self, index: usize) -> Vec<u8> {
-        let secret = if index % CANARY_EVERY == CANARY_EVERY - 1 {
+    fn issue_nonce(issue_tag: u32, kind: u32, index: usize) -> u32 {
+        ISSUE_NONCE | ((issue_tag & ISSUE_TAG_MASK) << 4) | kind | (index as u32 & 0x0f)
+    }
+
+    fn issue_tag(&self, peer: IpAddr) -> u32 {
+        let peer = peer.to_string();
+        hash(self.seed ^ 0x6769_742d_6970, peer.as_bytes()) as u32 & ISSUE_TAG_MASK
+    }
+
+    /// Short identifier for the source-specific Git history and canaries.
+    pub fn git_issue_tag(&self, peer: IpAddr) -> String {
+        format!("{:07x}", self.issue_tag(peer))
+    }
+
+    fn url_host(host: &str) -> String {
+        match host.parse::<IpAddr>() {
+            Ok(IpAddr::V6(address)) => format!("[{address}]"),
+            _ => host.to_string(),
+        }
+    }
+
+    fn env_blob(&self, index: usize, issue_tag: Option<u32>) -> Vec<u8> {
+        let api_key = if index % CANARY_EVERY == CANARY_EVERY - 1 {
             self.key(crate::lures::games::GIT_SOURCE, index as u32)
         } else {
             token(self.seed ^ 0x0065_6e76 ^ (index as u64) << 20, 24)
         };
-        format!(
-            "APP_ENV=production\nDB_HOST=db{:02}.internal\nDB_USER=app\nDB_PASSWORD={}\nAPI_KEY={secret}\n",
-            1 + index % 9,
-            token(self.seed ^ 0x6462 ^ (index as u64) << 20, 18)
+        let database = if let Some(issue_tag) = issue_tag {
+            let password = self.key(
+                crate::lures::games::GIT_SOURCE,
+                Self::issue_nonce(issue_tag, 0, index),
+            );
+            let webhook = self.key(
+                crate::lures::games::GIT_SOURCE,
+                Self::issue_nonce(issue_tag, WEBHOOK_KIND, index),
+            );
+            let callback_host = Self::url_host(&self.callback_host);
+            format!(
+                "DB_HOST={}\nDB_PORT=3306\nDB_DATABASE=app\nDB_PASSWORD={password}\nDEPLOY_WEBHOOK=https://{callback_host}/hooks/deploy/{webhook}\nALERT_WEBHOOK_URL=https://{callback_host}/hooks/alerts/{webhook}\n",
+                self.public_host,
+            )
+        } else {
+            format!(
+                "DB_HOST=db{:02}.internal\nDB_PASSWORD={}\n",
+                1 + index % 9,
+                token(self.seed ^ 0x6462 ^ (index as u64) << 20, 18)
+            )
+        };
+        format!("APP_ENV=production\n{database}DB_USER=app\nAPI_KEY={api_key}\n").into_bytes()
+    }
+
+    /// The bounded list of source-specific DB passwords accepted by MariaDB.
+    pub fn live_passwords(&self) -> LivePasswords {
+        self.live_passwords.clone()
+    }
+
+    /// Credentials and path in the planted dumb-HTTP remote.
+    pub fn git_remote(&self) -> (String, String, &'static str) {
+        (
+            "deploy".to_string(),
+            self.key(crate::lures::games::GIT_SOURCE, REMOTE_NONCE),
+            GIT_REMOTE_PATH,
         )
-        .into_bytes()
+    }
+
+    /// A clone URL that carries the planted deploy token.
+    pub fn git_config(&self) -> String {
+        let (user, token, path) = self.git_remote();
+        let host = Self::url_host(&self.public_host);
+        format!(
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[remote \"origin\"]\n\turl = https://{user}:{token}@{host}{path}\n"
+        )
     }
 
     fn readme_blob(&self) -> Vec<u8> {
@@ -596,6 +731,43 @@ impl Decoys {
         b"<?php\nrequire __DIR__ . '/vendor/autoload.php';\n$app = require __DIR__ . '/bootstrap/app.php';\n$app->run();\n".to_vec()
     }
 
+    fn gitignore_blob() -> Vec<u8> {
+        b"/vendor/\n.env.local\n/storage/*.key\n".to_vec()
+    }
+
+    fn composer_blob() -> Vec<u8> {
+        br#"{
+  "name": "northstar/portal",
+  "type": "project",
+  "require": {"php": "^8.2", "laravel/framework": "^11.0"},
+  "scripts": {"post-install-cmd": ["@php artisan package:discover"]}
+}
+"#
+        .to_vec()
+    }
+
+    fn database_config_blob() -> Vec<u8> {
+        b"<?php\nreturn [\n    'default' => env('DB_CONNECTION', 'mysql'),\n    'connections' => [\n        'mysql' => [\n            'host' => env('DB_HOST'),\n            'port' => env('DB_PORT', '3306'),\n            'database' => env('DB_DATABASE'),\n            'username' => env('DB_USER'),\n            'password' => env('DB_PASSWORD'),\n        ],\n    ],\n];\n".to_vec()
+    }
+
+    fn services_config_blob() -> Vec<u8> {
+        b"<?php\nreturn [\n    'deploy' => ['webhook' => env('DEPLOY_WEBHOOK')],\n    'alerts' => ['webhook' => env('ALERT_WEBHOOK_URL')],\n];\n".to_vec()
+    }
+
+    fn shell_quote(value: &str) -> String {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+
+    fn deploy_blob(&self) -> Vec<u8> {
+        let password = self.key(crate::lures::games::GIT_SOURCE, DEPLOY_NONCE);
+        format!(
+            "#!/bin/sh\nset -eu\nDEPLOY_HOST={}\nDEPLOY_PASSWORD={}\nsshpass -p \"$DEPLOY_PASSWORD\" ssh -p 2222 -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new \"deploy@$DEPLOY_HOST\" 'echo deployment accepted'\n",
+            Self::shell_quote(&self.public_host),
+            Self::shell_quote(&password),
+        )
+        .into_bytes()
+    }
+
     fn tree_body(env: &[u8; 20], readme: &[u8; 20], index: &[u8; 20]) -> Vec<u8> {
         let mut body = Vec::new();
         for (name, id) in [(".env", env), ("README.md", readme), ("index.php", index)] {
@@ -605,36 +777,62 @@ impl Decoys {
         body
     }
 
-    fn commit_body(&self, index: usize, tree: &[u8; 20], parent: Option<&[u8; 20]>) -> Vec<u8> {
-        const MESSAGES: &[&str] = &[
-            "remove credentials",
-            "rotate api key",
-            "oops, remove password from .env",
-            "update config",
-            "revert accidental secret commit",
-            "fix db settings",
-            "rotate credentials after audit",
-            "cleanup",
-            "hotfix: wrong key in production",
-            "remove hardcoded token",
-        ];
-        const AUTHORS: &[&str] = &["Dana Whitfield", "Ravi Menon", "Sam Okoro", "deploy"];
+    fn config_tree_body(database: &[u8; 20], services: &[u8; 20]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (name, id) in [("database.php", database), ("services.php", services)] {
+            body.extend_from_slice(format!("100644 {name}\0").as_bytes());
+            body.extend_from_slice(id);
+        }
+        body
+    }
+
+    fn rich_tree_body(
+        env: &[u8; 20],
+        readme: &[u8; 20],
+        index: &[u8; 20],
+        gitignore: &[u8; 20],
+        composer: &[u8; 20],
+        config: &[u8; 20],
+        deploy: &[u8; 20],
+    ) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (name, id) in [
+            (".env", env),
+            (".gitignore", gitignore),
+            ("README.md", readme),
+            ("composer.json", composer),
+        ] {
+            body.extend_from_slice(format!("100644 {name}\0").as_bytes());
+            body.extend_from_slice(id);
+        }
+        body.extend_from_slice(b"40000 config\0");
+        body.extend_from_slice(config);
+        body.extend_from_slice(b"100755 deploy.sh\0");
+        body.extend_from_slice(deploy);
+        body.extend_from_slice(b"100644 index.php\0");
+        body.extend_from_slice(index);
+        body
+    }
+
+    fn commit_details(&self, index: usize) -> (String, &'static str) {
         let mut rng = Rng::new(self.seed ^ (index as u64) << 8);
-        let author = *rng.pick(AUTHORS);
+        let author = *rng.pick(COMMIT_AUTHORS);
         let when = 1_640_000_000 + index as u64 * 9_173 + rng.below(3_600) as u64;
         let who = format!(
             "{author} <{}@{}> {when} +0000",
             author.to_ascii_lowercase().replace(' ', "."),
             self.hostname
         );
+        (who, rng.pick(COMMIT_MESSAGES))
+    }
+
+    fn commit_body(&self, index: usize, tree: &[u8; 20], parent: Option<&[u8; 20]>) -> Vec<u8> {
+        let (who, message) = self.commit_details(index);
         let mut body = format!("tree {}\n", hex(tree));
         if let Some(parent) = parent {
             body.push_str(&format!("parent {}\n", hex(parent)));
         }
-        body.push_str(&format!(
-            "author {who}\ncommitter {who}\n\n{}\n",
-            rng.pick(MESSAGES)
-        ));
+        body.push_str(&format!("author {who}\ncommitter {who}\n\n{}\n", message));
         body.into_bytes()
     }
 
@@ -642,13 +840,13 @@ impl Decoys {
         self.repository.get_or_init(|| {
             let readme = Self::object_id("blob", &self.readme_blob());
             let index_php = Self::object_id("blob", &Self::index_blob());
-            let mut objects = HashMap::with_capacity(COMMITS * 3 + 2);
+            let mut objects = HashMap::with_capacity(SHARED_COMMITS * 3 + 2);
             objects.insert(readme, Object::Readme);
             objects.insert(index_php, Object::Index);
-            let mut commits: Vec<[u8; 20]> = Vec::with_capacity(COMMITS);
-            let mut trees = Vec::with_capacity(COMMITS);
-            for index in 0..COMMITS {
-                let env = Self::object_id("blob", &self.env_blob(index));
+            let mut commits: Vec<[u8; 20]> = Vec::with_capacity(SHARED_COMMITS);
+            let mut trees = Vec::with_capacity(SHARED_COMMITS);
+            for index in 0..SHARED_COMMITS {
+                let env = Self::object_id("blob", &self.env_blob(index, None));
                 let tree = Self::object_id("tree", &Self::tree_body(&env, &readme, &index_php));
                 let commit =
                     Self::object_id("commit", &self.commit_body(index, &tree, commits.last()));
@@ -666,21 +864,218 @@ impl Decoys {
         })
     }
 
+    fn tip(&self, peer: IpAddr) -> Arc<Tip> {
+        let mut tips = self
+            .tips
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tip) = tips.get(&peer) {
+            return Arc::clone(tip);
+        }
+        if tips.len() >= MAX_PEERS {
+            tips.clear();
+        }
+
+        let issue_tag = self.issue_tag(peer);
+        let repository = self.repository();
+        let readme = Self::object_id("blob", &self.readme_blob());
+        let index_php = Self::object_id("blob", &Self::index_blob());
+        let gitignore = Self::object_id("blob", &Self::gitignore_blob());
+        let composer = Self::object_id("blob", &Self::composer_blob());
+        let database = Self::object_id("blob", &Self::database_config_blob());
+        let services = Self::object_id("blob", &Self::services_config_blob());
+        let config = Self::object_id("tree", &Self::config_tree_body(&database, &services));
+        let deploy = Self::object_id("blob", &self.deploy_blob());
+        let mut objects = HashMap::with_capacity(LIVE_ENVS * 3 + 8);
+        objects.insert(gitignore, TipObject::Gitignore);
+        objects.insert(composer, TipObject::Composer);
+        objects.insert(config, TipObject::ConfigTree);
+        objects.insert(database, TipObject::DatabaseConfig);
+        objects.insert(services, TipObject::ServicesConfig);
+        objects.insert(deploy, TipObject::Deploy);
+        let mut commits = Vec::with_capacity(LIVE_ENVS);
+        let mut trees = Vec::with_capacity(LIVE_ENVS);
+        for index in SHARED_COMMITS..COMMITS {
+            let env = Self::object_id("blob", &self.env_blob(index, Some(issue_tag)));
+            let tree = Self::object_id(
+                "tree",
+                &Self::rich_tree_body(
+                    &env, &readme, &index_php, &gitignore, &composer, &config, &deploy,
+                ),
+            );
+            let parent = commits.last().or_else(|| repository.commits.last());
+            let commit = Self::object_id("commit", &self.commit_body(index, &tree, parent));
+            objects.insert(env, TipObject::Env(index));
+            objects.insert(tree, TipObject::Tree(index));
+            objects.insert(commit, TipObject::Commit(index));
+            trees.push(tree);
+            commits.push(commit);
+        }
+        if self.has("git") {
+            let mut passwords = self
+                .live_passwords
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            passwords.extend((SHARED_COMMITS..COMMITS).map(|index| {
+                self.key(
+                    crate::lures::games::GIT_SOURCE,
+                    Self::issue_nonce(issue_tag, 0, index),
+                )
+            }));
+            while passwords.len() > MAX_LIVE_PASSWORDS {
+                passwords.pop_front();
+            }
+        }
+        let tip = Arc::new(Tip {
+            issue_tag,
+            commits,
+            trees,
+            objects,
+        });
+        tips.insert(peer, Arc::clone(&tip));
+        tip
+    }
+
     /// The newest commit's id, in hex.
-    pub fn git_head(&self) -> String {
-        hex(self.repository().commits.last().expect("there are commits"))
+    pub fn git_head(&self, peer: IpAddr) -> String {
+        hex(self
+            .tip(peer)
+            .commits
+            .last()
+            .expect("there are tip commits"))
+    }
+
+    /// The Git index v2 for the source-specific repository tip.
+    pub fn git_index(&self, peer: IpAddr) -> Vec<u8> {
+        let _tip = self.tip(peer);
+        let issue_tag = self.issue_tag(peer);
+        let env = self.env_blob(COMMITS - 1, Some(issue_tag));
+        let readme = self.readme_blob();
+        let gitignore = Self::gitignore_blob();
+        let composer = Self::composer_blob();
+        let database = Self::database_config_blob();
+        let services = Self::services_config_blob();
+        let deploy = self.deploy_blob();
+        let index = Self::index_blob();
+        let entries = [
+            (".env", Self::object_id("blob", &env), 0o100644, env.len()),
+            (
+                ".gitignore",
+                Self::object_id("blob", &gitignore),
+                0o100644,
+                gitignore.len(),
+            ),
+            (
+                "README.md",
+                Self::object_id("blob", &readme),
+                0o100644,
+                readme.len(),
+            ),
+            (
+                "composer.json",
+                Self::object_id("blob", &composer),
+                0o100644,
+                composer.len(),
+            ),
+            (
+                "config/database.php",
+                Self::object_id("blob", &database),
+                0o100644,
+                database.len(),
+            ),
+            (
+                "config/services.php",
+                Self::object_id("blob", &services),
+                0o100644,
+                services.len(),
+            ),
+            (
+                "deploy.sh",
+                Self::object_id("blob", &deploy),
+                0o100755,
+                deploy.len(),
+            ),
+            (
+                "index.php",
+                Self::object_id("blob", &index),
+                0o100644,
+                index.len(),
+            ),
+        ];
+        let mut output = Vec::new();
+        output.extend_from_slice(b"DIRC");
+        output.extend_from_slice(&2u32.to_be_bytes());
+        output.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        for (path, id, mode, size) in entries {
+            let entry_start = output.len();
+            for value in [0u32, 0, 0, 0, 0, 0, mode, 0, 0, size as u32] {
+                output.extend_from_slice(&value.to_be_bytes());
+            }
+            output.extend_from_slice(&id);
+            let flags = u16::try_from(path.len().min(0x0fff)).unwrap_or(0x0fff);
+            output.extend_from_slice(&flags.to_be_bytes());
+            output.extend_from_slice(path.as_bytes());
+            output.push(0);
+            while (output.len() - entry_start) % 8 != 0 {
+                output.push(0);
+            }
+        }
+        output.extend_from_slice(
+            ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &output).as_ref(),
+        );
+        output
+    }
+
+    /// A shared, older commit used by the production branch ref.
+    pub fn git_production(&self) -> String {
+        let repository = self.repository();
+        hex(&repository.commits[SHARED_COMMITS.saturating_sub(8)])
+    }
+
+    /// The fetched main branch recorded in Git's `FETCH_HEAD` file.
+    pub fn git_fetch_head(&self, peer: IpAddr) -> String {
+        format!(
+            "{}\t\tbranch 'main' of https://{}/site.git\n",
+            self.git_head(peer),
+            Self::url_host(&self.public_host)
+        )
+    }
+
+    /// A tag pointing at the current repository tip.
+    pub fn git_tag(&self, peer: IpAddr) -> String {
+        self.git_head(peer)
+    }
+
+    /// The newest commit message, as found in `.git/COMMIT_EDITMSG`.
+    pub fn git_message(&self, _peer: IpAddr) -> String {
+        self.commit_details(COMMITS - 1).1.to_string()
     }
 
     /// The reflog: one line for each of the newest commits, newest last.
-    pub fn git_log(&self) -> String {
+    pub fn git_log(&self, peer: IpAddr) -> String {
         let repository = self.repository();
+        let tip = self.tip(peer);
         let zero = [0u8; 20];
         let mut log = String::new();
-        for (index, commit) in repository.commits.iter().enumerate().skip(COMMITS - REFLOG) {
-            let parent = index
-                .checked_sub(1)
-                .map_or(&zero, |before| &repository.commits[before]);
-            let body = self.commit_body(index, &repository.trees[index], None);
+        for index in COMMITS - REFLOG..COMMITS {
+            let commit = if index < SHARED_COMMITS {
+                repository.commits[index]
+            } else {
+                tip.commits[index - SHARED_COMMITS]
+            };
+            let parent = if index == 0 {
+                zero
+            } else if index - 1 < SHARED_COMMITS {
+                repository.commits[index - 1]
+            } else {
+                tip.commits[index - 1 - SHARED_COMMITS]
+            };
+            let tree = if index < SHARED_COMMITS {
+                repository.trees[index]
+            } else {
+                tip.trees[index - SHARED_COMMITS]
+            };
+            let body = self.commit_body(index, &tree, None);
             let body = String::from_utf8_lossy(&body);
             let who = body
                 .lines()
@@ -689,8 +1084,8 @@ impl Decoys {
             let message = body.lines().last().unwrap_or("");
             log.push_str(&format!(
                 "{} {} {who}\tcommit: {message}\n",
-                hex(parent),
-                hex(commit)
+                hex(&parent),
+                hex(&commit)
             ));
         }
         log
@@ -698,7 +1093,7 @@ impl Decoys {
 
     /// The loose object with that id (40 hex digits), as git stores it:
     /// zlib around a header and the body. Also says what it is.
-    pub fn git_object(&self, id: &str) -> Option<(&'static str, Vec<u8>)> {
+    pub fn git_object(&self, peer: IpAddr, id: &str) -> Option<(&'static str, Vec<u8>)> {
         let mut key = [0u8; 20];
         if id.len() != 40 || !id.is_ascii() {
             return None;
@@ -707,26 +1102,70 @@ impl Decoys {
             *byte = u8::from_str_radix(&id[index * 2..index * 2 + 2], 16).ok()?;
         }
         let repository = self.repository();
-        let (kind, body) = match repository.objects.get(&key)? {
-            Object::Readme => ("blob", self.readme_blob()),
-            Object::Index => ("blob", Self::index_blob()),
-            Object::Env(index) => ("blob", self.env_blob(*index)),
-            Object::Tree(index) => {
-                let env = Self::object_id("blob", &self.env_blob(*index));
-                let readme = Self::object_id("blob", &self.readme_blob());
-                let index_php = Self::object_id("blob", &Self::index_blob());
-                ("tree", Self::tree_body(&env, &readme, &index_php))
+        let tip = self.tip(peer);
+        let (kind, body) = if let Some(object) = tip.objects.get(&key) {
+            match object {
+                TipObject::Commit(index) => {
+                    let slot = index - SHARED_COMMITS;
+                    let parent = if slot == 0 {
+                        repository.commits.last()
+                    } else {
+                        tip.commits.get(slot - 1)
+                    };
+                    ("commit", self.commit_body(*index, &tip.trees[slot], parent))
+                }
+                TipObject::Tree(index) => {
+                    let env = Self::object_id("blob", &self.env_blob(*index, Some(tip.issue_tag)));
+                    let readme = Self::object_id("blob", &self.readme_blob());
+                    let index_php = Self::object_id("blob", &Self::index_blob());
+                    let gitignore = Self::object_id("blob", &Self::gitignore_blob());
+                    let composer = Self::object_id("blob", &Self::composer_blob());
+                    let database = Self::object_id("blob", &Self::database_config_blob());
+                    let services = Self::object_id("blob", &Self::services_config_blob());
+                    let config =
+                        Self::object_id("tree", &Self::config_tree_body(&database, &services));
+                    let deploy = Self::object_id("blob", &self.deploy_blob());
+                    (
+                        "tree",
+                        Self::rich_tree_body(
+                            &env, &readme, &index_php, &gitignore, &composer, &config, &deploy,
+                        ),
+                    )
+                }
+                TipObject::Env(index) => ("blob", self.env_blob(*index, Some(tip.issue_tag))),
+                TipObject::Gitignore => ("blob", Self::gitignore_blob()),
+                TipObject::Composer => ("blob", Self::composer_blob()),
+                TipObject::ConfigTree => {
+                    let database = Self::object_id("blob", &Self::database_config_blob());
+                    let services = Self::object_id("blob", &Self::services_config_blob());
+                    ("tree", Self::config_tree_body(&database, &services))
+                }
+                TipObject::DatabaseConfig => ("blob", Self::database_config_blob()),
+                TipObject::ServicesConfig => ("blob", Self::services_config_blob()),
+                TipObject::Deploy => ("blob", self.deploy_blob()),
             }
-            Object::Commit(index) => (
-                "commit",
-                self.commit_body(
-                    *index,
-                    &repository.trees[*index],
-                    index
-                        .checked_sub(1)
-                        .map(|before| &repository.commits[before]),
+        } else {
+            match repository.objects.get(&key)? {
+                Object::Readme => ("blob", self.readme_blob()),
+                Object::Index => ("blob", Self::index_blob()),
+                Object::Env(index) => ("blob", self.env_blob(*index, None)),
+                Object::Tree(index) => {
+                    let env = Self::object_id("blob", &self.env_blob(*index, None));
+                    let readme = Self::object_id("blob", &self.readme_blob());
+                    let index_php = Self::object_id("blob", &Self::index_blob());
+                    ("tree", Self::tree_body(&env, &readme, &index_php))
+                }
+                Object::Commit(index) => (
+                    "commit",
+                    self.commit_body(
+                        *index,
+                        &repository.trees[*index],
+                        index
+                            .checked_sub(1)
+                            .map(|before| &repository.commits[before]),
+                    ),
                 ),
-            ),
+            }
         };
         let mut loose = format!("{kind} {}\0", body.len()).into_bytes();
         loose.extend_from_slice(&body);
@@ -888,10 +1327,23 @@ mod tests {
     }
 
     #[test]
-    fn the_repository_is_consistent_and_its_objects_inflate() {
-        let decoys = decoys(&["git"]);
-        let head = decoys.git_head();
-        let (kind, packed) = decoys.git_object(&head).unwrap();
+    fn per_source_git_tips_share_history_but_have_unique_canaries() {
+        let games = Arc::new(Games::new("web01", Duration::ZERO));
+        let decoys = Decoys::new(
+            "web01",
+            &["git".into()],
+            1,
+            Duration::ZERO,
+            Some(games.clone()),
+        )
+        .with_public_host("sensor.example.test")
+        .with_callback_host("hooks.example.test");
+        let first: IpAddr = "203.0.113.11".parse().unwrap();
+        let second: IpAddr = "203.0.113.12".parse().unwrap();
+        let head = decoys.git_head(first);
+        let other_head = decoys.git_head(second);
+        assert_ne!(head, other_head);
+        let (kind, packed) = decoys.git_object(first, &head).unwrap();
         assert_eq!(kind, "commit");
         // Stored blocks: the object is there to read after the header.
         assert_eq!(&packed[..2], &[0x78, 0x01]);
@@ -899,17 +1351,228 @@ mod tests {
         assert!(text.starts_with("commit "), "{text}");
         let tree = text.split("tree ").nth(1).unwrap()[..40].to_string();
         let parent = text.split("parent ").nth(1).unwrap()[..40].to_string();
-        assert_eq!(decoys.git_object(&tree).unwrap().0, "tree");
-        assert_eq!(decoys.git_object(&parent).unwrap().0, "commit");
-        assert!(decoys.git_object(&"0".repeat(40)).is_none());
-        assert!(decoys.git_object("zz").is_none());
-        let log = decoys.git_log();
+        let (_, tree_object) = decoys.git_object(first, &tree).unwrap();
+        assert_eq!(decoys.git_object(first, &parent).unwrap().0, "commit");
+        for entry in [
+            b".gitignore\0".as_slice(),
+            b"composer.json\0",
+            b"config\0",
+            b"deploy.sh\0",
+            b"index.php\0",
+        ] {
+            assert!(
+                tree_object[7..]
+                    .windows(entry.len())
+                    .any(|bytes| bytes == entry)
+            );
+        }
+        assert!(
+            tree_object
+                .windows(b"100755 deploy.sh\0".len())
+                .any(|bytes| { bytes == b"100755 deploy.sh\0" })
+        );
+        let tip = decoys.tip(first);
+        let config_id = tip
+            .objects
+            .iter()
+            .find_map(|(id, object)| matches!(object, TipObject::ConfigTree).then_some(hex(id)))
+            .unwrap();
+        assert_eq!(decoys.git_object(first, &config_id).unwrap().0, "tree");
+        assert!(
+            String::from_utf8_lossy(
+                &decoys
+                    .git_object(
+                        first,
+                        &tip.objects
+                            .iter()
+                            .find_map(|(id, object)| matches!(object, TipObject::DatabaseConfig)
+                                .then_some(hex(id)))
+                            .unwrap(),
+                    )
+                    .unwrap()
+                    .1[7..]
+            )
+            .contains("DB_PASSWORD")
+        );
+
+        let shared = hex(&decoys.repository().commits[SHARED_COMMITS - 1]);
+        assert_eq!(
+            decoys.git_object(first, &shared).unwrap(),
+            decoys.git_object(second, &shared).unwrap()
+        );
+
+        let env_first =
+            String::from_utf8(decoys.env_blob(COMMITS - 1, Some(tip.issue_tag))).unwrap();
+        let env_second =
+            String::from_utf8(decoys.env_blob(COMMITS - 1, Some(decoys.issue_tag(second))))
+                .unwrap();
+        fn password(env: &str) -> &str {
+            env.lines()
+                .find_map(|line| line.strip_prefix("DB_PASSWORD="))
+                .unwrap()
+        }
+        let first_password = password(&env_first);
+        let second_password = password(&env_second);
+        assert_ne!(first_password, second_password);
+        assert_eq!(
+            games.check(first_password).unwrap().fields()["canary_issue_tag"],
+            decoys.git_issue_tag(first)
+        );
+        assert_eq!(
+            games.check(second_password).unwrap().fields()["canary_issue_tag"],
+            decoys.git_issue_tag(second)
+        );
+        let live = decoys
+            .live_passwords()
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(live.contains(&first_password.to_string()));
+        assert!(live.contains(&second_password.to_string()));
+        let webhook = env_first
+            .lines()
+            .find_map(|line| line.strip_prefix("DEPLOY_WEBHOOK="))
+            .unwrap();
+        assert!(webhook.starts_with("https://hooks.example.test/hooks/deploy/"));
+        let webhook_key = webhook.rsplit('/').next().unwrap();
+        assert_eq!(
+            games.check(webhook_key).unwrap().fields()["canary_issue_tag"],
+            decoys.git_issue_tag(first)
+        );
+        assert!(decoys.git_tag(first) == head);
+        assert_eq!(
+            decoys.git_message(first),
+            decoys.commit_details(COMMITS - 1).1
+        );
+
+        assert!(decoys.git_object(first, &"0".repeat(40)).is_none());
+        assert!(decoys.git_object(first, "zz").is_none());
+        let log = decoys.git_log(first);
         assert_eq!(log.lines().count(), REFLOG);
         assert!(log.lines().last().unwrap().contains(&head));
         // The checksum is Adler-32 of what was stored.
         assert_eq!(
             zlib_stored(b"a"),
             [0x78, 1, 1, 1, 0, 0xfe, 0xff, b'a', 0, 0x62, 0, 0x62]
+        );
+    }
+
+    #[test]
+    fn newest_git_envs_point_to_the_public_database_and_callback_host() {
+        let games = Arc::new(Games::new("web01", Duration::ZERO));
+        let git_decoys = Decoys::new(
+            "web01",
+            &["git".into()],
+            1,
+            Duration::ZERO,
+            Some(games.clone()),
+        )
+        .with_public_host("sensor.example.test")
+        .with_callback_host("hooks.example.test");
+        let issue_tag = git_decoys.issue_tag("203.0.113.11".parse().unwrap());
+        let env = String::from_utf8(git_decoys.env_blob(COMMITS - 1, Some(issue_tag))).unwrap();
+        assert!(env.contains("DB_HOST=sensor.example.test\n"));
+        assert!(env.contains("DB_PORT=3306\nDB_DATABASE=app\n"));
+        assert!(env.contains("https://hooks.example.test/hooks/deploy/"));
+        assert!(env.contains("https://hooks.example.test/hooks/alerts/"));
+        let password = env
+            .lines()
+            .find_map(|line| line.strip_prefix("DB_PASSWORD="))
+            .unwrap();
+        assert!(git_decoys.live_passwords().lock().unwrap().is_empty());
+        assert_eq!(games.check(password).map(|key| key.source), Some("git"));
+        assert!(
+            Decoys::new("web01", &["git".into()], 1, Duration::ZERO, None)
+                .live_passwords()
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            Decoys::new("web01", &["llm".into()], 1, Duration::ZERO, None)
+                .live_passwords()
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn git_index_v2_paths_and_blob_ids_match_the_tip() {
+        let decoys = Decoys::new("web01", &["git".into()], 1, Duration::ZERO, None);
+        let peer: IpAddr = "203.0.113.11".parse().unwrap();
+        let index = decoys.git_index(peer);
+        assert_eq!(&index[..4], b"DIRC");
+        assert_eq!(u32::from_be_bytes(index[4..8].try_into().unwrap()), 2);
+        let count = u32::from_be_bytes(index[8..12].try_into().unwrap());
+        assert_eq!(count, 8);
+        let checksum = ring::digest::digest(
+            &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+            &index[..index.len() - 20],
+        );
+        assert_eq!(checksum.as_ref(), &index[index.len() - 20..]);
+
+        let expected = [
+            ".env",
+            ".gitignore",
+            "README.md",
+            "composer.json",
+            "config/database.php",
+            "config/services.php",
+            "deploy.sh",
+            "index.php",
+        ];
+        let mut paths = Vec::with_capacity(count as usize);
+        let mut cursor = 12;
+        for expected_path in expected {
+            let entry_start = cursor;
+            let id = &index[cursor + 40..cursor + 60];
+            let flags = u16::from_be_bytes(index[cursor + 60..cursor + 62].try_into().unwrap());
+            let path_start = cursor + 62;
+            let path_end = index[path_start..]
+                .iter()
+                .position(|byte| *byte == 0)
+                .map(|offset| path_start + offset)
+                .unwrap();
+            let path = std::str::from_utf8(&index[path_start..path_end]).unwrap();
+            assert_eq!(usize::from(flags & 0x0fff), path.len());
+            assert_eq!(path, expected_path);
+            paths.push(path.to_string());
+            let id = hex(id);
+            assert_eq!(decoys.git_object(peer, &id).unwrap().0, "blob", "{path}");
+            cursor = path_end + 1;
+            while (cursor - entry_start) % 8 != 0 {
+                assert_eq!(index[cursor], 0);
+                cursor += 1;
+            }
+        }
+        assert_eq!(cursor, index.len() - 20);
+        assert_eq!(paths.len(), count as usize);
+        assert_ne!(decoys.git_production(), decoys.git_head(peer));
+        assert!(decoys.git_fetch_head(peer).contains(&decoys.git_head(peer)));
+    }
+
+    #[test]
+    fn git_remote_url_and_password_are_canary_backed() {
+        let games = Arc::new(Games::new("web01", Duration::ZERO));
+        let decoys = Decoys::new(
+            "web01",
+            &["git".into()],
+            1,
+            Duration::ZERO,
+            Some(games.clone()),
+        )
+        .with_public_host("sensor.example.test");
+        let (user, token, path) = decoys.git_remote();
+        assert_eq!(user, "deploy");
+        assert_eq!(path, GIT_REMOTE_PATH);
+        assert_eq!(games.check(&token).map(|key| key.source), Some("git"));
+        assert!(
+            decoys
+                .git_config()
+                .contains(&format!("https://{user}:{token}@sensor.example.test{path}"))
         );
     }
 
@@ -925,10 +1588,10 @@ mod tests {
         assert_eq!(source(&format!("Bearer {}", decoys.llm_key())), Some("llm"));
         assert_eq!(source(&decoys.secret("secret/prod")[1].1), Some("vault"));
         assert_eq!(source(&decoys.cloud_credentials().1), Some("cloud"));
-        let canary = String::from_utf8(decoys.env_blob(CANARY_EVERY - 1)).unwrap();
+        let canary = String::from_utf8(decoys.env_blob(CANARY_EVERY - 1, None)).unwrap();
         assert_eq!(source(&canary), Some("git"));
         assert_eq!(
-            source(&String::from_utf8(decoys.env_blob(0)).unwrap()),
+            source(&String::from_utf8(decoys.env_blob(0, None)).unwrap()),
             None
         );
     }

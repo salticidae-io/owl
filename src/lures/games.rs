@@ -76,7 +76,9 @@ pub const GIT_SOURCE: u8 = 5;
 pub const LLM_SOURCE: u8 = 6;
 pub const VAULT_SOURCE: u8 = 7;
 pub const CLOUD_SOURCE: u8 = 8;
-const OTHER_SOURCES: [&str; 6] = ["portal", "mailbox", "git", "llm", "vault", "cloud"];
+/// Canary source used by the static leak-file decoy.
+pub const LEAK_SOURCE: u8 = 9;
+const OTHER_SOURCES: [&str; 7] = ["portal", "mailbox", "git", "llm", "vault", "cloud", "leak"];
 /// Level from which a move must carry proof of work, when that is on.
 const WORK_FROM_LEVEL: u64 = 4;
 /// Leading zero bits asked for at that level, and the most ever asked for.
@@ -173,14 +175,23 @@ pub struct Canary {
     /// The game that released it, or `keyring` for the shell's shortcut file.
     pub source: &'static str,
     pub tier: &'static str,
+    /// The nonce carried by the credential.
+    pub nonce: u32,
 }
 
 impl Canary {
     pub fn fields(&self) -> Map<String, Value> {
-        Map::from_iter([
+        let mut fields = Map::from_iter([
             ("canary_source".to_string(), Value::from(self.source)),
             ("canary_tier".to_string(), Value::from(self.tier)),
-        ])
+        ]);
+        if matches!(self.source, "git" | "leak") && self.nonce & 0x8000_0000 != 0 {
+            fields.insert(
+                "canary_issue_tag".to_string(),
+                Value::from(format!("{:07x}", (self.nonce >> 4) & 0x03ff_ffff)),
+            );
+        }
+        fields
     }
 }
 
@@ -398,6 +409,7 @@ impl Games {
                     .copied()?
             },
             tier: TIERS[tier.min(TIERS.len() - 1)],
+            nonce: bits as u32,
         })
     }
 
@@ -1053,7 +1065,8 @@ resume code: {presented}
                 ));
                 state.level += 1;
                 (state.a, state.b, state.c) = (0, 0, 0);
-                return text + &self.tumbler(state, "");
+                text.push_str(&self.tumbler(state, ""));
+                return text;
             }
             Some(direction) if !fair && state.c >= turns => {
                 // Always a near miss: the code is one of the few left.

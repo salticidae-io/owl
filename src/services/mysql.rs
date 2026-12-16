@@ -130,7 +130,7 @@ where
         auth_data = packet;
     }
 
-    let cracked = crack_native_password(&scramble, &auth_data, &extras.passwords);
+    let cracked = extras.crack_password(&scramble, &auth_data);
     let attempts_for_peer = attempts.lock().map_or(0, |mut map| {
         if map.len() >= 65_536 && !map.contains_key(&peer.ip()) {
             map.clear();
@@ -936,11 +936,29 @@ struct Tail {
 pub struct DbExtras {
     /// Passwords accepted besides the weak ones.
     pub passwords: Vec<String>,
+    /// Passwords issued by the source-specific Git decoy.
+    pub live_passwords: Option<crate::lures::decoys::LivePasswords>,
     /// Rows of `ops.handover`, if there is to be one.
     pub handover: Vec<Vec<String>>,
     /// What seeds the generated tables when it is not the hostname: the
     /// databases of internal hosts have their own.
     pub seed_name: Option<String>,
+}
+
+impl DbExtras {
+    fn crack_password(&self, scramble: &[u8; 20], response: &[u8]) -> Option<String> {
+        if let Some(live_passwords) = &self.live_passwords {
+            let live = live_passwords
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let mut known = self.passwords.clone();
+            known.extend(live);
+            crack_native_password(scramble, response, &known)
+        } else {
+            crack_native_password(scramble, response, &self.passwords)
+        }
+    }
 }
 
 /// Rows of a generated table held in memory for one result; the rest are
@@ -1349,6 +1367,11 @@ impl QueryEngine {
             .collect::<Vec<_>>()
             .join(" ");
         let expression = raw.trim();
+        let compact = expression
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .collect::<String>()
+            .to_ascii_uppercase();
         if tokens.len() == 1 && tokens[0].kind == TokenKind::String {
             return Ok(tokens[0].text.clone());
         }
@@ -1356,6 +1379,7 @@ impl QueryEngine {
             return Ok(number.to_string());
         }
         let upper = expression.to_ascii_uppercase();
+        let system_variable = Self::system_variable(&compact);
         let value = match upper.as_str() {
             "VERSION ( )" | "VERSION()" | "@@VERSION" => server_version().to_string(),
             "@@VERSION_COMMENT" => "MariaDB Server".to_string(),
@@ -1377,6 +1401,7 @@ impl QueryEngine {
             "@@HOSTNAME" => self.hostname.clone(),
             "@@PORT" => self.port.to_string(),
             "@@DATADIR" => "/var/lib/mysql/".into(),
+            _ if system_variable.is_some() => system_variable.unwrap_or_default().to_string(),
             _ if upper.starts_with("LOAD_FILE") => {
                 let path = tokens
                     .iter()
@@ -1405,6 +1430,39 @@ impl QueryEngine {
             }
         };
         Ok(value)
+    }
+
+    fn system_variable(expression: &str) -> Option<&'static str> {
+        let name = expression.strip_prefix("@@")?;
+        let name = name
+            .strip_prefix("GLOBAL.")
+            .or_else(|| name.strip_prefix("SESSION."))
+            .unwrap_or(name);
+        Some(match name {
+            "MAX_ALLOWED_PACKET" => "16777216",
+            "SQL_MODE" => {
+                "STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION"
+            }
+            "AUTOCOMMIT" => "1",
+            "TRANSACTION_ISOLATION" | "TX_ISOLATION" => "REPEATABLE-READ",
+            "CHARACTER_SET_CLIENT"
+            | "CHARACTER_SET_CONNECTION"
+            | "CHARACTER_SET_DATABASE"
+            | "CHARACTER_SET_RESULTS"
+            | "CHARACTER_SET_SERVER" => "utf8mb4",
+            "CHARACTER_SET_FILESYSTEM" => "binary",
+            "CHARACTER_SET_SYSTEM" => "utf8mb3",
+            "COLLATION_CONNECTION" | "COLLATION_DATABASE" | "COLLATION_SERVER" => {
+                "utf8mb4_general_ci"
+            }
+            "TIME_ZONE" => "SYSTEM",
+            "SYSTEM_TIME_ZONE" => "UTC",
+            "LOWER_CASE_TABLE_NAMES" => "0",
+            "WAIT_TIMEOUT" | "INTERACTIVE_TIMEOUT" => "28800",
+            "NET_READ_TIMEOUT" => "30",
+            "NET_WRITE_TIMEOUT" => "60",
+            _ => return None,
+        })
     }
 
     fn table_data(&self, db: &str, table: &str) -> Option<Table> {
@@ -2065,6 +2123,21 @@ mod tests {
     }
 
     #[test]
+    fn common_startup_system_variables_are_available() {
+        let mut engine = QueryEngine::new("dbhost".into(), 3306);
+        let packet_size = engine.execute("SELECT @@max_allowed_packet");
+        assert_eq!(
+            packet_size[0].as_ref().unwrap().rows[0][0].as_deref(),
+            Some("16777216")
+        );
+        let autocommit = engine.execute("SELECT @@session.autocommit");
+        assert_eq!(
+            autocommit[0].as_ref().unwrap().rows[0][0].as_deref(),
+            Some("1")
+        );
+    }
+
+    #[test]
     fn verifies_mysql_native_password_scrambles() {
         let scramble = [7u8; 20];
         let response = native_password_response(b"password", &scramble);
@@ -2077,6 +2150,36 @@ mod tests {
             Some("")
         );
         assert_eq!(crack_native_password(&scramble, &[1; 20], &[]), None);
+    }
+
+    #[test]
+    fn accepts_a_git_db_canary_from_the_live_password_registry() {
+        let games = Arc::new(crate::lures::games::Games::new("web01", Duration::ZERO));
+        let decoys = crate::lures::decoys::Decoys::new(
+            "web01",
+            &["git".into()],
+            1,
+            Duration::ZERO,
+            Some(games),
+        );
+        decoys.git_head("203.0.113.11".parse().unwrap());
+        let password = decoys
+            .live_passwords()
+            .lock()
+            .unwrap()
+            .front()
+            .cloned()
+            .unwrap();
+        let extras = DbExtras {
+            live_passwords: Some(decoys.live_passwords()),
+            ..DbExtras::default()
+        };
+        let scramble = [7u8; 20];
+        let response = native_password_response(password.as_bytes(), &scramble);
+        assert_eq!(
+            extras.crack_password(&scramble, &response).as_deref(),
+            Some(password.as_str())
+        );
     }
 
     #[test]

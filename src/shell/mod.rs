@@ -1424,13 +1424,64 @@ impl Shell {
             },
             "uname" => {
                 let current_persona = persona::get();
-                let result = if args.iter().any(|arg| arg == "-a") {
-                    format!("Linux {} {} #1-{} SMP PREEMPT_DYNAMIC x86_64 x86_64 x86_64 GNU/Linux\n", self.hostname, current_persona.kernel, current_persona.os_name)
-                } else if args.iter().any(|arg| arg == "-r") {
-                    format!("{}\n", current_persona.kernel)
-                } else {
-                    "Linux\n".to_string()
-                };
+                let mut selected = [false; 8];
+                let mut all = false;
+                for arg in args.iter().skip(1) {
+                    match arg.as_str() {
+                        "-a" | "--all" => all = true,
+                        "--kernel-name" => selected[0] = true,
+                        "--nodename" => selected[1] = true,
+                        "--kernel-release" => selected[2] = true,
+                        "--kernel-version" => selected[3] = true,
+                        "--machine" => selected[4] = true,
+                        "--processor" => selected[5] = true,
+                        "--hardware-platform" => selected[6] = true,
+                        "--operating-system" => selected[7] = true,
+                        _ => {
+                            if let Some(flags) = arg.strip_prefix('-') {
+                                for flag in flags.chars() {
+                                    let index = match flag {
+                                        's' => Some(0),
+                                        'n' => Some(1),
+                                        'r' => Some(2),
+                                        'v' => Some(3),
+                                        'm' => Some(4),
+                                        'p' => Some(5),
+                                        'i' => Some(6),
+                                        'o' => Some(7),
+                                        _ => None,
+                                    };
+                                    if let Some(index) = index {
+                                        selected[index] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if all {
+                    selected.fill(true);
+                }
+                if !selected.into_iter().any(|enabled| enabled) {
+                    selected[0] = true;
+                }
+                let values = [
+                    "Linux".to_string(),
+                    self.hostname.clone(),
+                    current_persona.kernel.clone(),
+                    format!("#1-{} SMP PREEMPT_DYNAMIC", current_persona.os_name),
+                    "x86_64".to_string(),
+                    "x86_64".to_string(),
+                    "x86_64".to_string(),
+                    "GNU/Linux".to_string(),
+                ];
+                let result = values
+                    .iter()
+                    .zip(selected)
+                    .filter_map(|(value, enabled)| enabled.then_some(value.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    + "\n";
                 output.push_str(&result);
             }
             "ls" => output.push_str(&self.ls(&args[1..])),
@@ -2938,6 +2989,19 @@ mod tests {
             "saved\n"
         );
         assert_eq!(shell.run_line("echo piped | cat").text, "piped\n");
+    }
+
+    #[test]
+    fn uname_combined_flags_report_the_requested_fields() {
+        let mut shell = Shell::new_with_web_server("ubuntu", "sensor", WebServer::Nginx);
+        let combined = shell.run_line("uname -s -v -n -r -m").text;
+        assert!(combined.starts_with("Linux sensor "), "{combined}");
+        assert!(combined.ends_with(" x86_64\n"), "{combined}");
+        assert_eq!(shell.run_line("uname -m").text, "x86_64\n");
+        assert_eq!(
+            shell.run_line("uname -a").text,
+            combined.replace(" x86_64\n", " x86_64 x86_64 x86_64 GNU/Linux\n")
+        );
     }
 
     #[test]

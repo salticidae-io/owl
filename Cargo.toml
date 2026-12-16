@@ -13,6 +13,7 @@ httpdate = "1"
 log = "0.4"
 md5 = "0.8"
 rand = "0.10"
+rhai = { version = "1", features = ["sync", "serde"] }
 rcgen = { version = "0.14", features = ["ring"] }
 ring = "0.17"
 russh = { version = "0.65.4", default-features = false, features = ["ring", "rsa", "flate2"] }

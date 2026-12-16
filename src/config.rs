@@ -3,7 +3,7 @@ use crate::persona::PersonaKind;
 use clap::Parser;
 use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +54,22 @@ pub struct RotationConfig {
     pub personas: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct HooksConfig {
+    pub timeout: Duration,
+    pub workers: usize,
+    pub scripts: Vec<HookScriptConfig>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HookScriptConfig {
+    pub name: String,
+    pub path: PathBuf,
+    pub events: Vec<String>,
+    pub services: Vec<String>,
+    pub cooldown: Duration,
+}
+
 pub const DEFAULT_CENTRAL_CACHE: &str = "central/policy.json";
 const DEFAULT_CENTRAL_INTERVAL_SECS: u64 = 60;
 
@@ -67,6 +83,7 @@ pub struct Config {
     pub log_format: LogFormat,
     pub vector_addr: Option<String>,
     pub vector_http: Option<VectorHttp>,
+    pub hooks: Option<HooksConfig>,
     pub hostname: String,
     pub http_listen: SocketAddr,
     pub https_listen: SocketAddr,
@@ -99,6 +116,8 @@ pub struct Config {
     pub decoy_names: Vec<String>,
     /// How many decoys the hostname picks.
     pub decoy_count: usize,
+    /// Host that Git-decoy webhook URLs point back to; defaults to the public host.
+    pub decoy_callback_host: Option<String>,
     pub imap_listen: SocketAddr,
     pub imaps_listen: SocketAddr,
     pub smtp_listen: SocketAddr,
@@ -202,6 +221,28 @@ struct FileConfig {
     privileges: Option<PrivilegesFileConfig>,
     central: Option<CentralFileConfig>,
     rotation: Option<RotationFileConfig>,
+    hooks: Option<HooksFileConfig>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HooksFileConfig {
+    timeout_ms: Option<u64>,
+    workers: Option<usize>,
+    #[serde(default)]
+    scripts: Vec<HookScriptFileConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HookScriptFileConfig {
+    name: Option<String>,
+    script: PathBuf,
+    #[serde(default)]
+    events: Vec<String>,
+    #[serde(default)]
+    services: Vec<String>,
+    cooldown_secs: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -246,6 +287,7 @@ struct DecoysFileConfig {
     enabled: Option<bool>,
     only: Option<Vec<String>>,
     count: Option<usize>,
+    callback_host: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -515,6 +557,9 @@ pub struct Cli {
     /// How many decoys the hostname picks (default 5 of 8)
     #[arg(long)]
     decoy_count: Option<usize>,
+    /// Host the Git decoy's planted webhook URLs point back to
+    #[arg(long)]
+    decoy_callback_host: Option<String>,
     /// Add a script to HTML pages that reports the visiting browser's
     /// timezone, languages, screen and automation hints
     #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_http_browser_beacon")]
@@ -773,6 +818,7 @@ impl Config {
         let mut decoys = false;
         let mut decoy_names: Vec<String> = Vec::new();
         let mut decoy_count = crate::lures::decoys::DEFAULT_COUNT;
+        let mut decoy_callback_host = None;
         let mut imap_listen = "0.0.0.0:1143".parse().expect("static socket address");
         let mut imaps_listen = "0.0.0.0:1993".parse().expect("static socket address");
         let mut smtp_listen = "0.0.0.0:2525".parse().expect("static socket address");
@@ -842,6 +888,7 @@ impl Config {
         let mut rotation_max_offline = DEFAULT_ROTATE_MAX_OFFLINE;
         let mut rotation_only = None;
         let mut rotation_personas = false;
+        let mut hooks = None;
         let file_config = if let Some(path) = &cli.config {
             let contents = std::fs::read_to_string(path)
                 .map_err(|error| format!("cannot read config file {}: {error}", path.display()))?;
@@ -940,6 +987,7 @@ impl Config {
                 if let Some(value) = section.count {
                     decoy_count = value;
                 }
+                decoy_callback_host = section.callback_host;
             }
             if let Some(section) = file.traps {
                 if let Some(value) = section.enabled {
@@ -1203,6 +1251,9 @@ impl Config {
                 rotation_only = rotation.only.or(rotation_only);
                 rotation_personas = rotation.personas.unwrap_or(rotation_personas);
             }
+            if let Some(hook_settings) = file.hooks {
+                hooks = Some(parse_hooks_config(hook_settings, &path)?);
+            }
         }
 
         if let Some(value) = cli.ssh_listen {
@@ -1326,6 +1377,12 @@ impl Config {
         }
         if let Some(count) = cli.decoy_count {
             decoy_count = count;
+        }
+        if let Some(host) = cli.decoy_callback_host {
+            decoy_callback_host = Some(host);
+        }
+        if let Some(host) = &decoy_callback_host {
+            validate_decoy_host(host)?;
         }
         if let Some(unknown) = decoy_names
             .iter()
@@ -1718,6 +1775,7 @@ impl Config {
             log_format,
             vector_addr,
             vector_http,
+            hooks,
             hostname,
             http_listen,
             https_listen,
@@ -1738,6 +1796,7 @@ impl Config {
             decoys,
             decoy_names,
             decoy_count,
+            decoy_callback_host,
             imap_listen,
             imaps_listen,
             smtp_listen,
@@ -1801,6 +1860,102 @@ impl Config {
             rotation,
         })
     }
+}
+
+fn validate_decoy_host(host: &str) -> Result<(), String> {
+    if host.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let valid = !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "decoys.callback_host must be a hostname or IP address, got {host}"
+        ))
+    }
+}
+
+fn parse_hooks_config(file: HooksFileConfig, config_path: &Path) -> Result<HooksConfig, String> {
+    let timeout_ms = file.timeout_ms.unwrap_or(1_000);
+    if !(1..=60_000).contains(&timeout_ms) {
+        return Err("hooks.timeout_ms must be between 1 and 60000".into());
+    }
+    let workers = file.workers.unwrap_or(2);
+    if !(1..=64).contains(&workers) {
+        return Err("hooks.workers must be between 1 and 64".into());
+    }
+    if file.scripts.len() > 256 {
+        return Err("hooks may configure no more than 256 scripts".into());
+    }
+
+    let base = config_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut names = std::collections::HashSet::with_capacity(file.scripts.len());
+    let mut scripts = Vec::with_capacity(file.scripts.len());
+    for script in file.scripts {
+        let path = if script.script.is_absolute() {
+            script.script
+        } else {
+            base.join(script.script)
+        };
+        if !path.is_file() {
+            return Err(format!("hook script {} is not a file", path.display()));
+        }
+        let name = script.name.unwrap_or_else(|| {
+            path.file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        });
+        if name.trim().is_empty() {
+            return Err("hook script names must not be empty".into());
+        }
+        if !names.insert(name.clone()) {
+            return Err(format!("duplicate hook script name '{name}'"));
+        }
+        if script
+            .events
+            .iter()
+            .chain(&script.services)
+            .any(|value| value.trim().is_empty())
+        {
+            return Err(format!(
+                "hook script '{name}' has an empty event or service filter"
+            ));
+        }
+        let cooldown_secs = script.cooldown_secs.unwrap_or(0);
+        if cooldown_secs > 31_536_000 {
+            return Err(format!(
+                "hook script '{name}' cooldown_secs must be at most one year"
+            ));
+        }
+        scripts.push(HookScriptConfig {
+            name,
+            path,
+            events: script.events,
+            services: script.services,
+            cooldown: Duration::from_secs(cooldown_secs),
+        });
+    }
+
+    Ok(HooksConfig {
+        timeout: Duration::from_millis(timeout_ms),
+        workers,
+        scripts,
+    })
 }
 
 impl Config {
@@ -2042,6 +2197,54 @@ mod tests {
                 .unwrap_err()
                 .contains("no greater than 1024")
         );
+    }
+
+    #[test]
+    fn hooks_yaml_resolves_relative_scripts_and_rejects_missing_files() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+
+        let directory = std::env::temp_dir().join(format!(
+            "owl-hook-config-{}-{}",
+            std::process::id(),
+            NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)
+        ));
+        let scripts = directory.join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        let script = scripts.join("webhook.rhai");
+        std::fs::write(&script, "log(event.kind);").unwrap();
+        let config_path = directory.join("owl.yaml");
+        std::fs::write(
+            &config_path,
+            "hooks:\n  timeout_ms: 250\n  workers: 3\n  scripts:\n    - name: webhook\n      script: scripts/webhook.rhai\n      events: [ssh_connect, imap_connect]\n      services: [ssh]\n      cooldown_secs: 30\n",
+        )
+        .unwrap();
+        let config = Config::parse_args(
+            ["owl", "--config", config_path.to_str().unwrap()].map(str::to_string),
+        )
+        .unwrap();
+        let hooks = config.hooks.unwrap();
+        assert_eq!(hooks.timeout, Duration::from_millis(250));
+        assert_eq!(hooks.workers, 3);
+        assert_eq!(hooks.scripts.len(), 1);
+        assert_eq!(hooks.scripts[0].name, "webhook");
+        assert_eq!(hooks.scripts[0].path, script);
+        assert_eq!(hooks.scripts[0].events, ["ssh_connect", "imap_connect"]);
+        assert_eq!(hooks.scripts[0].services, ["ssh"]);
+        assert_eq!(hooks.scripts[0].cooldown, Duration::from_secs(30));
+
+        std::fs::write(
+            &config_path,
+            "hooks:\n  scripts:\n    - script: scripts/missing.rhai\n",
+        )
+        .unwrap();
+        let error = Config::parse_args(
+            ["owl", "--config", config_path.to_str().unwrap()].map(str::to_string),
+        )
+        .unwrap_err();
+        assert!(error.contains("hook script"));
+        assert!(error.contains("is not a file"));
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]
@@ -2346,6 +2549,41 @@ mod tests {
             [true, false, true, true, false]
         );
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn git_decoy_callback_host_is_configurable_and_validated() {
+        let configured = parse_yaml(
+            "decoys:\n  enabled: true\n  callback_host: hooks.example.test\n",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            configured.decoy_callback_host.as_deref(),
+            Some("hooks.example.test")
+        );
+
+        let overridden = parse_yaml(
+            "decoys:\n  callback_host: hooks.example.test\n",
+            &["--decoy-callback-host", "192.0.2.10"],
+        )
+        .unwrap();
+        assert_eq!(
+            overridden.decoy_callback_host.as_deref(),
+            Some("192.0.2.10")
+        );
+        let ipv6 = Config::parse_args(
+            ["owl", "--decoy-callback-host", "2001:db8::10"].map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(ipv6.decoy_callback_host.as_deref(), Some("2001:db8::10"));
+        assert!(parse_yaml("decoys:\n  callback_host: https://bad.test/path\n", &[]).is_err());
+        assert!(
+            Config::parse_args(
+                ["owl", "--decoy-callback-host", "bad.test/path"].map(str::to_string)
+            )
+            .is_err()
+        );
     }
 
     #[test]

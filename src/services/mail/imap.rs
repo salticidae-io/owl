@@ -1028,7 +1028,9 @@ fn list(session: &Session, out: &mut Vec<u8>, name: &str, args: &[Arg]) -> Strin
     let (Some(reference), Some(pattern)) = (plain.next(), plain.next()) else {
         return format!("BAD Error in IMAP command {name}: Missing arguments.");
     };
-    let pattern = reference.text() + &pattern.text();
+    let mut pattern_text = reference.text();
+    pattern_text.push_str(&pattern.text());
+    let pattern = pattern_text;
     if pattern.len() > MAX_LIST_PATTERN {
         return format!("BAD Error in IMAP command {name}: Mailbox pattern too long.");
     }

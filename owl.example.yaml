@@ -159,6 +159,7 @@ decoys:
   enabled: false
   count: 5
   # only: [llm, git, ci]
+  # callback_host: hooks.example.test # default: public host from ACME settings or hostname
 
 # An Ollama server for the `llm` decoy, and a Kubernetes API server (TLS)
 # for the `kube` decoy. Each listens only on a sensor that runs its decoy.
@@ -218,6 +219,18 @@ logging:
       X-Environment: production
     batch_size: 100
     flush_interval_ms: 1000
+
+# Optional Rhai scripts run for connection events. Scripts are compiled before
+# privileges are dropped; their paths are relative to this YAML file.
+# hooks:
+#   timeout_ms: 1000
+#   workers: 2
+#   scripts:
+#     - name: webhook
+#       script: scripts/hooks/webhook.rhai
+#       events: [ssh_connect]       # omit or leave empty for all *_connect events
+#       services: [ssh]             # optional normalized service filter
+#       cooldown_secs: 30           # per source IP and script
 
 # Per-address rules polled from a central, signed policy document (see README).
 # central:

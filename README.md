@@ -22,7 +22,7 @@ prefix.
 | SMTPS   | `4465`       | The same Postfix over implicit TLS, as on port 465, also relaying only after `AUTH` |
 | NetBIOS session | `1139` | NetBIOS session requests and SMB1/SMB2 negotiate metadata |
 | NetBIOS name service | `1137/udp` | NBNS name and node-status responses |
-| RDP | `3389` | X.224 negotiation over TLS, with client metadata and CredSSP/NTLM message-type logging |
+| RDP | `3389` | X.224 negotiation over TLS, with client metadata and CredSSP/NTLM message-type logging; standard RDP security handshake metadata for clients without TLS |
 
 ### Optional protocol emulations
 
@@ -91,6 +91,18 @@ RouterOS CLI emulation for common print commands, not a Linux shell.
 
 RDP logs client metadata and whether it saw an NTLMSSP message. It never
 captures or stores RDP passwords.
+
+Clients that request standard RDP security (no TLS, `requested_protocols` 0)
+get far enough through the MCS handshake to reveal their capabilities. owl
+answers with a throwaway 512-bit proprietary certificate that is not signed
+with the Terminal Services key and has no usable private key. It records an
+`rdp_standard_security` event with the offered and selected encryption
+methods, requested virtual channels, channels joined, whether a security
+exchange and a credentials (Info) packet arrived, and the last stage reached.
+The Info packet is never decrypted or parsed: owl zeroes it, sends a
+disconnect, and logs no length or content from it. Clients that verify the
+server certificate signature are expected to abort before sending
+credentials; scanners that skip that check continue.
 
 SSH keeps the Ed25519 key at `--host-key` for existing identity and persona
 seeding, and creates persistent `_ecdsa` (P-256) and `_rsa` (3072-bit) sibling
@@ -202,6 +214,49 @@ The supported nested keys and their defaults are shown in
 [`owl.example.yaml`](owl.example.yaml). Unknown keys are rejected so spelling
 mistakes fail at startup; repeatable CLI ACME identifier options replace the
 corresponding YAML list.
+
+### Connection hooks
+
+Configure any number of Rhai scripts in the `hooks:` YAML section. Paths under
+`script:` are resolved relative to the YAML file, checked at startup, and
+compiled before owl drops privileges. By default a script runs for every event
+whose kind ends in `_connect`; `events` can instead list exact event kinds, and
+`services` optionally limits it to normalized service names. `cooldown_secs`
+is applied per script and source IP. The queue is bounded, so overload drops
+hook jobs rather than delaying connection handlers.
+
+```yaml
+hooks:
+  timeout_ms: 1000
+  workers: 2
+  scripts:
+    - name: webhook
+      script: scripts/hooks/webhook.rhai
+      events: [ssh_connect]
+      services: [ssh]
+      cooldown_secs: 30
+```
+
+Scripts receive an `event` map containing `kind`, `service`, `peer`, `src_ip`,
+`src_port`, `username`, `detail`, `host` and `timestamp` (Unix milliseconds).
+Rhai has no file or process APIs enabled; imports and dynamic `eval` are
+disabled, and execution, expression size, and data sizes are limited. Hook
+scripts are operator-supplied code, so review them before enabling them.
+
+Available helpers are `http_get(url)`, `http_post(url, body)` or
+`http_post(url, body, headers)`, `post_json(url, value)`,
+`tcp_send("IP:PORT", data)`, `udp_send("IP:PORT", data)`,
+`tcp_probe(ip, port)` or `tcp_probe(ip, port, timeout_ms)`, `json(value)` and
+`log(message)`. HTTP uses verified TLS for `https://` URLs; request and response
+bodies and headers are capped, and socket operations have short timeouts.
+TCP/UDP helpers require numeric socket addresses. `tcp_probe` only completes a
+TCP handshake and returns `true` or `false` (default timeout 500 ms, at most
+5000 ms). Network operations are explicitly available for webhooks and other
+integrations; keep script URLs and destinations under operator control.
+`scripts/hooks/webhook.rhai` shows a JSON webhook using the event map, and
+`scripts/hooks/port_check.rhai` probes a port on the connecting host and logs or
+forwards the result. Probing back can reveal the sensor, so combine it with
+`cooldown_secs` and only enable it where that is permitted.
 
 ### Options
 
@@ -933,7 +988,7 @@ visitor busy. They don't fetch, connect to or run anything outside owl.
 | `llm` | An "AI gateway" key in `/.env` and `/opt/assistant/.env`; `/v1/chat/completions`, `/v1/models`, `/v1/embeddings`; an Ollama API with `--ollama` | Answers arrive a token every 350 ms, up to 512 tokens, and say nothing. Every prompt, system prompt and key is logged |
 | `exploit` | `sudo -V` 1.8.31, `pkexec` 0.105 with the setuid bit, a working `gcc`/`make` | Compiling takes about a minute; the result prints an exploit's progress for 35 to 55 s and fails as a lost race, differently on every run |
 | `vault` | `vault` in the shell, `$VAULT_ADDR`, a runbook in `/etc/vault.d/UNSEAL.md`, port 8200 on `vault01` through an SSH tunnel | Sealed. Three of five shares unseal it, each in `/root/.vault/unseal-share` on a different internal host; shares entered lapse after five minutes and the vault seals itself again two minutes after opening |
-| `git` | `/.git/` over dumb HTTP: `HEAD`, refs, reflog and loose objects | 32,768 commits ("remove credentials", "rotate api key", ...), each with its own `.env`: a clone is about 98,000 requests, one object each, generated on request. One commit in 64 holds a canary key |
+| `git` | `/.git/` over dumb HTTP: `HEAD`, refs, reflog and loose objects; a token-protected remote at `/scm/site.git` | 32,768 commits with a shared history and a source-specific tip, each with its own `.env`; a clone is about 98,000 requests, one object each, generated on request. The repository includes application/config files and a deploy script; credential leaks are mixed among ordinary commit messages |
 | `api` | `/api/v1/{users,orders,invoices,tokens,customers}` and `/graphql` | Every page has a `next`, the total grows faster than a client pages, and the GraphQL schema has 240 types |
 | `reset` | "Lost your password?" on `/wp-login.php` | The link is mailed to the IMAP honeypot (same source address, that user's inbox). The first link has always just expired; the second asks for a six-digit code, mailed 20 s later and valid for 90 s |
 | `kube` | `kubectl` and `~/.kube/config` in the shell; `curl 169.254.169.254` with role credentials; `aws s3api list-objects-v2`; a Kubernetes API and kubelet `/run` with `--kube` | Listings of 400 rows that end in a server timeout, a `continue` token on every page and a `NextToken` on every S3 page |
@@ -958,6 +1013,25 @@ the last request or command in each session.
 Keys found in the decoys (the gateway key, vault secrets, cloud credentials,
 the `.git` canaries) are minted like the games' prizes, so one that turns up
 in a later login or request is reported with its source.
+
+When the `git` decoy is enabled, each source IP gets its own newest 16 commits.
+Their `.env` files point `DB_HOST` at the first configured ACME domain or IP
+(falling back to the configured hostname), set `DB_PORT=3306` and
+`DB_DATABASE=app`, and use source-specific `DB_PASSWORD` canaries accepted by
+owl's MariaDB honeypot. They also contain `DEPLOY_WEBHOOK` and
+`ALERT_WEBHOOK_URL` canary URLs. By default these point at the same public host;
+set `decoys.callback_host` or `--decoy-callback-host` to use a different
+hostname or IP. Requests to `/hooks/` are captured and logged with `hook_path`,
+`hook_method` and `hook_body`. Credential-use events include
+`canary_issue_tag`, which identifies the source-specific repository tip.
+
+`/.git/config` also advertises a deploy-token URL for `/scm/site.git`; HTTP
+Basic credentials are checked there, and `git_remote_user`,
+`git_remote_password` and `git_service` are logged. The generated `deploy.sh`
+contains a Git-source SSH canary and points back to the sensor. Use a public
+name that resolves to the sensor and ensure the HTTP(S), SSH and MariaDB
+listeners are reachable if you want the planted connections to work. Canary
+use is reported as `canary_credential_used` with source `git`.
 
 ### TLS certificates
 
