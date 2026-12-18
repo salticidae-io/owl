@@ -107,6 +107,12 @@ netbios_ns:
   enabled: true
   listen: 0.0.0.0:1137
 
+# Optional authoritative-only fake DNS zone. Off by default; no recursion.
+dns:
+  enabled: false
+  listen: 0.0.0.0:1053
+  # zone: example.test       # defaults to hostname (or hostname.localdomain)
+
 rdp:
   enabled: true
   listen: 0.0.0.0:3389

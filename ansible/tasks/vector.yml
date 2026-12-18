@@ -8,63 +8,13 @@
           - owl_vector_http_url is match('^https?://\S+$')
         fail_msg: "owl_vector_http_url must be an http:// or https:// URL without whitespace."
 
-    - name: Check whether the owl environment file exists
-      ansible.builtin.stat:
-        path: "{{ owl_env_file }}"
-      register: owl_vector_env_stat
+    - name: Load the current owl arguments
+      ansible.builtin.include_tasks: current_args.yml
       when: owl_args is not defined
-
-    - name: Read the existing owl environment file
-      ansible.builtin.slurp:
-        path: "{{ owl_env_file }}"
-      register: owl_vector_env_file
-      when:
-        - owl_args is not defined
-        - owl_vector_env_stat.stat.exists
-
-    - name: Extract existing owl environment values
-      ansible.builtin.set_fact:
-        owl_vector_env_content: "{{ owl_vector_env_file.content | default('') | b64decode }}"
-      when: owl_args is not defined
-
-    - name: Parse existing owl arguments and log level
-      ansible.builtin.set_fact:
-        owl_vector_env_args_line: "{{ (owl_vector_env_content | regex_findall('(?m)^OWL_ARGS=(.*)$') | first) | default('') }}"
-        owl_vector_env_rust_log_line: "{{ (owl_vector_env_content | regex_findall('(?m)^RUST_LOG=(.*)$') | first) | default('') }}"
-      when: owl_args is not defined
-
-    - name: Set owl arguments from the environment file or defaults
-      ansible.builtin.set_fact:
-        owl_vector_env_args: >-
-          {{
-            owl_vector_env_args_line[1:-1]
-            if (owl_vector_env_args_line | length >= 2
-                and owl_vector_env_args_line[0] == owl_vector_env_args_line[-1]
-                and owl_vector_env_args_line[0] in ['"', "'"])
-            else (owl_vector_env_args_line
-                  if owl_vector_env_args_line | length > 0
-                  else owl_env_default_args)
-          }}
-      when: owl_args is not defined
-
-    - name: Preserve the existing owl log level
-      ansible.builtin.set_fact:
-        owl_rust_log: >-
-          {{
-            owl_vector_env_rust_log_line[1:-1]
-            if (owl_vector_env_rust_log_line | length >= 2
-                and owl_vector_env_rust_log_line[0] == owl_vector_env_rust_log_line[-1]
-                and owl_vector_env_rust_log_line[0] in ['"', "'"])
-            else owl_vector_env_rust_log_line
-          }}
-      when:
-        - owl_args is not defined
-        - owl_rust_log is not defined
-        - owl_vector_env_rust_log_line | length > 0
 
     - name: Select the current owl arguments
       ansible.builtin.set_fact:
-        owl_vector_source_args: "{{ owl_args if owl_args is defined else owl_vector_env_args }}"
+        owl_vector_source_args: "{{ owl_args }}"
 
     - name: Add or update the Vector HTTP URL in owl arguments
       ansible.builtin.set_fact:

@@ -1,0 +1,84 @@
+---
+- name: Configure the selected owl services
+  when: owl_services is defined
+  vars:
+    owl_service_names:
+      - mysql
+      - http
+      - https
+      - imap
+      - imaps
+      - smtp
+      - submission
+      - smtps
+      - netbios
+      - rdp
+      - docker
+      - redis
+      - jupyter
+      - ray
+      - telnet
+      - ollama
+      - kube
+      - netbios-ns
+      - dns
+  block:
+    - name: Validate the enabled services list
+      ansible.builtin.assert:
+        that:
+          - owl_services is sequence
+          - owl_services is not string
+          - owl_services is not mapping
+          - owl_services | difference(owl_service_names) | length == 0
+          - owl_services | unique | list | length == owl_services | length
+        fail_msg: >-
+          owl_services must be a list of unique service names from
+          {{ owl_service_names | join(', ') }}.
+
+    - name: Load the current owl arguments
+      ansible.builtin.include_tasks: current_args.yml
+      when: owl_args is not defined
+
+    - name: Require an unprivileged Telnet port in user mode
+      ansible.builtin.assert:
+        that:
+          - >-
+            owl_install_mode | default('system') != 'user'
+            or 'telnet' not in owl_services
+            or (
+              owl_args
+              | regex_findall('(?<!\S)--telnet-listen(?:=|\s+)(?:\[[^]]+\]|[^\s:]+):([0-9]+)(?=\s|$)')
+              | map('int')
+              | select('ge', 1024)
+              | select('le', 65535)
+              | list
+              | length > 0
+            )
+        fail_msg: >-
+          User-mode Telnet requires an explicit --telnet-listen address with a
+          valid port from 1024 to 65535.
+
+    - name: Require the HTTP listener when owl uses ACME certificates
+      ansible.builtin.assert:
+        that:
+          - >-
+            'http' in owl_services
+            or owl_args is not search('(?<!\S)--tls-mode(?:=|\s+)[\'"]?acme(?=[\'"]?(?:\s|$))')
+        fail_msg: >-
+          {{ inventory_hostname }} uses --tls-mode acme, which needs the HTTP
+          listener for HTTP-01 challenges; add http to owl_services or switch
+          the TLS mode.
+
+    - name: Remove existing service enable and disable flags
+      ansible.builtin.set_fact:
+        owl_args: >-
+          {{
+            owl_args
+            | regex_replace('--(?:no-)?(?:mysql|http|https|imap|imaps|smtp|submission|smtps|netbios|rdp|docker|redis|jupyter|ray|telnet|ollama|kube|netbios-ns|dns)(?:\s+|$)', '')
+            | trim
+          }}
+
+    - name: Set an explicit flag for every owl service
+      ansible.builtin.set_fact:
+        owl_args: "{{ (owl_args ~ ' ' ~ ('--' if item in owl_services else '--no-') ~ item) | trim }}"
+      loop: "{{ owl_service_names }}"

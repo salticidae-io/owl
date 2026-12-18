@@ -1,0 +1,47 @@
+---
+- name: Check whether the owl environment file exists
+  ansible.builtin.stat:
+    path: "{{ owl_env_file }}"
+  register: owl_current_args_env_stat
+
+- name: Read the existing owl environment file
+  ansible.builtin.slurp:
+    path: "{{ owl_env_file }}"
+  register: owl_current_args_env_file
+  when: owl_current_args_env_stat.stat.exists
+
+- name: Extract existing owl environment values
+  ansible.builtin.set_fact:
+    owl_current_args_env_content: "{{ owl_current_args_env_file.content | default('') | b64decode }}"
+
+- name: Parse existing owl arguments and log level
+  ansible.builtin.set_fact:
+    owl_current_args_line: "{{ (owl_current_args_env_content | regex_findall('(?m)^OWL_ARGS=(.*)$') | first) | default('') }}"
+    owl_current_args_rust_log_line: "{{ (owl_current_args_env_content | regex_findall('(?m)^RUST_LOG=(.*)$') | first) | default('') }}"
+
+- name: Set owl arguments from the environment file or defaults
+  ansible.builtin.set_fact:
+    owl_args: >-
+      {{
+        owl_current_args_line[1:-1]
+        if (owl_current_args_line | length >= 2
+            and owl_current_args_line[0] == owl_current_args_line[-1]
+            and owl_current_args_line[0] in ['"', "'"])
+        else (owl_current_args_line
+              if owl_current_args_line | length > 0
+              else owl_env_default_args)
+      }}
+
+- name: Preserve the existing owl log level
+  ansible.builtin.set_fact:
+    owl_rust_log: >-
+      {{
+        owl_current_args_rust_log_line[1:-1]
+        if (owl_current_args_rust_log_line | length >= 2
+            and owl_current_args_rust_log_line[0] == owl_current_args_rust_log_line[-1]
+            and owl_current_args_rust_log_line[0] in ['"', "'"])
+        else owl_current_args_rust_log_line
+      }}
+  when:
+    - owl_rust_log is not defined
+    - owl_current_args_rust_log_line | length > 0

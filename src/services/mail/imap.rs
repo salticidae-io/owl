@@ -6,6 +6,7 @@
 //! credential and appended message is recorded. Changes last only for the session.
 
 use crate::persona;
+use crate::services::jupyter::{mix, seed_of};
 use crate::services::mail::{
     LineError, MailSettings, auth_fields, base_fields, base64_decode, header_value, imap_date,
     insert_body_fields, read_line, rfc5322_date, sasl_plain, unix_now,
@@ -808,7 +809,11 @@ fn login(
     if !accepted {
         return "NO [AUTHENTICATIONFAILED] Authentication failed.".into();
     }
-    session.mailboxes = default_mailboxes(&username, &session.settings.domain(), unix_now());
+    let domain = session.settings.domain();
+    let address = mailbox_address(&username, &domain);
+    let active_persona = persona::get();
+    let seed = mailbox_seed(&session.settings.hostname, &active_persona, &address);
+    session.mailboxes = default_mailboxes(&address, &domain, unix_now(), seed);
     session.user = Some(username);
     session.deliver();
     format!(
@@ -898,14 +903,225 @@ where
     )))
 }
 
-fn default_mailboxes(user: &str, domain: &str, now: i64) -> Vec<Mailbox> {
-    let validity = (now - 90 * 86_400).max(1) as u32;
-    let address = if user.contains('@') {
-        user.to_string()
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MailboxContent {
+    account_local: String,
+    colleague_name: &'static str,
+    colleague_email: String,
+    access_kind: &'static str,
+    access_subject: &'static str,
+    access_label: &'static str,
+    access_host: String,
+    access_password: String,
+    vendor: &'static str,
+    vendor_email: &'static str,
+    invoice_number: u32,
+    invoice_amount: String,
+    overdue_days: u8,
+    cron_script: &'static str,
+    databases: String,
+    dump_size: &'static str,
+    backup_host: String,
+    backup_duration: u16,
+    database_user: &'static str,
+    credential_path: &'static str,
+    ages: [i64; 5],
+    message_ids: [String; 5],
+}
+
+const MAIL_COLLEAGUES: [(&str, &str); 12] = [
+    ("Maya Chen", "maya.chen"),
+    ("Dana Whitfield", "dana.whitfield"),
+    ("Noah Patel", "noah.patel"),
+    ("Olivia Brooks", "olivia.brooks"),
+    ("Ethan Cole", "ethan.cole"),
+    ("Sofia Reyes", "sofia.reyes"),
+    ("Liam Carter", "liam.carter"),
+    ("Ava Morgan", "ava.morgan"),
+    ("Mason Lee", "mason.lee"),
+    ("Isla Bennett", "isla.bennett"),
+    ("Lucas Foster", "lucas.foster"),
+    ("Zoe Kim", "zoe.kim"),
+];
+
+const ACCESS_TYPES: [(&str, &str, &str, &str, u8); 4] = [
+    ("VPN", "Your VPN account is ready", "Gateway", "vpn", 0),
+    ("SSO", "Your SSO enrollment is complete", "Portal", "sso", 1),
+    ("jump host", "Jump host access details", "Host", "jump", 2),
+    (
+        "Wi-Fi",
+        "Your office Wi-Fi access is ready",
+        "Network",
+        "wifi",
+        3,
+    ),
+];
+
+const MAIL_PASSWORD_WORDS: [&str; 12] = [
+    "Cedar", "Quartz", "Harbor", "Meadow", "Copper", "Willow", "Comet", "Maple", "River", "Orchid",
+    "Summit", "Amber",
+];
+const MAIL_PASSWORD_SYMBOLS: [&str; 6] = ["!", "#", "$", "%", "?", "*"];
+const MAIL_VENDORS: [(&str, &str); 8] = [
+    ("Northstar Office Supply", "accounts"),
+    ("Blue Ridge Hosting", "billing"),
+    ("Summit Data Services", "invoices"),
+    ("Harbor Telecom", "ar"),
+    ("Pioneer Business Systems", "payments"),
+    ("Cedarworks Software", "billing"),
+    ("Atlas Network Services", "accounts"),
+    ("Brightline Logistics", "invoices"),
+];
+const BACKUP_SCRIPTS: [&str; 6] = [
+    "/usr/local/bin/db-backup.sh",
+    "/opt/ops/backup-mysql.sh",
+    "/usr/local/sbin/backup-databases",
+    "/usr/local/bin/nightly-sql-dump",
+    "/opt/backup/bin/rotate-dumps.sh",
+    "/usr/sbin/mysql-backup",
+];
+const MAIL_DATABASES: [&str; 8] = [
+    "wordpress",
+    "shop",
+    "inventory",
+    "billing",
+    "support",
+    "analytics",
+    "crm",
+    "orders",
+];
+const DUMP_SIZES: [&str; 6] = ["840M", "1.2G", "1.7G", "2.1G", "2.8G", "3.4G"];
+const DATABASE_ACCOUNTS: [(&str, &str); 6] = [
+    ("wp_admin", "/root/.my.cnf"),
+    ("app_rw", "/etc/owl/app-db.cnf"),
+    ("shop_admin", "/var/www/shop/.env"),
+    ("wordpress", "/srv/wordpress/wp-config.php"),
+    ("reporting", "/home/deploy/.db.cnf"),
+    ("svc_orders", "/etc/mysql/credentials.cnf"),
+];
+
+fn pick_index(seed: u64, index: u64, length: usize) -> usize {
+    let length = u64::try_from(length).unwrap_or(1).max(1);
+    usize::try_from(mix(seed, index) % length).unwrap_or(0)
+}
+
+fn safe_mail_text(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                '_'
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
+fn mailbox_address(user: &str, domain: &str) -> String {
+    let user = safe_mail_text(user);
+    let domain = safe_mail_text(domain);
+    if user.contains('@') {
+        user
     } else {
         format!("{user}@{domain}")
+    }
+}
+
+fn mailbox_seed(hostname: &str, persona: &persona::Persona, address: &str) -> u64 {
+    let mac = persona
+        .mac
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    seed_of(&format!(
+        "imap\0{hostname}\0{}\0{mac}\0{address}",
+        persona.netbios_name
+    ))
+}
+
+fn mailbox_content(seed: u64, local: &str, domain: &str) -> MailboxContent {
+    let local = safe_mail_text(local);
+    let domain = safe_mail_text(domain);
+    let (colleague_name, colleague_local) =
+        MAIL_COLLEAGUES[pick_index(seed, 0, MAIL_COLLEAGUES.len())];
+    let (access_kind, access_subject, access_label, access_prefix, password_pattern) =
+        ACCESS_TYPES[pick_index(seed, 1, ACCESS_TYPES.len())];
+    let first_word = MAIL_PASSWORD_WORDS[pick_index(seed, 2, MAIL_PASSWORD_WORDS.len())];
+    let second_word = MAIL_PASSWORD_WORDS[pick_index(seed, 3, MAIL_PASSWORD_WORDS.len())];
+    let password_number = 1000 + mix(seed, 4) % 9000;
+    let password_symbol = MAIL_PASSWORD_SYMBOLS[pick_index(seed, 5, MAIL_PASSWORD_SYMBOLS.len())];
+    let access_password = match password_pattern {
+        0 => format!("{first_word}-{second_word}{password_number}{password_symbol}"),
+        1 => format!("{first_word}{password_number}{password_symbol}{second_word}"),
+        2 => format!("{first_word}{password_symbol}{password_number}-{second_word}"),
+        _ => format!("{first_word}{second_word}-{password_number}{password_symbol}"),
     };
-    let local = address.split('@').next().unwrap_or(user).to_string();
+    let (vendor, vendor_email) = MAIL_VENDORS[pick_index(seed, 6, MAIL_VENDORS.len())];
+    let invoice_number = 10_000 + u32::try_from(mix(seed, 7) % 90_000).unwrap_or(0);
+    let amount_cents = 250_000 + mix(seed, 8) % 1_250_000;
+    let overdue_days = 7 + u8::try_from(mix(seed, 9) % 24).unwrap_or(0);
+    let cron_script = BACKUP_SCRIPTS[pick_index(seed, 10, BACKUP_SCRIPTS.len())];
+    let first_database = pick_index(seed, 11, MAIL_DATABASES.len());
+    let second_database = (first_database + 1 + pick_index(seed, 12, MAIL_DATABASES.len() - 1))
+        % MAIL_DATABASES.len();
+    let dump_size = DUMP_SIZES[pick_index(seed, 13, DUMP_SIZES.len())];
+    let backup_host_number = 1 + mix(seed, 14) % 12;
+    let backup_duration = 120 + u16::try_from(mix(seed, 15) % 781).unwrap_or(0);
+    let (database_user, credential_path) =
+        DATABASE_ACCOUNTS[pick_index(seed, 16, DATABASE_ACCOUNTS.len())];
+    let database_age = 3 * 3_600 + i64::try_from(mix(seed, 17) % 1_801).unwrap_or(0);
+    let sent_age = database_age + 1_800 + i64::try_from(mix(seed, 18) % 3_601).unwrap_or(0);
+    let ages = [
+        12 * 86_400 + i64::try_from(mix(seed, 19) % 86_400).unwrap_or(0),
+        5 * 86_400 + i64::try_from(mix(seed, 20) % 86_400).unwrap_or(0),
+        86_400 + i64::try_from(mix(seed, 21) % 43_200).unwrap_or(0),
+        database_age,
+        sent_age,
+    ];
+    let message_ids = [
+        format!("vpn-{:05}", mix(seed, 22) % 100_000),
+        format!("inv-{:05}", mix(seed, 23) % 100_000),
+        format!("cron-{:05}", mix(seed, 24) % 100_000),
+        format!("db-{:05}", mix(seed, 25) % 100_000),
+        format!("sent-{:05}", mix(seed, 26) % 100_000),
+    ];
+
+    MailboxContent {
+        account_local: local,
+        colleague_name,
+        colleague_email: format!("{colleague_local}@{domain}"),
+        access_kind,
+        access_subject,
+        access_label,
+        access_host: format!("{access_prefix}.{domain}"),
+        access_password,
+        vendor,
+        vendor_email,
+        invoice_number,
+        invoice_amount: format!("USD {}.{:02}", amount_cents / 100, amount_cents % 100),
+        overdue_days,
+        cron_script,
+        databases: format!(
+            "{}, {}",
+            MAIL_DATABASES[first_database], MAIL_DATABASES[second_database]
+        ),
+        dump_size,
+        backup_host: format!("backup{backup_host_number:02}.{domain}"),
+        backup_duration,
+        database_user,
+        credential_path,
+        ages,
+        message_ids,
+    }
+}
+
+fn default_mailboxes(user: &str, domain: &str, now: i64, seed: u64) -> Vec<Mailbox> {
+    let validity = (now - 90 * 86_400).max(1) as u32;
+    let domain = safe_mail_text(domain);
+    let address = mailbox_address(user, &domain);
+    let local = address.split('@').next().unwrap_or(&address).to_string();
+    let content = mailbox_content(seed, &local, &domain);
     let message = |from: &str, to: &str, subject: &str, age: i64, id: &str, body: &str| {
         let when = now - age;
         let text = format!(
@@ -925,52 +1141,67 @@ fn default_mailboxes(user: &str, domain: &str, now: i64) -> Vec<Mailbox> {
     let (raw, date) = message(
         &format!("IT Support <it-support@{domain}>"),
         &address,
-        "Your VPN account is ready",
-        12 * 86_400 + 3_721,
-        "vpn-4471",
+        content.access_subject,
+        content.ages[0],
+        &content.message_ids[0],
         &format!(
-            "Hi {local},\n\nYour VPN account has been provisioned.\n\n  Gateway:  vpn.{domain}\n  Username: {local}\n  Password: Vpn-Temp-4471!\n\nPlease change the temporary password after your first login.\n\nThanks,\nIT Support"
+            "Hi {account_local},\n\nYour {} access has been provisioned.\n\n  {}:  {}\n  Username: {account_local}\n  Password: {}\n\nPlease change the temporary password after your first login.\n\nThanks,\nIT Support",
+            content.access_kind,
+            content.access_label,
+            content.access_host,
+            content.access_password,
+            account_local = content.account_local
         ),
     );
     inbox.add(raw, seen(), date);
     let (raw, date) = message(
-        &format!("Accounts Payable <billing@{domain}>"),
+        &format!("{} <{}@{domain}>", content.vendor, content.vendor_email),
         &address,
-        "Invoice INV-20431 is overdue",
-        5 * 86_400 + 18_000,
-        "inv-20431",
-        "Hello,\n\nOur records show that invoice INV-20431 (USD 4,860.00) is 15 days overdue.\nThe remittance details are unchanged. Please confirm the payment date.\n\nRegards,\nAccounts Payable",
+        &format!("Invoice {} is overdue", content.invoice_number),
+        content.ages[1],
+        &content.message_ids[1],
+        &format!(
+            "Hello,\n\nOur records show that invoice {} ({}) is {} days overdue.\nThe remittance details are unchanged. Please confirm the payment date.\n\nRegards,\n{}",
+            content.invoice_number, content.invoice_amount, content.overdue_days, content.vendor
+        ),
     );
     inbox.add(raw, Vec::new(), date);
     let (raw, date) = message(
         &format!("Cron Daemon <root@{domain}>"),
         &format!("root@{domain}"),
-        "Cron <root@backup> /usr/local/bin/db-backup.sh",
-        86_400 + 7_200,
-        "cron-88123",
+        &format!("Cron <root@backup> {}", content.cron_script),
+        content.ages[2],
+        &content.message_ids[2],
         &format!(
-            "db-backup: dumped wordpress, shop (2.1G) to /var/backups/mysql/\ndb-backup: rsync to backup01.{domain}:/srv/backups ok\ndb-backup: finished in 412s"
+            "db-backup: dumped {} ({}) to /var/backups/mysql/\ndb-backup: rsync to {}:/srv/backups ok\ndb-backup: finished in {}s",
+            content.databases, content.dump_size, content.backup_host, content.backup_duration
         ),
     );
     inbox.add(raw, seen(), date);
     let (raw, date) = message(
-        &format!("Dana Whitfield <dana.whitfield@{domain}>"),
+        &format!("{} <{}>", content.colleague_name, content.colleague_email),
         &address,
         "Re: database access",
-        3 * 3_600,
-        "dw-5520",
-        "The production DB user is wp_admin; the password is in /root/.my.cnf on the web\nserver. Please don't paste it into the ticket this time.\n\nDana",
+        content.ages[3],
+        &content.message_ids[3],
+        &format!(
+            "The production DB user is {}; the password is in {} on the web\nserver. Please don't paste it into the ticket this time.\n\n{}",
+            content.database_user, content.credential_path, content.colleague_name
+        ),
     );
     inbox.add(raw, Vec::new(), date);
 
     let mut sent = Mailbox::new("Sent", Some(r"\Sent"), validity);
     let (raw, date) = message(
         &address,
-        &format!("Dana Whitfield <dana.whitfield@{domain}>"),
+        &format!("{} <{}>", content.colleague_name, content.colleague_email),
         "database access",
-        4 * 3_600,
-        "sent-3391",
-        "Hi Dana, which account should I use for the production database?",
+        content.ages[4],
+        &content.message_ids[4],
+        &format!(
+            "Hi {}, which account should I use for the production database?",
+            content.colleague_name
+        ),
     );
     sent.add(raw, seen(), date);
 
@@ -2225,6 +2456,134 @@ mod tests {
     }
 
     #[test]
+    fn mailbox_content_is_stable_except_for_current_dates() {
+        fn raw_mailboxes(mailboxes: &[Mailbox]) -> Vec<Vec<Vec<u8>>> {
+            mailboxes
+                .iter()
+                .map(|mailbox| {
+                    mailbox
+                        .messages
+                        .iter()
+                        .map(|message| message.raw.clone())
+                        .collect()
+                })
+                .collect()
+        }
+
+        fn without_dates(mailboxes: &[Mailbox]) -> Vec<Vec<Vec<Vec<u8>>>> {
+            mailboxes
+                .iter()
+                .map(|mailbox| {
+                    mailbox
+                        .messages
+                        .iter()
+                        .map(|message| {
+                            message
+                                .raw
+                                .split(|byte| *byte == b'\n')
+                                .filter(|line| !line.starts_with(b"Date:"))
+                                .map(<[u8]>::to_vec)
+                                .collect()
+                        })
+                        .collect()
+                })
+                .collect()
+        }
+
+        let now = 1_800_000_000;
+        let first = default_mailboxes("analyst", "mail.localdomain", now, 0x1234_5678);
+        let same = default_mailboxes("analyst", "mail.localdomain", now, 0x1234_5678);
+        assert_eq!(raw_mailboxes(&first), raw_mailboxes(&same));
+
+        let later = default_mailboxes("analyst", "mail.localdomain", now + 3_600, 0x1234_5678);
+        assert_eq!(without_dates(&first), without_dates(&later));
+        assert_ne!(
+            first[0].messages[0].internal_date,
+            later[0].messages[0].internal_date
+        );
+    }
+
+    #[test]
+    fn mailbox_content_changes_with_host_and_login_address() {
+        let active_persona = persona::get();
+        let alice = mailbox_address("alice", "mail.localdomain");
+        let original_seed = mailbox_seed("mx-1", &active_persona, &alice);
+        let other_host_seed = mailbox_seed("mx-2", &active_persona, &alice);
+        let bob = mailbox_address("bob", "mail.localdomain");
+        let other_user_seed = mailbox_seed("mx-1", &active_persona, &bob);
+
+        let original = mailbox_content(original_seed, "alice", "mail.localdomain");
+        let other_host = mailbox_content(other_host_seed, "alice", "mail.localdomain");
+        assert_ne!(original, other_host);
+        assert_ne!(original.message_ids, other_host.message_ids);
+        let other_user = mailbox_content(other_user_seed, "bob", "mail.localdomain");
+        assert_ne!(original, other_user);
+        assert_ne!(original.message_ids, other_user.message_ids);
+    }
+
+    #[test]
+    fn mailbox_variants_are_reachable_and_keep_the_existing_layout() {
+        let mut access_kinds = std::collections::HashSet::new();
+        let mut colleagues = std::collections::HashSet::new();
+
+        for seed in 0..10_000 {
+            let content = mailbox_content(seed, "analyst", "mail.localdomain");
+            access_kinds.insert(content.access_kind);
+            colleagues.insert(content.colleague_name);
+
+            let mailboxes = default_mailboxes("analyst", "mail.localdomain", 1_800_000_000, seed);
+            assert_eq!(mailboxes.len(), 5);
+            assert_eq!(mailboxes[0].name, "INBOX");
+            assert_eq!(mailboxes[0].messages.len(), 4);
+            assert_eq!(
+                mailboxes[0]
+                    .messages
+                    .iter()
+                    .map(|message| message.has_flag(r"\Seen"))
+                    .collect::<Vec<_>>(),
+                vec![true, false, true, false]
+            );
+            assert!(mailboxes[1].messages.is_empty());
+            assert_eq!(mailboxes[2].name, "Sent");
+            assert_eq!(mailboxes[2].messages.len(), 1);
+            assert!(
+                mailboxes[3..]
+                    .iter()
+                    .all(|mailbox| mailbox.messages.is_empty())
+            );
+        }
+
+        assert_eq!(access_kinds.len(), ACCESS_TYPES.len());
+        assert_eq!(colleagues.len(), MAIL_COLLEAGUES.len());
+    }
+
+    #[test]
+    fn attacker_username_cannot_inject_mail_headers() {
+        let mailboxes = default_mailboxes(
+            "analyst\r\nBcc: victim@example.test",
+            "mail.localdomain",
+            1_800_000_000,
+            42,
+        );
+
+        for message in mailboxes.iter().flat_map(|mailbox| &mailbox.messages) {
+            let headers = String::from_utf8_lossy(&message.raw)
+                .split("\r\n\r\n")
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            assert_eq!(
+                headers
+                    .lines()
+                    .filter(|line| line.starts_with("To:"))
+                    .count(),
+                1
+            );
+            assert!(!headers.lines().any(|line| line.starts_with("Bcc:")));
+        }
+    }
+
+    #[test]
     fn envelopes_quote_addresses() {
         let raw = b"Date: x\r\nSubject: Hi \"there\"\r\nFrom: \"Doe, Jane\" <jane@example.test>\r\nTo: a@b.test, Bob <bob@c.test>\r\n\r\nbody";
         let mut out = Vec::new();
@@ -2238,6 +2597,12 @@ mod tests {
     #[tokio::test]
     async fn login_list_select_fetch_and_logout() {
         let path = temp_log();
+        let test_settings = settings(&path);
+        let domain = test_settings.domain();
+        let address = mailbox_address("admin", &domain);
+        let active_persona = persona::get();
+        let seed = mailbox_seed(&test_settings.hostname, &active_persona, &address);
+        let content = mailbox_content(seed, "admin", &domain);
         let (mut client, task) = start(&path).await;
         assert!(
             client
@@ -2277,7 +2642,7 @@ mod tests {
             )
             .await;
         assert!(fetch.contains("* 1 FETCH (UID 1 FLAGS (\\Seen) BODY[HEADER.FIELDS (SUBJECT)] {"));
-        assert!(fetch.contains("Subject: Your VPN account is ready\r\n\r\n"));
+        assert!(fetch.contains(&format!("Subject: {}\r\n\r\n", content.access_subject)));
         assert!(fetch.contains("* 4 FETCH (UID 4 FLAGS () "));
         let body = client.send("a7", "UID FETCH 2 (BODY[TEXT])").await;
         assert!(body.starts_with("* 2 FETCH (UID 2 BODY[TEXT] {"), "{body}");
@@ -2288,13 +2653,21 @@ mod tests {
             "* SEARCH 4\r\na8 OK Search completed (0.001 + 0.000 secs).\r\n"
         );
         let search = client
-            .send("a9", "UID SEARCH OR SUBJECT invoice FROM dana")
+            .send(
+                "a9",
+                &format!(
+                    "UID SEARCH OR SUBJECT invoice FROM {}",
+                    content.colleague_email.split_once('@').unwrap().0
+                ),
+            )
             .await;
         assert!(search.starts_with("* SEARCH 2 4\r\n"), "{search}");
         let envelope = client.send("b1", "FETCH 4 (ENVELOPE BODYSTRUCTURE)").await;
-        assert!(
-            envelope.contains("(\"Dana Whitfield\" NIL \"dana.whitfield\" \"mail.localdomain\")")
-        );
+        let (colleague_local, colleague_domain) = content.colleague_email.split_once('@').unwrap();
+        assert!(envelope.contains(&format!(
+            "(\"{}\" NIL \"{}\" \"{}\")",
+            content.colleague_name, colleague_local, colleague_domain
+        )));
         assert!(envelope.contains("BODYSTRUCTURE (\"text\" \"plain\""));
 
         let logout = client.send("z", "LOGOUT").await;

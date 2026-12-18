@@ -1,10 +1,9 @@
 //! Fuzzing entry points for every service an attacker can reach.
 //!
-//! Each function takes the raw bytes a client sends and plays them into the
-//! real connection handler over an in-memory pipe, so the whole protocol state
-//! machine is exercised (framing, parsing, authentication, the fake mailbox,
-//! SQL engine and shell), not just isolated parsers. Responses are drained and
-//! discarded, events are formatted and dropped.
+//! Each function takes the raw bytes a client sends and exercises its real
+//! protocol handler or parser (framing, parsing, authentication, the fake
+//! mailbox, SQL engine, shell and DNS response builder). Responses are drained
+//! and discarded, events are formatted and dropped.
 //!
 //! A handler that panics, hangs, or allocates without bound on some input is a
 //! bug: owl runs on the open internet and every connection is hostile.
@@ -281,6 +280,11 @@ pub fn shell(data: &[u8]) {
     }
 }
 
+/// Authoritative DNS message parsing and response construction over raw wire bytes.
+pub fn dns(data: &[u8]) {
+    crate::services::dns::fuzz(data);
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -288,12 +292,13 @@ mod tests {
 
     type Target = fn(&[u8]);
 
-    const TARGETS: [(&str, Target); 5] = [
+    const TARGETS: [(&str, Target); 6] = [
         ("http", super::http),
         ("mysql", super::mysql),
         ("imap", super::imap),
         ("smtp", super::smtp),
         ("shell", super::shell),
+        ("dns", super::dns),
     ];
 
     /// Mutations per seed in the stable smoke run. The real fuzzing happens
