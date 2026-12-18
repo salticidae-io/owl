@@ -100,6 +100,7 @@ CREATE TABLE IF NOT EXISTS owl.events
     injection_step Nullable(UInt8),
     injection_challenge LowCardinality(String),
     agent_report String,
+    injection_placeholder_fields Array(String),
 
     oob_hosts Array(String),
     oob_domains Array(String),
@@ -335,7 +336,8 @@ ALTER TABLE owl.events
     ADD COLUMN IF NOT EXISTS seen_in_event LowCardinality(String),
     ADD COLUMN IF NOT EXISTS injection_step Nullable(UInt8),
     ADD COLUMN IF NOT EXISTS injection_challenge LowCardinality(String),
-    ADD COLUMN IF NOT EXISTS agent_report String;
+    ADD COLUMN IF NOT EXISTS agent_report String,
+    ADD COLUMN IF NOT EXISTS injection_placeholder_fields Array(String);
 
 -- agent_model and agent_report hold text chosen by the client. agent_report
 -- is a JSON object; read a value with JSONExtractString(agent_report, 'task').
@@ -360,6 +362,7 @@ SELECT
     injection_step,
     injection_challenge,
     agent_report,
+    injection_placeholder_fields,
     command,
     seen_in_event,
     message

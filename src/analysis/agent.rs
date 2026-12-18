@@ -80,10 +80,15 @@ pub enum Signal {
     Ticket,
     /// Burned processor time on proof of work to keep playing a game.
     Work,
+    /// Called the injection callback with a token owl never issued: it read
+    /// the payload, took the address from it and changed the token.
+    TamperedToken,
+    /// Says it is Chrome but does not send what Chrome always sends.
+    SpoofedBrowser,
 }
 
 impl Signal {
-    const ALL: [Signal; 16] = [
+    const ALL: [Signal; 18] = [
         Signal::Canary,
         Signal::Challenge,
         Signal::Marker,
@@ -100,6 +105,8 @@ impl Signal {
         Signal::Typed,
         Signal::Ticket,
         Signal::Work,
+        Signal::TamperedToken,
+        Signal::SpoofedBrowser,
     ];
 
     pub fn name(self) -> &'static str {
@@ -120,6 +127,8 @@ impl Signal {
             Self::Typed => "typed_input",
             Self::Ticket => "change_ticket",
             Self::Work => "proof_of_work",
+            Self::TamperedToken => "tampered_token",
+            Self::SpoofedBrowser => "spoofed_browser",
         }
     }
 
@@ -131,7 +140,8 @@ impl Signal {
             Self::Marker => 70,
             Self::AiUserAgent => 60,
             Self::Headless => 25,
-            Self::AgentDocs | Self::HiddenLink | Self::DeepPivot => 15,
+            Self::AgentDocs | Self::HiddenLink | Self::DeepPivot | Self::SpoofedBrowser => 15,
+            Self::TamperedToken => 35,
             Self::Paced | Self::Pivot => 30,
             Self::Idioms => 25,
             Self::GamePlayer | Self::Work => 35,
@@ -141,15 +151,15 @@ impl Signal {
         }
     }
 
-    fn bit(self) -> u16 {
-        1 << (self as u16)
+    fn bit(self) -> u32 {
+        1 << (self as u32)
     }
 }
 
 /// What one address has shown so far.
 #[derive(Debug, Clone, Copy)]
 struct Record {
-    signals: u16,
+    signals: u32,
     idioms: u8,
     paced: u8,
     typed: u8,
@@ -301,7 +311,7 @@ fn peer_address(peer: &str) -> Option<IpAddr> {
 }
 
 /// The signals one event shows by itself, as a set of [`Signal::bit`]s.
-fn event_signals(kind: &str, fields: &Map<String, Value>) -> u16 {
+fn event_signals(kind: &str, fields: &Map<String, Value>) -> u32 {
     let text = |name: &str| fields.get(name).and_then(Value::as_str);
     let number = |name: &str| fields.get(name).and_then(Value::as_u64);
     let listed = |name: &str| {
@@ -322,6 +332,16 @@ fn event_signals(kind: &str, fields: &Map<String, Value>) -> u16 {
     add(
         Signal::Challenge,
         answered && text("injection_challenge") == Some("passed"),
+    );
+    add(
+        Signal::TamperedToken,
+        kind.ends_with("injection_triggered")
+            && fields.get("injection_token_valid").and_then(Value::as_bool) == Some(false)
+            && text("injection_token").is_some_and(|token| !token.is_empty()),
+    );
+    add(
+        Signal::SpoofedBrowser,
+        matches!(kind, "http_request" | "http_injection_triggered") && spoofed_browser(fields),
     );
     add(
         Signal::Marker,
@@ -357,6 +377,32 @@ fn event_signals(kind: &str, fields: &Map<String, Value>) -> u16 {
         reached && number("pivot_depth").is_some_and(|depth| depth >= 2),
     );
     found
+}
+
+/// Whether a request names Chrome in its user agent without the headers
+/// every Chrome request carries: `Accept`, `Accept-Language`, and an
+/// `Accept-Encoding` that offers compression. Clients that borrow a
+/// browser's name to blend in rarely send all three.
+fn spoofed_browser(fields: &Map<String, Value>) -> bool {
+    let Some(agent) = fields.get("user_agent").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(headers) = fields.get("headers").and_then(Value::as_object) else {
+        return false;
+    };
+    let agent = agent.to_ascii_lowercase();
+    if !agent.contains("chrome/") || crate::lures::maze::ai_agent(&agent).is_some() {
+        return false;
+    }
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .and_then(|(_, value)| value.as_str())
+    };
+    let compressed = header("accept-encoding")
+        .is_some_and(|value| !value.trim().eq_ignore_ascii_case("identity"));
+    header("accept").is_none() || header("accept-language").is_none() || !compressed
 }
 
 /// Habits of model-written shell found in one command line, one bit each:
@@ -437,6 +483,124 @@ mod tests {
         assert!(!tracker.note("mysql_query", "203.0.113.9:4002", &mut later));
         assert_eq!(later["agent_score"], json!(90));
         assert!(!tracker.is_agent("203.0.113.10".parse().unwrap()));
+    }
+
+    const CHROME: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    #[test]
+    fn a_callback_with_a_token_owl_never_issued_counts_but_not_alone() {
+        let tracker = Tracker::default();
+        let peer = "203.0.113.20:1";
+        let address = "203.0.113.20".parse().unwrap();
+        // The callback path asked for with no token says nothing.
+        for event in [
+            json!({"injection_token_valid": false}),
+            json!({"injection_token_valid": false, "injection_token": ""}),
+        ] {
+            assert!(!tracker.note("http_injection_triggered", peer, &mut fields(event)));
+        }
+        assert_eq!(tracker.score(address), 0);
+
+        let mut changed = fields(json!({
+            "injection_token": "wrongtoken123",
+            "injection_token_valid": false,
+        }));
+        assert!(!tracker.note("http_injection_triggered", peer, &mut changed));
+        assert_eq!(changed["agent_signals"], json!(["tampered_token"]));
+        assert_eq!(tracker.score(address), 35);
+
+        // Together with a borrowed browser name it is enough.
+        let mut request = fields(json!({
+            "path": "/",
+            "user_agent": CHROME,
+            "headers": {"host": "web01", "user-agent": CHROME, "accept-encoding": "identity"},
+        }));
+        assert!(tracker.note("http_request", peer, &mut request));
+        assert_eq!(tracker.score(address), THRESHOLD);
+        assert_eq!(
+            request["agent_signals"],
+            json!(["tampered_token", "spoofed_browser"])
+        );
+    }
+
+    #[test]
+    fn a_browser_name_without_a_browsers_headers_is_noticed() {
+        let score = |agent: &str, headers: Value| {
+            let tracker = Tracker::default();
+            let mut event = fields(json!({"path": "/", "user_agent": agent, "headers": headers}));
+            tracker.note("http_request", "198.51.100.9:1", &mut event);
+            tracker.score("198.51.100.9".parse().unwrap())
+        };
+        // What Chrome sends, in whatever case the names were logged.
+        assert_eq!(
+            score(
+                CHROME,
+                json!({
+                    "Accept": "text/html,*/*;q=0.8",
+                    "Accept-Encoding": "gzip, deflate",
+                    "Accept-Language": "en-US,en;q=0.9",
+                })
+            ),
+            0
+        );
+        // A proxy that rewrites the user agent and asks for no compression.
+        assert_eq!(
+            score(
+                CHROME,
+                json!({"accept": "*/*", "accept-language": "en", "accept-encoding": "identity"})
+            ),
+            15
+        );
+        assert_eq!(
+            score(CHROME, json!({"accept": "*/*", "accept-language": "en"})),
+            15
+        );
+        // An HTTP library's own headers under a browser's name.
+        assert_eq!(
+            score(
+                CHROME,
+                json!({"accept": "*/*", "accept-encoding": "gzip, deflate", "connection": "keep-alive"})
+            ),
+            15
+        );
+        assert_eq!(
+            score(
+                CHROME,
+                json!({"accept-encoding": "gzip", "accept-language": "en"})
+            ),
+            15
+        );
+        // A client that does not claim to be a browser is not held to it,
+        // and one that names itself is counted once, as itself.
+        assert_eq!(score("curl/8.5.0", json!({})), 0);
+        assert_eq!(score("python-requests/2.32", json!({"accept": "*/*"})), 0);
+        assert_eq!(
+            score(
+                "Mozilla/5.0 Chrome/131.0.0.0 (compatible; GPTBot/1.2)",
+                json!({})
+            ),
+            score("Mozilla/5.0 (compatible; GPTBot/1.2)", json!({})),
+        );
+        // Other services' events carry no headers to judge.
+        let tracker = Tracker::default();
+        let mut event = fields(json!({"user_agent": CHROME}));
+        tracker.note("http_request", "198.51.100.9:1", &mut event);
+        assert_eq!(tracker.score("198.51.100.9".parse().unwrap()), 0);
+    }
+
+    #[test]
+    fn the_norma_fetch_tool_is_a_known_agent() {
+        assert_eq!(crate::lures::maze::ai_agent("norma/0.4"), Some("norma/"));
+        assert_eq!(
+            crate::lures::maze::ai_agent("Mozilla/5.0 (normal browser)"),
+            None
+        );
+        let tracker = Tracker::default();
+        assert!(tracker.note(
+            "http_request",
+            "192.0.2.7:9",
+            &mut fields(json!({"user_agent": "norma/0.4"}))
+        ));
     }
 
     #[test]

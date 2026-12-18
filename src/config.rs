@@ -328,6 +328,7 @@ struct HttpFileConfig {
 struct InjectionFileConfig {
     enabled: Option<bool>,
     rate: Option<f64>,
+    error_rate: Option<f64>,
     responses_file: Option<PathBuf>,
     tokens_file: Option<PathBuf>,
     callback_path: Option<String>,
@@ -477,6 +478,9 @@ pub struct Cli {
     /// Fraction of eligible responses that carry a payload (0 < rate <= 1)
     #[arg(long)]
     http_injection_rate: Option<f64>,
+    /// Fraction of error pages that carry a payload (0 <= rate <= 1)
+    #[arg(long)]
+    http_injection_error_rate: Option<f64>,
     /// YAML responses file (default: injection-responses.yaml in the working directory)
     #[arg(long)]
     http_injection_responses: Option<PathBuf>,
@@ -1034,6 +1038,9 @@ impl Config {
                     if let Some(value) = section.rate {
                         injection.rate = value;
                     }
+                    if let Some(value) = section.error_rate {
+                        injection.error_rate = value;
+                    }
                     if let Some(value) = section.responses_file {
                         // Relative to the main config file, like an include.
                         let base = path.parent().unwrap_or_else(|| std::path::Path::new(""));
@@ -1330,6 +1337,9 @@ impl Config {
         }
         if let Some(value) = cli.http_injection_rate {
             injection.rate = value;
+        }
+        if let Some(value) = cli.http_injection_error_rate {
+            injection.error_rate = value;
         }
         if let Some(value) = cli.http_injection_responses {
             injection_responses_file = Some(value);
@@ -1711,6 +1721,9 @@ impl Config {
         let http_injection = if injection_enabled {
             if !(injection.rate.is_finite() && injection.rate > 0.0 && injection.rate <= 1.0) {
                 return Err("HTTP injection rate must be greater than 0 and at most 1".into());
+            }
+            if !(injection.error_rate.is_finite() && (0.0..=1.0).contains(&injection.error_rate)) {
+                return Err("HTTP injection error rate must be between 0 and 1".into());
             }
             if let Some(path) = &injection.callback_path {
                 crate::lures::injection::validate_callback_path(path)?;
@@ -2743,6 +2756,8 @@ mod tests {
                 &responses_arg,
                 "--http-injection-rate",
                 "0.25",
+                "--http-injection-error-rate",
+                "0",
                 "--http-injection-callback",
                 "/api/verify",
                 "--http-injection-placement",
@@ -2755,6 +2770,7 @@ mod tests {
         .unwrap();
         let injection = config.http_injection.unwrap();
         assert_eq!(injection.rate, 0.25);
+        assert_eq!(injection.error_rate, 0.0);
         assert_eq!(injection.callback_path.as_deref(), Some("/api/verify"));
         assert_eq!(injection.placements, vec![Placement::Html, Placement::Env]);
         assert_eq!(injection.templates, vec!["one {url}", "two {url}"]);
@@ -2767,7 +2783,7 @@ mod tests {
         let main = dir.join("owl.yaml");
         std::fs::write(
             &main,
-            "http:\n  injection:\n    enabled: true\n    rate: 0.5\n    responses_file: responses.yaml\n    tokens_file: /state/tokens.jsonl\n    placements: [robots, llms_txt, motd]\n",
+            "http:\n  injection:\n    enabled: true\n    rate: 0.5\n    error_rate: 0.05\n    responses_file: responses.yaml\n    tokens_file: /state/tokens.jsonl\n    placements: [robots, llms_txt, motd]\n",
         )
         .unwrap();
         let main_arg = main.to_string_lossy().into_owned();
@@ -2776,6 +2792,7 @@ mod tests {
             .http_injection
             .unwrap();
         assert_eq!(injection.rate, 0.5);
+        assert_eq!(injection.error_rate, 0.05);
         assert_eq!(injection.templates, vec!["one {url}", "two {url}"]);
         assert_eq!(
             injection.tokens_file,

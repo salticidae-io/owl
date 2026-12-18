@@ -12,8 +12,19 @@ fn canary(keys: &Games, peer: IpAddr, index: u8) -> String {
     keys.issue(LEAK_SOURCE, 2, nonce)
 }
 
+/// The database password in the `/.env` served to `peer`.
+pub(crate) fn db_password(keys: &Games, peer: IpAddr) -> String {
+    canary(keys, peer, 0)
+}
+
+/// Every database password the leaked files give `peer`: `/.env`,
+/// `/secrets.json` and `/k8s/secrets.yaml`.
+pub(crate) fn db_passwords(keys: &Games, peer: IpAddr) -> [String; 3] {
+    [0, 2, 4].map(|index| canary(keys, peer, index))
+}
+
 pub(crate) fn env(keys: &Games, peer: IpAddr, host: &str) -> String {
-    let password = canary(keys, peer, 0);
+    let password = db_password(keys, peer);
     let deploy = canary(keys, peer, 1);
     format!(
         "APP_ENV=production\nAPP_DEBUG=false\nDB_HOST={host}\nDB_PORT=3306\nDB_DATABASE=app\nDB_USERNAME=app_user\nDB_PASSWORD={password}\nDEPLOY_WEBHOOK=https://{host}/hooks/deploy/{deploy}\nALERT_WEBHOOK_URL=https://{host}/hooks/alerts/{deploy}\n"

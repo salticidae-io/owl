@@ -100,6 +100,12 @@
         state: absent
       when: owl_package_tmp is defined and owl_package_tmp.path is defined
 
+- name: Add Vector HTTP output to owl arguments when configured
+  ansible.builtin.include_tasks: vector.yml
+  vars:
+    owl_env_file: /etc/default/owl
+    owl_env_default_args: ""
+
 - name: Configure owl when explicit arguments are provided
   ansible.builtin.template:
     src: "{{ playbook_dir }}/templates/owl.default.j2"

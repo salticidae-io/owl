@@ -4,6 +4,8 @@ all:
     ansible_user: ubuntu
     ansible_port: 22
     owl_version: latest
+    # Optional HTTP endpoint for forwarding owl events to Vector.
+    # owl_vector_http_url: https://vector.example.com:8912
   children:
     owl:
       hosts:

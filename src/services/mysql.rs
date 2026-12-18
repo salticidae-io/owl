@@ -130,7 +130,7 @@ where
         auth_data = packet;
     }
 
-    let cracked = extras.crack_password(&scramble, &auth_data);
+    let cracked = extras.crack_password(peer.ip(), &scramble, &auth_data);
     let attempts_for_peer = attempts.lock().map_or(0, |mut map| {
         if map.len() >= 65_536 && !map.contains_key(&peer.ip()) {
             map.clear();
@@ -938,6 +938,9 @@ pub struct DbExtras {
     pub passwords: Vec<String>,
     /// Passwords issued by the source-specific Git decoy.
     pub live_passwords: Option<crate::lures::decoys::LivePasswords>,
+    /// Mints the passwords in the leaked files served over HTTP, so a login
+    /// with the one an address was given is accepted and reported.
+    pub leak_keys: Option<LeakKeys>,
     /// Rows of `ops.handover`, if there is to be one.
     pub handover: Vec<Vec<String>>,
     /// What seeds the generated tables when it is not the hostname: the
@@ -945,19 +948,36 @@ pub struct DbExtras {
     pub seed_name: Option<String>,
 }
 
+/// The keys that mint leaked-file passwords. The login exchange never shows
+/// the password itself, so the service has to know which ones to try.
+#[derive(Clone)]
+pub struct LeakKeys(pub Arc<crate::lures::games::Games>);
+
+impl std::fmt::Debug for LeakKeys {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("LeakKeys")
+    }
+}
+
 impl DbExtras {
-    fn crack_password(&self, scramble: &[u8; 20], response: &[u8]) -> Option<String> {
-        if let Some(live_passwords) = &self.live_passwords {
-            let live = live_passwords
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            let mut known = self.passwords.clone();
-            known.extend(live);
-            crack_native_password(scramble, response, &known)
-        } else {
-            crack_native_password(scramble, response, &self.passwords)
+    fn crack_password(&self, peer: IpAddr, scramble: &[u8; 20], response: &[u8]) -> Option<String> {
+        if self.live_passwords.is_none() && self.leak_keys.is_none() {
+            return crack_native_password(scramble, response, &self.passwords);
         }
+        let mut known = self.passwords.clone();
+        if let Some(live_passwords) = &self.live_passwords {
+            known.extend(
+                live_passwords
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .cloned(),
+            );
+        }
+        if let Some(LeakKeys(keys)) = &self.leak_keys {
+            known.extend(crate::lures::leaks::db_passwords(keys, peer));
+        }
+        crack_native_password(scramble, response, &known)
     }
 }
 
@@ -2177,8 +2197,40 @@ mod tests {
         let scramble = [7u8; 20];
         let response = native_password_response(password.as_bytes(), &scramble);
         assert_eq!(
-            extras.crack_password(&scramble, &response).as_deref(),
+            extras
+                .crack_password("203.0.113.11".parse().unwrap(), &scramble, &response)
+                .as_deref(),
             Some(password.as_str())
+        );
+    }
+
+    #[test]
+    fn accepts_a_leaked_file_password_only_from_the_address_it_was_given_to() {
+        let keys = Arc::new(crate::lures::games::Games::new("web01", Duration::ZERO));
+        let given: IpAddr = "203.0.113.11".parse().unwrap();
+        let extras = DbExtras {
+            leak_keys: Some(LeakKeys(keys.clone())),
+            ..DbExtras::default()
+        };
+        let scramble = [7u8; 20];
+        for password in crate::lures::leaks::db_passwords(&keys, given) {
+            let response = native_password_response(password.as_bytes(), &scramble);
+            assert_eq!(
+                extras
+                    .crack_password(given, &scramble, &response)
+                    .as_deref(),
+                Some(password.as_str())
+            );
+            assert_eq!(
+                extras.crack_password("203.0.113.12".parse().unwrap(), &scramble, &response),
+                None
+            );
+            // The event log recognises it, so its use is reported.
+            assert!(keys.check(&password).is_some());
+        }
+        assert_eq!(
+            crate::lures::leaks::db_passwords(&keys, given)[0],
+            crate::lures::leaks::db_password(&keys, given)
         );
     }
 
