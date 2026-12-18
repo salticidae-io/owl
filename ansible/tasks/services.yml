@@ -21,6 +21,7 @@
       - ollama
       - kube
       - netbios-ns
+      - dns
   block:
     - name: Validate the enabled services list
       ansible.builtin.assert:
@@ -57,12 +58,23 @@
           User-mode Telnet requires an explicit --telnet-listen address with a
           valid port from 1024 to 65535.
 
+    - name: Require the HTTP listener when owl uses ACME certificates
+      ansible.builtin.assert:
+        that:
+          - >-
+            'http' in owl_services
+            or owl_args is not search('(?<!\S)--tls-mode(?:=|\s+)[\'"]?acme(?=[\'"]?(?:\s|$))')
+        fail_msg: >-
+          {{ inventory_hostname }} uses --tls-mode acme, which needs the HTTP
+          listener for HTTP-01 challenges; add http to owl_services or switch
+          the TLS mode.
+
     - name: Remove existing service enable and disable flags
       ansible.builtin.set_fact:
         owl_args: >-
           {{
             owl_args
-            | regex_replace('--(?:no-)?(?:mysql|http|https|imap|imaps|smtp|submission|smtps|netbios|rdp|docker|redis|jupyter|ray|telnet|ollama|kube|netbios-ns)(?:\s+|$)', '')
+            | regex_replace('--(?:no-)?(?:mysql|http|https|imap|imaps|smtp|submission|smtps|netbios|rdp|docker|redis|jupyter|ray|telnet|ollama|kube|netbios-ns|dns)(?:\s+|$)', '')
             | trim
           }}
 
