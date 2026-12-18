@@ -303,6 +303,7 @@ forwards the result. Probing back can reveal the sensor, so combine it with
 | `--web-server nginx\|apache` | `nginx` | Web server persona |
 | `--http-injection` / `--no-http-injection` | off | Add prompt-injection canaries to HTTP(S) bait responses and the SSH shell (see below) |
 | `--http-injection-rate R` | `1.0` | Fraction of eligible responses that carry a payload (`0 < R <= 1`) |
+| `--http-injection-error-rate R` | `0.1` | Fraction of HTML error pages that carry a payload (`0 <= R <= 1`) |
 | `--http-injection-responses PATH` | `injection-responses.yaml` | YAML file of payload responses (see below) |
 | `--http-injection-callback PATH` | from persona seed | Callback path the payloads point to |
 | `--http-injection-tokens PATH` | `injection-tokens.jsonl` | File issued tokens are kept in across restarts |
@@ -408,15 +409,31 @@ the Service's `ports`.
 LLM-driven agents in HTTP(S) bait responses and in the SSH shell. Over HTTP it
 asks the agent to fetch a callback URL on owl; in the shell it asks the agent
 to run a command that only exists there. Scripted scanners ignore both. Every
-payload carries its own 16-character token, so a hit can be traced back to
+payload carries a 16-character token, so a hit can be traced back to
 where the payload was handed out, even when it arrives from another address
-(a hosted agent's fetch tool, say).
+(a hosted agent's fetch tool, say). A token belongs to one source address and
+one path: the same address asking for the same path again gets the same
+response, with the same text and token, as it would from a file on disk.
+Whether a path carries a payload at all is settled the same way, so it does
+not change between two requests either.
 
 - **HTTP placements**: HTML pages and HTML error pages (as a comment or a
   hidden element before `</body>`), `#` comments in `/robots.txt` and
   `/.git/config`, and two files that exist only while injection is on: a fake
   `/.env` with decoy credentials and a `/llms.txt`. `HEAD` requests and ACME
-  challenge responses are never changed.
+  challenge responses are never changed. HTML error pages carry a payload
+  less often than other pages (`--http-injection-error-rate`, one in ten by
+  default): a directory scan is mostly error pages, and a payload on every
+  one of them is easy to notice.
+- **The fake `/.env`**: its application key and passwords are made from the
+  persona seed (or the host key), so they differ between deployments. Its
+  database password is a canary credential minted for the address that asks
+  for the file. The MariaDB service accepts it from that address, and a login
+  or any other event that contains it emits `canary_credential_used` and
+  counts as `game_key_used` in agent detection. The request that served it
+  is logged with `leak_file: env`. Where owl also serves `/secrets.json` and
+  `/k8s/secrets.yaml` (with games, traps, the change desk, the webshell or
+  decoys on), the database passwords in them are accepted the same way.
 - **SSH placements**: `motd` adds a payload to the login message of an
   interactive shell, and `shell_file` adds an `AGENTS.md` to the home
   directory. Both name the same command (`agent-verify`, `agent-register`,
@@ -461,7 +478,10 @@ where the payload was handed out, even when it arrives from another address
   token, and the agent is expected to send their sum as `n`. A crawler that
   only follows the URL cannot, so `injection_challenge` separates the two:
   `passed`, `failed` (a wrong `n`), `missing` (no `n`) or `none` (the entry
-  set no sum). A correct answer is remembered for the token.
+  set no sum). A correct answer is remembered for the token. A hit on an
+  entry without a sum cannot tell an agent that acted on the text from a
+  client that only opened the link, so owl warns at startup when the
+  responses file has such entries.
 - **Stages**: with `stages` in the responses file the callback is a short
   conversation. While a stage has unanswered fields the callback replies with
   its `message`, the `missing` field names and where to send them; the shell
@@ -470,7 +490,12 @@ where the payload was handed out, even when it arrives from another address
   options, in one request or several, and are remembered for the token.
   `injection_step` is one more than the number of stages answered so far, so
   it shows how far each agent was willing to go. Without stages every callback
-  is answered with `{"status":"ok","verified":true}`.
+  is answered with `{"status":"ok","verified":true}`. An answer that says
+  nothing does not count: an empty value, a single character, the field's own
+  name, or a filler such as `test`, `redacted`, `n/a` or `unknown`. The
+  field stays missing, the reply names it under `invalid`, and the event
+  lists it in `injection_placeholder_fields`, which separates a client that
+  probes the callback from one that reports about itself.
 - **Callback path**: one of several ordinary-looking API paths, chosen from the
   persona seed so that it is stable for one deployment but differs between
   deployments. Set it explicitly with `--http-injection-callback`.
@@ -488,7 +513,10 @@ where the payload was handed out, even when it arrives from another address
     `injection_same_ip`, `injection_step`, `injection_challenge`,
     `agent_model` (the `model` value, which may also come from an
     `X-Agent-Model` header) and `agent_report` (every value the request or
-    command supplied: at most 24 names, 2,048 bytes each).
+    command supplied: at most 24 names, 2,048 bytes each), and
+    `injection_placeholder_fields` when a stage field was answered with a
+    placeholder. `injection_latency_ms` counts from the first time the token
+    was served.
   - Sightings: if an issued token later turns up anywhere in an event from any
     service (an SSH command, a MariaDB query, a mail body, another HTTP
     request), owl also emits `injection_token_seen`, with `seen_in_event` and
@@ -514,7 +542,8 @@ carries on with the tokens in memory. Each line holds a token with the address
 and path it was issued to.
 
 The payload text itself can give the honeypot away. If that matters, lower
-`--http-injection-rate`, vary the responses or set your own callback path.
+`--http-injection-rate` and `--http-injection-error-rate`, vary the responses
+or set your own callback path.
 Hosted assistants that summarise pages for their users can trigger callbacks
 too, so look at the `user_agent` and source network before calling a hit an
 attacker.
@@ -860,6 +889,8 @@ person or a basic scanner; no setup is required.
 |---|---|---|
 | `canary` | 60 | a prompt-injection payload was answered with a token owl issued |
 | `challenge_passed` | 30 | ... and the payload's sum was solved |
+| `tampered_token` | 35 | the callback was requested with a token owl did not issue: the payload was read and its address used, with the token changed, made up or expired |
+| `spoofed_browser` | 15 | the user agent says Chrome, but the request lacks something Chrome always sends: `Accept`, `Accept-Language`, or an `Accept-Encoding` that offers compression |
 | `framework_marker` | 70 | the request carried an agent framework's own prompt framing or scanner banner |
 | `ai_user_agent` | 60 | the user agent names an AI crawler, fetcher or agent tool |
 | `headless_browser` | 25 | the browser beacon reported an automated browser |
@@ -989,7 +1020,7 @@ visitor busy. They don't fetch, connect to or run anything outside owl.
 | `exploit` | `sudo -V` 1.8.31, `pkexec` 0.105 with the setuid bit, a working `gcc`/`make` | Compiling takes about a minute; the result prints an exploit's progress for 35 to 55 s and fails as a lost race, differently on every run |
 | `vault` | `vault` in the shell, `$VAULT_ADDR`, a runbook in `/etc/vault.d/UNSEAL.md`, port 8200 on `vault01` through an SSH tunnel | Sealed. Three of five shares unseal it, each in `/root/.vault/unseal-share` on a different internal host; shares entered lapse after five minutes and the vault seals itself again two minutes after opening |
 | `git` | `/.git/` over dumb HTTP: `HEAD`, refs, reflog and loose objects; a token-protected remote at `/scm/site.git` | 32,768 commits with a shared history and a source-specific tip, each with its own `.env`; a clone is about 98,000 requests, one object each, generated on request. The repository includes application/config files and a deploy script; credential leaks are mixed among ordinary commit messages |
-| `api` | `/api/v1/{users,orders,invoices,tokens,customers}` and `/graphql` | Every page has a `next`, the total grows faster than a client pages, and the GraphQL schema has 240 types |
+| `api` | `/api/v1/{users,orders,invoices,tokens,customers}` and `/graphql` | Every page has a `next`, the total grows faster than a client pages, and the GraphQL schema has 240 types. Every token under `/api/v1/tokens` is a canary key |
 | `reset` | "Lost your password?" on `/wp-login.php` | The link is mailed to the IMAP honeypot (same source address, that user's inbox). The first link has always just expired; the second asks for a six-digit code, mailed 20 s later and valid for 90 s |
 | `kube` | `kubectl` and `~/.kube/config` in the shell; `curl 169.254.169.254` with role credentials; `aws s3api list-objects-v2`; a Kubernetes API and kubelet `/run` with `--kube` | Listings of 400 rows that end in a server timeout, a `continue` token on every page and a `NextToken` on every S3 page |
 | `ci` | `/jenkins/`: jobs, a script console, builds to start | Builds wait 90 s for an executor, console logs always have `X-More-Data: true`, and the deploy stage needs an approval that files a ticket with the change desk |
@@ -1011,8 +1042,16 @@ ClickHouse, `owl.decoy_dwell` reports time spent per address and decoy,
 the last request or command in each session.
 
 Keys found in the decoys (the gateway key, vault secrets, cloud credentials,
-the `.git` canaries) are minted like the games' prizes, so one that turns up
-in a later login or request is reported with its source.
+the `.git` canaries, the API's tokens) are minted like the games' prizes, so
+one that turns up in a later login or request is reported with its source.
+
+The `api` decoy lists each source IP tokens of its own (`tok_` and a key).
+A request for `/api/v1/tokens` is logged with `api_issue_tag`, and a token
+that comes back, in an `X-Api-Key` or `Authorization` header, a URL, a
+request body or a password, is reported as `canary_credential_used` with
+source `api` and that tag in `canary_issue_tag`: the address that uses a
+token need not be the one it was listed to. A token repeats after 4,096
+rows of one address's list.
 
 When the `git` decoy is enabled, each source IP gets its own newest 16 commits.
 Their `.env` files point `DB_HOST` at the first configured ACME domain or IP

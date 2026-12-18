@@ -186,6 +186,28 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         .central
         .as_ref()
         .map(|_| central::Policy::new(&config.hostname));
+    // The keys owl hands out are minted and recognised by the games' code,
+    // whether or not the games themselves are served.
+    let keys = (config.games
+        || config.traps
+        || config.change_desk
+        || config.http_webshell
+        || config.decoys)
+        .then(|| {
+            Arc::new(
+                games::Games::new(&config.hostname, games::MAX_HOLD)
+                    .with_proof_of_work(config.games_pow),
+            )
+        });
+    // The fake `/.env` of the injection canary carries a database password
+    // of the same kind, so its keys exist whenever that file is served.
+    let bait_keys = keys.clone().or_else(|| {
+        config
+            .http_injection
+            .as_ref()
+            .filter(|canary| canary.placements.contains(&injection::Placement::Env))
+            .map(|_| Arc::new(games::Games::new(&config.hostname, games::MAX_HOLD)))
+    });
     let injector = config.http_injection.as_ref().map(|injection| {
         let mut seed = b"http-injection".to_vec();
         if let Some(persona_seed) = &config.persona_seed {
@@ -195,6 +217,10 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         }
         let seed = ring::digest::digest(&ring::digest::SHA256, &seed);
         let injector = injection::Injector::new(injection, seed.as_ref());
+        let injector = match &bait_keys {
+            Some(keys) => injector.with_keys(keys.clone()),
+            None => injector,
+        };
         Arc::new(match &policy {
             Some(policy) => injector.with_policy(policy.clone()),
             None => injector,
@@ -254,20 +280,7 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     if let Some(policy) = &policy {
         events = events.with_policy(policy.clone());
     }
-    // The keys owl hands out are minted and recognised by the games' code,
-    // whether or not the games themselves are served.
-    let keys = (config.games
-        || config.traps
-        || config.change_desk
-        || config.http_webshell
-        || config.decoys)
-        .then(|| {
-            Arc::new(
-                games::Games::new(&config.hostname, games::MAX_HOLD)
-                    .with_proof_of_work(config.games_pow),
-            )
-        });
-    if let Some(keys) = &keys {
+    if let Some(keys) = &bait_keys {
         events = events.with_games(keys.clone());
     }
     let public_host = config
@@ -355,6 +368,7 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     let mysql_extras = Arc::new(mysql::DbExtras {
         passwords: mysql_passwords,
         live_passwords: decoys.as_ref().map(|decoys| decoys.live_passwords()),
+        leak_keys: bait_keys.clone().map(mysql::LeakKeys),
         handover: trail.as_ref().map_or_else(Vec::new, |trail| {
             trail.handover(&config.hostname, network.as_deref())
         }),

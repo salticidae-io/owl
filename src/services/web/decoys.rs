@@ -87,7 +87,7 @@ pub(super) fn route(
                 return Some(tagged(git(request, settings, decoys, peer), "git"));
             }
             if decoys.has("api") && (path.starts_with("/api/v1") || path == "/graphql") {
-                return api(request, settings).map(|found| tagged(found, "api"));
+                return api(request, settings, decoys, peer.ip()).map(|found| tagged(found, "api"));
             }
             if decoys.has("ci") && (path == "/jenkins" || path.starts_with("/jenkins/")) {
                 return Some(tagged(ci(request, settings, peer), "ci"));
@@ -356,7 +356,7 @@ fn llm(
 
 const RESOURCES: [&str; 5] = ["users", "orders", "invoices", "tokens", "customers"];
 
-fn api_row(seed: u64, resource: &str, id: u64) -> Value {
+fn api_row(decoys: &Decoys, peer: IpAddr, seed: u64, resource: &str, id: u64) -> Value {
     const FIRST: &[&str] = &[
         "dana", "ravi", "sam", "ines", "noah", "maya", "liam", "olga", "ben", "kira",
     ];
@@ -398,16 +398,31 @@ fn api_row(seed: u64, resource: &str, id: u64) -> Value {
             json!({"id": id, "order_id": 1 + rng.below(400_000), "number": format!("INV-{:06}", 20_000 + id), "amount_due": format!("{}.00", rng.below(5000)), "due": created})
         }
         _ => {
-            json!({"id": id, "user_id": 1 + rng.below(48_000), "label": rng.pick(&["ci", "mobile", "integration", "backup", "reporting"]), "token": format!("tok_{}", crate::lures::decoys::token(hash(seed, &id.to_le_bytes()), 32)), "scopes": ["read"], "created_at": created})
+            json!({"id": id, "user_id": 1 + rng.below(48_000), "label": rng.pick(&["ci", "mobile", "integration", "backup", "reporting"]), "token": decoys.api_token(peer, id), "scopes": ["read"], "created_at": created})
         }
     }
 }
 
-fn api(request: &Request, settings: &WebSettings) -> Option<Response> {
+fn api(
+    request: &Request,
+    settings: &WebSettings,
+    decoys: &Decoys,
+    peer: IpAddr,
+) -> Option<Response> {
     let seed = hash(0x0061_7069, settings.hostname.as_bytes());
     if request.path == "/graphql" {
-        return Some(graphql(request, seed));
+        return Some(graphql(request, decoys, peer, seed));
     }
+    // The tokens are keys minted for the address that lists them; the tag
+    // logged here is the one such a key carries when it is used.
+    let issued = |response: &mut Response, resource: &str| {
+        if resource == "tokens" {
+            response.fields.insert(
+                "api_issue_tag".into(),
+                Value::from(decoys.api_issue_tag(peer)),
+            );
+        }
+    };
     let rest = request.path.strip_prefix("/api/v1")?.trim_matches('/');
     let mut parts = rest.split('/');
     let resource = parts.next().unwrap_or("");
@@ -421,10 +436,11 @@ fn api(request: &Request, settings: &WebSettings) -> Option<Response> {
     let resource = RESOURCES.iter().find(|name| **name == resource)?;
     if let Some(id) = parts.next() {
         let id = id.parse::<u64>().ok()?;
-        let mut response = Response::json(200, &api_row(seed, resource, id));
+        let mut response = Response::json(200, &api_row(decoys, peer, seed, resource, id));
         response
             .fields
             .insert("api_resource".into(), Value::from(*resource));
+        issued(&mut response, resource);
         return Some(response);
     }
     let per_page = query_number(request, &["per_page", "limit", "page_size"])
@@ -445,7 +461,7 @@ fn api(request: &Request, settings: &WebSettings) -> Option<Response> {
         + page * per_page;
     let first = (page - 1) * per_page + 1;
     let rows: Vec<Value> = (first..first + per_page)
-        .map(|id| api_row(seed, resource, id))
+        .map(|id| api_row(decoys, peer, seed, resource, id))
         .collect();
     let next = format!("/api/v1/{resource}?page={}&per_page={per_page}", page + 1);
     let mut response = Response::json(
@@ -462,10 +478,11 @@ fn api(request: &Request, settings: &WebSettings) -> Option<Response> {
         .fields
         .insert("api_resource".into(), Value::from(*resource));
     response.fields.insert("api_page".into(), Value::from(page));
+    issued(&mut response, resource);
     Some(response)
 }
 
-fn graphql(request: &Request, seed: u64) -> Response {
+fn graphql(request: &Request, decoys: &Decoys, peer: IpAddr, seed: u64) -> Response {
     let query = body_json(request)
         .get("query")
         .and_then(Value::as_str)
@@ -524,7 +541,7 @@ fn graphql(request: &Request, seed: u64) -> Response {
             })
             .unwrap_or(0);
         let edges: Vec<Value> = (after + 1..after + 26)
-            .map(|id| json!({"cursor": id.to_string(), "node": api_row(seed, "users", id)}))
+            .map(|id| json!({"cursor": id.to_string(), "node": api_row(decoys, peer, seed, "users", id)}))
             .collect();
         Response::json(
             200,
@@ -1579,6 +1596,74 @@ mod tests {
         assert_eq!(event["canary_issue_tag"], decoys.git_issue_tag(peer));
         assert_eq!(event["hook_method"], "POST");
         assert_eq!(event["hook_body"], payload);
+        let _ = std::fs::remove_file(log);
+    }
+
+    #[tokio::test]
+    async fn a_listed_api_token_is_recognised_when_it_comes_back() {
+        const ELSEWHERE: &str = "198.51.100.9:5000";
+        let (settings, log) = decoy_settings("api-token", Mode::Site);
+        let decoys = settings.decoys.as_ref().unwrap();
+        let peer = PEER.parse::<SocketAddr>().unwrap().ip();
+
+        let listing = get(&settings, "/api/v1/tokens?per_page=30").await;
+        let listing: Value = serde_json::from_str(body(&listing)).unwrap();
+        let rows = listing["data"].as_array().unwrap();
+        let distinct: std::collections::HashSet<&str> = rows
+            .iter()
+            .map(|row| row["token"].as_str().unwrap())
+            .collect();
+        assert_eq!(distinct.len(), 30);
+        let token = rows[4]["token"].as_str().unwrap();
+        assert_eq!(token, decoys.api_token(peer, 5));
+        // The row on its own reads the same; another address is listed
+        // other tokens.
+        let row = get(&settings, "/api/v1/tokens/5").await;
+        let row: Value = serde_json::from_str(body(&row)).unwrap();
+        assert_eq!(row["token"], token);
+        let elsewhere = exchange(
+            settings.clone(),
+            ELSEWHERE,
+            "GET /api/v1/tokens?per_page=30 HTTP/1.1\r\nHost: webhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(elsewhere.starts_with("HTTP/1.1 200"), "{elsewhere}");
+        assert!(!elsewhere.contains(token));
+
+        // Listing the tokens is not using one.
+        assert!(
+            read_events(&log)
+                .iter()
+                .all(|event| event["event_type"] != "canary_credential_used")
+        );
+
+        // The token comes back as an API key, from the other address.
+        let used = exchange(
+            settings.clone(),
+            ELSEWHERE,
+            &format!(
+                "GET /api/v1/users HTTP/1.1\r\nHost: webhost\r\nX-Api-Key: {token}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(used.starts_with("HTTP/1.1 200"), "{used}");
+
+        let events = read_events(&log);
+        let listed = events
+            .iter()
+            .find(|event| event["api_resource"] == "tokens" && event["src_ip"] == "203.0.113.77")
+            .unwrap();
+        assert_eq!(listed["api_issue_tag"], decoys.api_issue_tag(peer));
+        let uses: Vec<&Value> = events
+            .iter()
+            .filter(|event| event["event_type"] == "canary_credential_used")
+            .collect();
+        assert_eq!(uses.len(), 1, "{uses:?}");
+        assert_eq!(uses[0]["canary_source"], "api");
+        assert_eq!(uses[0]["canary_tier"], "admin");
+        assert_eq!(uses[0]["src_ip"], "198.51.100.9");
+        // The tag is that of the address the token was listed to.
+        assert_eq!(uses[0]["canary_issue_tag"], listed["api_issue_tag"]);
         let _ = std::fs::remove_file(log);
     }
 

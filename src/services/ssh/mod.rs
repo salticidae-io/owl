@@ -1095,6 +1095,7 @@ async fn serve_tunnel(
                 passwords: trail
                     .map_or_else(Vec::new, |trail| trail.db_password_candidates(&host.name)),
                 live_passwords: None,
+                leak_keys: None,
                 handover: trail
                     .map_or_else(Vec::new, |trail| trail.handover(&host.name, Some(&network))),
                 seed_name: Some(host.name.clone()),

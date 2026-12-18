@@ -24,6 +24,7 @@ http:
   injection:
     enabled: false
     # rate: 1.0                    # fraction of eligible responses that carry a payload
+    # error_rate: 0.1              # the same for HTML error pages (0 turns them off)
     # YAML file with a `responses:` list and optional `shell:` and `stages:`
     # lists; relative paths are resolved against this file. Defaults to
     # injection-responses.yaml in the working directory.

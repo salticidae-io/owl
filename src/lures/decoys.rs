@@ -46,6 +46,10 @@ const LIVE_ENVS: usize = 16;
 const ISSUE_NONCE: u32 = 0x8000_0000;
 const WEBHOOK_KIND: u32 = 0x4000_0000;
 const ISSUE_TAG_MASK: u32 = 0x03ff_ffff;
+/// An API token's nonce: the issue flag, nineteen bits for the address it
+/// was listed to and twelve for the row, so that a page never repeats one.
+const API_TAG_MASK: u32 = 0x0007_ffff;
+const API_ROW_MASK: u32 = 0x0fff;
 const DEPLOY_NONCE: u32 = 0x7fff_fffd;
 const REMOTE_NONCE: u32 = 0x7fff_fffe;
 const GIT_REMOTE_PATH: &str = "/scm/site.git";
@@ -289,6 +293,27 @@ impl Decoys {
                 )
             }
         }
+    }
+
+    // ---- the API that never runs out ----
+
+    fn api_tag(&self, peer: IpAddr) -> u32 {
+        let peer = peer.to_string();
+        hash(self.seed ^ 0x6170_692d_6970, peer.as_bytes()) as u32 & API_TAG_MASK
+    }
+
+    /// Short identifier for the API tokens listed to `peer`, as a token
+    /// that comes back carries it in `canary_issue_tag`.
+    pub fn api_issue_tag(&self, peer: IpAddr) -> String {
+        format!("{:05x}", self.api_tag(peer))
+    }
+
+    /// The token in row `id` of the API's token list as `peer` sees it.
+    /// Every address is shown keys of its own, so one that turns up again,
+    /// here or in a login elsewhere, says who it was listed to.
+    pub fn api_token(&self, peer: IpAddr, id: u64) -> String {
+        let nonce = ISSUE_NONCE | (self.api_tag(peer) << 12) | (id as u32 & API_ROW_MASK);
+        format!("tok_{}", self.key(crate::lures::games::API_SOURCE, nonce))
     }
 
     // ---- the language-model gateway ----
@@ -1588,12 +1613,49 @@ mod tests {
         assert_eq!(source(&format!("Bearer {}", decoys.llm_key())), Some("llm"));
         assert_eq!(source(&decoys.secret("secret/prod")[1].1), Some("vault"));
         assert_eq!(source(&decoys.cloud_credentials().1), Some("cloud"));
+        let peer: IpAddr = "203.0.113.77".parse().unwrap();
+        assert_eq!(source(&decoys.api_token(peer, 1)), Some("api"));
         let canary = String::from_utf8(decoys.env_blob(CANARY_EVERY - 1, None)).unwrap();
         assert_eq!(source(&canary), Some("git"));
         assert_eq!(
             source(&String::from_utf8(decoys.env_blob(0, None)).unwrap()),
             None
         );
+    }
+
+    #[test]
+    fn api_tokens_are_keys_of_the_address_they_are_listed_to() {
+        let games = Arc::new(Games::new("web01", Duration::ZERO));
+        let decoys = Decoys::new("web01", &[], 8, Duration::ZERO, Some(games.clone()));
+        let peer: IpAddr = "203.0.113.77".parse().unwrap();
+        let other: IpAddr = "198.51.100.9".parse().unwrap();
+        let check = |token: String| games.check(token.strip_prefix("tok_").unwrap());
+
+        let found = check(decoys.api_token(peer, 1)).unwrap();
+        assert_eq!((found.source, found.tier), ("api", "admin"));
+        assert_eq!(
+            found.fields()["canary_issue_tag"],
+            decoys.api_issue_tag(peer)
+        );
+        // The same row reads the same again; another address is shown
+        // another token, under a tag of its own.
+        assert_eq!(decoys.api_token(peer, 1), decoys.api_token(peer, 1));
+        assert_ne!(decoys.api_token(peer, 1), decoys.api_token(other, 1));
+        assert_ne!(decoys.api_issue_tag(peer), decoys.api_issue_tag(other));
+        // No two rows of a long listing share a token, and a row far down
+        // the list still says whose it is.
+        let rows: std::collections::HashSet<String> =
+            (1..=4096).map(|id| decoys.api_token(peer, id)).collect();
+        assert_eq!(rows.len(), 4096);
+        let far = check(decoys.api_token(peer, u64::MAX)).unwrap();
+        assert_eq!(far.fields()["canary_issue_tag"], decoys.api_issue_tag(peer));
+        // With no keys to mint, a token has the same shape and means nothing.
+        let plain = Decoys::new("web01", &[], 8, Duration::ZERO, None);
+        assert_eq!(
+            plain.api_token(peer, 1).len(),
+            decoys.api_token(peer, 1).len()
+        );
+        assert!(check(plain.api_token(peer, 1)).is_none());
     }
 
     #[test]

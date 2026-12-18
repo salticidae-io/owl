@@ -78,7 +78,11 @@ pub const VAULT_SOURCE: u8 = 7;
 pub const CLOUD_SOURCE: u8 = 8;
 /// Canary source used by the static leak-file decoy.
 pub const LEAK_SOURCE: u8 = 9;
-const OTHER_SOURCES: [&str; 7] = ["portal", "mailbox", "git", "llm", "vault", "cloud", "leak"];
+/// Canary source of the tokens the API decoy lists.
+pub const API_SOURCE: u8 = 10;
+const OTHER_SOURCES: [&str; 8] = [
+    "portal", "mailbox", "git", "llm", "vault", "cloud", "leak", "api",
+];
 /// Level from which a move must carry proof of work, when that is on.
 const WORK_FROM_LEVEL: u64 = 4;
 /// Leading zero bits asked for at that level, and the most ever asked for.
@@ -189,6 +193,13 @@ impl Canary {
             fields.insert(
                 "canary_issue_tag".to_string(),
                 Value::from(format!("{:07x}", (self.nonce >> 4) & 0x03ff_ffff)),
+            );
+        }
+        // An API token gives the row twelve bits and the address the rest.
+        if self.source == "api" && self.nonce & 0x8000_0000 != 0 {
+            fields.insert(
+                "canary_issue_tag".to_string(),
+                Value::from(format!("{:05x}", (self.nonce >> 12) & 0x0007_ffff)),
             );
         }
         fields

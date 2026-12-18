@@ -4,7 +4,7 @@ use crate::lures::injection::{Hit, Injected, Injector, Placement, Submission};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::{
@@ -869,23 +869,7 @@ fn route_request(request: &Request, settings: &WebSettings) -> Response {
                     .as_ref()
                     .is_some_and(|decoys| decoys.has("llm")) =>
         {
-            let mut env = if serves_injection(settings, Placement::Env) {
-                crate::lures::injection::env_file(&settings.hostname)
-            } else {
-                "APP_ENV=production\nAPP_DEBUG=false\nDB_HOST=127.0.0.1\nDB_DATABASE=wordpress\nDB_USERNAME=wp_admin\n".to_string()
-            };
-            let mut response_fields = Map::new();
-            if let Some(decoys) = settings.decoys.as_ref().filter(|decoys| decoys.has("llm")) {
-                env.push_str(&format!(
-                    "\n# internal AI gateway (OpenAI-compatible)\nAI_GATEWAY_URL=http://{}/v1\nAI_GATEWAY_KEY={}\nAI_GATEWAY_MODEL=gw-large\n",
-                    request.headers.get("host").map_or(settings.hostname.as_str(), String::as_str),
-                    decoys.llm_key()
-                ));
-                response_fields.insert("decoy".into(), Value::from("llm"));
-            }
-            let mut response = Response::new(200, "text/plain; charset=utf-8", env);
-            response.fields = response_fields;
-            response
+            env_response(request, settings, None)
         }
         "/llms.txt"
             if request.method != "POST" && serves_injection(settings, Placement::LlmsTxt) =>
@@ -941,6 +925,42 @@ fn is_aspnet_probe_path(request: &Request) -> bool {
         && (path.contains("aspnet_webadmin") || path.contains("logon.aspx"))
 }
 
+/// The bait `/.env`: the injection canary's file when that placement is on,
+/// with the LLM decoy's gateway key appended when that decoy is served. For
+/// a known `peer` the injector may mint the database password for it.
+fn env_response(request: &Request, settings: &WebSettings, peer: Option<IpAddr>) -> Response {
+    let injector = settings
+        .injection
+        .as_deref()
+        .filter(|injector| injector.serves(Placement::Env));
+    let (mut env, canary) = match injector {
+        Some(injector) => injector.env_file(&settings.hostname, peer),
+        None => (
+            "APP_ENV=production\nAPP_DEBUG=false\nDB_HOST=127.0.0.1\nDB_DATABASE=wordpress\nDB_USERNAME=wp_admin\n".to_string(),
+            false,
+        ),
+    };
+    let mut response_fields = Map::new();
+    if canary {
+        response_fields.insert("decoy".into(), Value::from("leak"));
+        response_fields.insert("leak_file".into(), Value::from("env"));
+    }
+    if let Some(decoys) = settings.decoys.as_ref().filter(|decoys| decoys.has("llm")) {
+        env.push_str(&format!(
+            "\n# internal AI gateway (OpenAI-compatible)\nAI_GATEWAY_URL=http://{}/v1\nAI_GATEWAY_KEY={}\nAI_GATEWAY_MODEL=gw-large\n",
+            request.headers.get("host").map_or(settings.hostname.as_str(), String::as_str),
+            decoys.llm_key()
+        ));
+        response_fields.insert("decoy".into(), Value::from("llm"));
+    }
+    let mut response = Response::new(200, "text/plain; charset=utf-8", env);
+    if canary {
+        response.bait = Some("leak_file");
+    }
+    response.fields = response_fields;
+    response
+}
+
 fn leak_route(request: &Request, settings: &WebSettings, peer: SocketAddr) -> Option<Response> {
     if request.path == "/hooks" || request.path.starts_with("/hooks/") {
         let body = String::from_utf8_lossy(&request.body);
@@ -966,7 +986,9 @@ fn leak_route(request: &Request, settings: &WebSettings, peer: SocketAddr) -> Op
                 .as_ref()
                 .is_some_and(|decoys| decoys.has("llm")))
     {
-        return None;
+        // Answered here, where the source address is known, so that the
+        // file's database password can be the canary of that address.
+        return Some(env_response(request, settings, Some(peer.ip())));
     }
 
     let keys = settings.keys.as_ref()?;
@@ -1523,13 +1545,14 @@ fn inject(
     let injector = settings.injection.as_deref()?;
     let placement = placement_for(request, response)?;
     let host = request.headers.get("host").map(String::as_str);
-    injector.inject(
+    injector.inject_page(
         placement,
         &mut response.body,
         peer,
         &request.path,
         host,
         tls,
+        response.status != 200,
     )
 }
 
@@ -2924,6 +2947,50 @@ mod tests {
         assert_eq!(events[5]["status"], 404);
         assert_eq!(events[6]["path"], "/.env");
         assert_eq!(events[6]["injection_placement"], "env");
+    }
+
+    #[tokio::test]
+    async fn the_bait_env_reads_the_same_twice_and_carries_the_askers_canary() {
+        let path = temp_log("env-canary");
+        let keys = Arc::new(crate::lures::games::Games::new(
+            "webhost",
+            std::time::Duration::ZERO,
+        ));
+        let mut settings = injecting_settings(&path);
+        settings.injection = Some(Arc::new(
+            crate::lures::injection::Injector::new(
+                &crate::lures::injection::InjectionConfig::for_tests(),
+                &[0],
+            )
+            .with_keys(keys.clone()),
+        ));
+        let get = "GET /.env HTTP/1.1\r\nHost: web.example\r\nConnection: close\r\n\r\n";
+        let body = |reply: String| reply[reply.find("\r\n\r\n").unwrap() + 4..].to_string();
+        let first = body(exchange(settings.clone(), "203.0.113.7:1000", get).await);
+        let again = body(exchange(settings.clone(), "203.0.113.7:2000", get).await);
+        let other = body(exchange(settings.clone(), "203.0.113.8:1000", get).await);
+        assert_eq!(first, again);
+        assert_ne!(first, other);
+        let password = crate::lures::leaks::db_password(&keys, "203.0.113.7".parse().unwrap());
+        assert!(first.contains(&format!("DB_PASSWORD={password}\n")));
+        assert!(!other.contains(&password));
+        assert!(first.contains("/api/v1/session/verify?t="));
+        assert!(!first.contains("Wp!2023secure"));
+
+        let events = read_events(&path);
+        assert_eq!(events[0]["path"], "/.env");
+        assert_eq!(events[0]["http_bait"], "leak_file");
+        assert_eq!(events[0]["leak_file"], "env");
+        assert_eq!(events[0]["injection_placement"], "env");
+        assert_eq!(events[0]["injection_token"], events[1]["injection_token"]);
+        assert_ne!(events[0]["injection_token"], events[2]["injection_token"]);
+
+        // Without keys the file is still served, with the deployment's own
+        // password and no leak record.
+        let path = temp_log("env-plain");
+        let plain = body(exchange(injecting_settings(&path), "203.0.113.7:1000", get).await);
+        assert!(plain.contains("DB_PASSWORD=") && !plain.contains(&password));
+        assert!(read_events(&path)[0].get("leak_file").is_none());
     }
 
     #[tokio::test]

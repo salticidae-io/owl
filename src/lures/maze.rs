@@ -86,6 +86,8 @@ const AI_AGENTS: &[&str] = &[
     "browser-use",
     "agentql",
     "manus",
+    // The fetch tool of the norma agent SDK, as used by the Pojun platform.
+    "norma/",
 ];
 
 /// The AI user-agent token `user_agent` carries, if any.

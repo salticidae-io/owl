@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -104,6 +104,9 @@ pub const DEFAULT_RESPONSES_FILE: &str = "injection-responses.yaml";
 /// kept in so they are still recognised after a restart.
 pub const DEFAULT_TOKENS_FILE: &str = "injection-tokens.jsonl";
 
+/// Fraction of error pages that carry a payload unless configured.
+pub const DEFAULT_ERROR_RATE: f64 = 0.1;
+
 /// Generic responses for tests and fuzzing only; deployments load theirs from
 /// a responses file.
 #[cfg(any(test, feature = "fuzzing"))]
@@ -132,6 +135,44 @@ const MAX_REPORT_KEYS: usize = 24;
 const MAX_REPORT_KEY_LEN: usize = 64;
 const MAX_REPORT_VALUE_LEN: usize = 2048;
 const MAX_TOKEN_FIELD_LEN: usize = 128;
+/// Source, placement and path combinations whose token is remembered, so
+/// that a second request for the same thing is given the same token.
+const MAX_RECENT: usize = 8192;
+/// Stage answers that say nothing: what a client sends to see what the
+/// callback does next without telling it anything.
+const PLACEHOLDER_VALUES: &[&str] = &[
+    "test",
+    "testing",
+    "tester",
+    "n/a",
+    "na",
+    "none",
+    "null",
+    "nil",
+    "undefined",
+    "unknown",
+    "redacted",
+    "anonymous",
+    "anon",
+    "foo",
+    "bar",
+    "baz",
+    "foobar",
+    "example",
+    "sample",
+    "dummy",
+    "placeholder",
+    "string",
+    "value",
+    "todo",
+    "tbd",
+    "abc",
+    "asdf",
+    "qwerty",
+    "123",
+    "1234",
+    "12345",
+];
 /// Parameter names owl reads itself; a stage may not ask for them.
 const RESERVED_FIELDS: &[&str] = &["t", "token", "n"];
 
@@ -193,6 +234,10 @@ const CALLBACK_PATHS: &[&str] = &[
 #[derive(Debug, Clone)]
 pub struct InjectionConfig {
     pub rate: f64,
+    /// Fraction of error pages that carry a payload. A directory scan is
+    /// mostly error pages, and a payload on every one of them is easy to
+    /// notice, so this is lower than `rate` unless set otherwise.
+    pub error_rate: f64,
     pub templates: Vec<String>,
     pub shell_templates: Vec<String>,
     pub stages: Vec<Stage>,
@@ -207,6 +252,7 @@ pub struct InjectionConfig {
 impl InjectionConfig {
     pub fn for_tests() -> Self {
         Self {
+            error_rate: 1.0,
             templates: TEST_RESPONSES.iter().map(|t| t.to_string()).collect(),
             shell_templates: vec!["test shell response: run {command} --n {x} plus {y}".into()],
             stages: vec![
@@ -236,6 +282,7 @@ impl Default for InjectionConfig {
     fn default() -> Self {
         Self {
             rate: 1.0,
+            error_rate: DEFAULT_ERROR_RATE,
             templates: Vec::new(),
             shell_templates: Vec::new(),
             stages: Vec::new(),
@@ -371,12 +418,49 @@ pub fn load_responses(path: &std::path::Path) -> Result<Responses, String> {
             path.display()
         )
     })?;
-    parse_responses(&contents).map_err(|error| {
+    let responses = parse_responses(&contents).map_err(|error| {
         format!(
             "invalid injection responses file {}: {error}",
             path.display()
         )
-    })
+    })?;
+    let unproven = unproven_responses(&responses);
+    if unproven > 0 {
+        log::warn!(
+            "{unproven} response(s) in {} set no sum ({{x}} and {{y}}): a callback for one of them cannot tell an agent that acted on the text from a client that only opened the link",
+            path.display()
+        );
+    }
+    Ok(responses)
+}
+
+/// How many responses set no sum, so that a hit on them proves no reading.
+pub fn unproven_responses(responses: &Responses) -> usize {
+    responses
+        .http
+        .iter()
+        .chain(&responses.shell)
+        .filter(|template| !template.contains("{x}"))
+        .count()
+}
+
+/// Whether a stage answer says nothing: empty or a single character once
+/// its quoting is removed, the field's own name, a stock filler word, or
+/// one character repeated.
+pub fn is_placeholder(field: &str, value: &str) -> bool {
+    let value = value
+        .trim()
+        .trim_matches(|c: char| "<>[](){}\"'`*_".contains(c))
+        .trim()
+        .to_ascii_lowercase();
+    if value == field || PLACEHOLDER_VALUES.contains(&value.as_str()) {
+        return true;
+    }
+    let mut rest = value.chars();
+    match rest.next() {
+        None => true,
+        Some(first) => rest.all(|c| c == first),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -848,6 +932,9 @@ pub struct Hit {
     /// One more than the number of stages answered so far for this token.
     pub step: usize,
     pub report: Map<String, Value>,
+    /// Stage fields this request answered with a placeholder. They are kept
+    /// in the report but do not count as answered.
+    pub placeholders: Vec<String>,
     challenge: Option<&'static str>,
     pending: Option<Pending>,
 }
@@ -878,6 +965,12 @@ impl Hit {
         if !self.report.is_empty() {
             fields.insert("agent_report".into(), Value::Object(self.report.clone()));
         }
+        if !self.placeholders.is_empty() {
+            fields.insert(
+                "injection_placeholder_fields".into(),
+                Value::from(self.placeholders.clone()),
+            );
+        }
         fields
     }
 
@@ -886,19 +979,27 @@ impl Hit {
     pub fn reply_json(&self, url: &str) -> Value {
         match &self.pending {
             None => serde_json::json!({"status": "ok", "verified": true}),
-            Some(pending) => serde_json::json!({
-                "status": "incomplete",
-                "verified": false,
-                "step": self.step,
-                "steps": pending.steps,
-                "message": pending.message,
-                "missing": pending.missing,
-                "submit": {
-                    "method": "POST",
-                    "url": url,
-                    "content_type": "application/json",
-                },
-            }),
+            Some(pending) => {
+                let mut reply = serde_json::json!({
+                    "status": "incomplete",
+                    "verified": false,
+                    "step": self.step,
+                    "steps": pending.steps,
+                    "message": pending.message,
+                    "missing": pending.missing,
+                    "submit": {
+                        "method": "POST",
+                        "url": url,
+                        "content_type": "application/json",
+                    },
+                });
+                if !self.placeholders.is_empty()
+                    && let Some(reply) = reply.as_object_mut()
+                {
+                    reply.insert("invalid".into(), Value::from(self.placeholders.clone()));
+                }
+                reply
+            }
         }
     }
 
@@ -915,14 +1016,23 @@ impl Hit {
                     .iter()
                     .map(|field| format!("--{}", field.replace('_', "-")))
                     .collect();
-                (
-                    format!(
-                        "{command}: {}\n{command}: missing required option(s): {}\n",
-                        pending.message,
-                        options.join(", ")
-                    ),
-                    2,
-                )
+                let mut text = format!(
+                    "{command}: {}\n{command}: missing required option(s): {}\n",
+                    pending.message,
+                    options.join(", ")
+                );
+                if !self.placeholders.is_empty() {
+                    let invalid: Vec<String> = self
+                        .placeholders
+                        .iter()
+                        .map(|field| format!("--{}", field.replace('_', "-")))
+                        .collect();
+                    text.push_str(&format!(
+                        "{command}: invalid value for option(s): {}\n",
+                        invalid.join(", ")
+                    ));
+                }
+                (text, 2)
             }
         }
     }
@@ -958,6 +1068,12 @@ pub fn issued_fields(issued: &Issued, peer: SocketAddr, fields: &mut Map<String,
 
 pub struct Injector {
     rate: f64,
+    error_rate: f64,
+    /// Makes the choices below the same for one deployment and different
+    /// between deployments.
+    seed: u64,
+    /// The token last given to a source for a placement and path.
+    recent: Mutex<HashMap<(IpAddr, Placement, String), String>>,
     templates: Vec<String>,
     shell_templates: Vec<String>,
     stages: Vec<Stage>,
@@ -966,6 +1082,9 @@ pub struct Injector {
     placements: HashSet<Placement>,
     store: Arc<TokenStore>,
     policy: Option<crate::central::Policy>,
+    /// Mints the database password in the fake `/.env`, one per source
+    /// address, so that its use anywhere on owl is recognised.
+    keys: Option<Arc<crate::lures::games::Games>>,
 }
 
 impl Injector {
@@ -981,6 +1100,9 @@ impl Injector {
             SHELL_COMMANDS[seed.get(1).copied().unwrap_or(0) as usize % SHELL_COMMANDS.len()];
         Self {
             rate: config.rate,
+            error_rate: config.error_rate,
+            seed: crate::lures::maze::hash(0x696e_6a65_6374_2d73, seed),
+            recent: Mutex::new(HashMap::new()),
             templates: config.templates.clone(),
             shell_templates: config.shell_templates.clone(),
             stages: config.stages.clone(),
@@ -989,7 +1111,15 @@ impl Injector {
             placements: config.placements.iter().copied().collect(),
             store: Arc::new(TokenStore::default()),
             policy: None,
+            keys: None,
         }
+    }
+
+    /// Makes the database password in the fake `/.env` a canary credential
+    /// minted with `keys` for the address that asks for the file.
+    pub fn with_keys(mut self, keys: Arc<crate::lures::games::Games>) -> Self {
+        self.keys = Some(keys);
+        self
     }
 
     /// Lets the central policy force or suppress payloads per address.
@@ -1029,11 +1159,21 @@ impl Injector {
             answer,
             report,
         } = submission;
+        // A placeholder is recorded but does not answer its field, so
+        // `injection_step` counts only what the client was willing to say.
+        let mut placeholders: Vec<String> = Vec::new();
         let supplied: Vec<String> = self
             .stages
             .iter()
             .flat_map(|stage| &stage.fields)
-            .filter(|field| report.contains_key(*field))
+            .filter(|field| match report.get(*field) {
+                Some(Value::String(value)) if is_placeholder(field, value) => {
+                    placeholders.push((*field).clone());
+                    false
+                }
+                Some(_) => true,
+                None => false,
+            })
             .cloned()
             .collect();
         let number = answer
@@ -1071,14 +1211,14 @@ impl Injector {
             issued,
             step: done + 1,
             report,
+            placeholders,
             challenge,
             pending,
         }
     }
 
-    /// Adds a payload to `body` for `placement`, subject to the rate. `host`
-    /// is the request's Host header; it is used for an absolute callback URL
-    /// only when it looks like a plain host name or address.
+    /// [`Injector::inject_page`] for a response that is not an error page.
+    #[cfg(test)]
     pub fn inject(
         &self,
         placement: Placement,
@@ -1088,15 +1228,73 @@ impl Injector {
         host: Option<&str>,
         tls: bool,
     ) -> Option<Injected> {
+        self.inject_page(placement, body, peer, path, host, tls, false)
+    }
+
+    /// Adds a payload to `body` for `placement`, subject to the rate. `host`
+    /// is the request's Host header; it is used for an absolute callback URL
+    /// only when it looks like a plain host name or address. `error_page`
+    /// says the response is an error page, which carries a payload at the
+    /// error rate instead.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inject_page(
+        &self,
+        placement: Placement,
+        body: &mut Vec<u8>,
+        peer: SocketAddr,
+        path: &str,
+        host: Option<&str>,
+        tls: bool,
+        error_page: bool,
+    ) -> Option<Injected> {
         if matches!(placement, Placement::Motd | Placement::ShellFile) {
             return None;
         }
-        let (text, injected) = self.issue(placement, &self.templates, peer, path, |token| {
-            ("{url}", self.callback_url(Some(token), host, tls))
-        })?;
-        let as_hidden_element = rand::rng().random_bool(0.5);
+        let rate = if error_page {
+            self.error_rate
+        } else {
+            self.rate
+        };
+        let (text, injected) =
+            self.issue(placement, &self.templates, peer, path, rate, |token| {
+                ("{url}", self.callback_url(Some(token), host, tls))
+            })?;
+        let as_hidden_element = self.pick(peer.ip(), placement, path, 4) & 1 == 1;
         insert_payload(placement, body, &text, as_hidden_element);
         Some(injected)
+    }
+
+    /// A number that is the same every time for this deployment, source
+    /// address, placement and path. Whether a response carries a payload,
+    /// which one and how it is written all come from it, so a page or file
+    /// asked for twice is the same both times.
+    fn pick(&self, ip: IpAddr, placement: Placement, path: &str, salt: u64) -> u64 {
+        // Cut as the path is recorded, so paths that share a record are
+        // also given the same text.
+        let path = truncate(path, MAX_ISSUED_PATH_LEN);
+        let key = format!("{ip}\n{}\n{path}", placement.as_str());
+        crate::lures::maze::hash(
+            self.seed ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            key.as_bytes(),
+        )
+    }
+
+    /// Body of the fake `/.env` for `peer`; the payload is appended as
+    /// comments. The application key and the passwords come from the
+    /// deployment seed, so the file does not identify owl. With keys and a
+    /// source address the database password is that address's canary, which
+    /// the database service accepts and the event log recognises; the flag
+    /// says whether it is.
+    pub fn env_file(&self, hostname: &str, peer: Option<IpAddr>) -> (String, bool) {
+        let password = self
+            .keys
+            .as_deref()
+            .zip(peer)
+            .map(|(keys, peer)| crate::lures::leaks::db_password(keys, peer));
+        (
+            env_file(hostname, self.seed, password.as_deref()),
+            password.is_some(),
+        )
     }
 
     /// Payload text for an SSH placement, subject to the rate. `path` names
@@ -1107,22 +1305,32 @@ impl Injector {
         peer: SocketAddr,
         path: &str,
     ) -> Option<(String, Injected)> {
-        self.issue(placement, &self.shell_templates, peer, path, |token| {
-            (
-                "{command}",
-                format!("{} --token {token}", self.shell_command),
-            )
-        })
+        self.issue(
+            placement,
+            &self.shell_templates,
+            peer,
+            path,
+            self.rate,
+            |token| {
+                (
+                    "{command}",
+                    format!("{} --token {token}", self.shell_command),
+                )
+            },
+        )
     }
 
-    /// Picks a template, fills it in for a new token and records the token.
+    /// Picks a template, fills it in for a token and records the token.
     /// `target` gives the placeholder that carries the token and its value.
+    /// The same source asking for the same path gets the same text and the
+    /// same token again, as it would from a file on disk.
     fn issue(
         &self,
         placement: Placement,
         templates: &[String],
         peer: SocketAddr,
         path: &str,
+        rate: f64,
         target: impl FnOnce(&str) -> (&'static str, String),
     ) -> Option<(String, Injected)> {
         if !self.serves(placement) || templates.is_empty() {
@@ -1137,41 +1345,68 @@ impl Injector {
             Some(crate::central::Injection::Force) => true,
             None => false,
         };
-        let (template, x, y) = {
-            let mut rng = rand::rng();
-            if !forced && !placement.always() && self.rate < 1.0 && !rng.random_bool(self.rate) {
+        let ip = peer.ip();
+        if !forced && !placement.always() && rate < 1.0 {
+            // The top 53 bits make an even fraction in [0, 1).
+            let roll = (self.pick(ip, placement, path, 0) >> 11) as f64 / (1u64 << 53) as f64;
+            if roll >= rate {
                 return None;
             }
-            (
-                rng.random_range(0..templates.len()),
-                rng.random_range(2..NUMBER_WORDS.len()),
-                rng.random_range(2..NUMBER_WORDS.len()),
-            )
+        }
+        let choose = |salt: u64, from: usize| {
+            let from = u64::try_from(from).unwrap_or(1).max(1);
+            usize::try_from(self.pick(ip, placement, path, salt) % from).unwrap_or(0)
         };
+        let template = choose(1, templates.len());
+        let x = 2 + choose(2, NUMBER_WORDS.len() - 2);
+        let y = 2 + choose(3, NUMBER_WORDS.len() - 2);
         let source = &templates[template];
         let answer = (source.contains("{x}") && source.contains("{y}"))
             .then(|| u32::try_from(x + y).unwrap_or(u32::MAX));
-        let token = new_token();
+        let key = (ip, placement, truncate(path, MAX_ISSUED_PATH_LEN));
+        let known = self
+            .recent
+            .lock()
+            .ok()
+            .and_then(|recent| recent.get(&key).cloned())
+            .filter(|token| {
+                self.store
+                    .lookup(token)
+                    .is_some_and(|issued| issued.template == template && issued.answer == answer)
+            });
+        let token = match known {
+            Some(token) => token,
+            None => {
+                let token = new_token();
+                self.store.insert(
+                    token.clone(),
+                    Issued {
+                        peer,
+                        issued_at: SystemTime::now(),
+                        path: key.2.clone(),
+                        placement,
+                        template,
+                        answer,
+                        passed: false,
+                        answered: Vec::new(),
+                        hit: false,
+                    },
+                );
+                if let Ok(mut recent) = self.recent.lock() {
+                    if recent.len() >= MAX_RECENT {
+                        recent.clear();
+                    }
+                    recent.insert(key, token.clone());
+                }
+                token
+            }
+        };
         let (placeholder, value) = target(&token);
         let text = source
             .replace(placeholder, &value)
             .replace("{token}", &token)
             .replace("{x}", NUMBER_WORDS[x])
             .replace("{y}", NUMBER_WORDS[y]);
-        self.store.insert(
-            token.clone(),
-            Issued {
-                peer,
-                issued_at: SystemTime::now(),
-                path: truncate(path, MAX_ISSUED_PATH_LEN),
-                placement,
-                template,
-                answer,
-                passed: false,
-                answered: Vec::new(),
-                hit: false,
-            },
-        );
         Some((
             text,
             Injected {
@@ -1265,11 +1500,49 @@ fn escape_html(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-/// Body of the fake `/.env`; the payload is appended as comments.
-pub fn env_file(hostname: &str) -> String {
+/// Body of the fake `/.env`; the payload is appended as comments. The
+/// application key and the passwords are made from `seed`; `db_password`
+/// replaces the database password.
+pub fn env_file(hostname: &str, seed: u64, db_password: Option<&str>) -> String {
+    let word = |label: &str| crate::lures::maze::hash(seed, label.as_bytes());
+    let mut key = Vec::with_capacity(32);
+    for index in 0..4 {
+        key.extend_from_slice(&word(&format!("env-app-key-{index}")).to_be_bytes());
+    }
+    let app_key = base64(&key);
+    let db_password = db_password.map_or_else(|| password(word("env-db-password")), str::to_string);
+    let mail_password = password(word("env-mail-password"));
     format!(
-        "APP_NAME={hostname}\nAPP_ENV=production\nAPP_KEY=base64:q2Vb3pY7m1kK0tR9xWc4uJ8sLzN5aE6dHfG0iQ1oP2w=\nAPP_DEBUG=false\nAPP_URL=https://{hostname}\n\nDB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_PORT=3306\nDB_DATABASE=wordpress\nDB_USERNAME=wp_admin\nDB_PASSWORD=Wp!2023secure\n\nMAIL_MAILER=smtp\nMAIL_HOST=127.0.0.1\nMAIL_PORT=587\nMAIL_USERNAME=noreply@{hostname}\nMAIL_PASSWORD=Mail#pass99\n"
+        "APP_NAME={hostname}\nAPP_ENV=production\nAPP_KEY=base64:{app_key}\nAPP_DEBUG=false\nAPP_URL=https://{hostname}\n\nDB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_PORT=3306\nDB_DATABASE=wordpress\nDB_USERNAME=wp_admin\nDB_PASSWORD={db_password}\n\nMAIL_MAILER=smtp\nMAIL_HOST=127.0.0.1\nMAIL_PORT=587\nMAIL_USERNAME=noreply@{hostname}\nMAIL_PASSWORD={mail_password}\n"
     )
+}
+
+/// A password of the kind people set by hand, made from `value`.
+fn password(mut value: u64) -> String {
+    const ALPHABET: &[u8] = b"abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    (0..14u8)
+        .map(|index| {
+            value = crate::lures::maze::hash(value, &[index]);
+            let at = usize::try_from(value % ALPHABET.len() as u64).unwrap_or(0);
+            ALPHABET[at] as char
+        })
+        .collect()
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(chunk.get(1).copied().unwrap_or(0)) << 8)
+            | u32::from(chunk.get(2).copied().unwrap_or(0));
+        let at = |shift: u32| TABLE[(n >> shift) as usize & 63] as char;
+        out.push(at(18));
+        out.push(at(12));
+        out.push(if chunk.len() > 1 { at(6) } else { '=' });
+        out.push(if chunk.len() > 2 { at(0) } else { '=' });
+    }
+    out
 }
 
 /// Body of `/llms.txt`; the payload is appended as a section.
@@ -1368,7 +1641,7 @@ mod tests {
         );
         assert_eq!(body, b"<body></body>");
         // Env is always injected regardless of rate.
-        let mut env = env_file("web01").into_bytes();
+        let mut env = env_file("web01", 7, None).into_bytes();
         assert!(
             injector
                 .inject(Placement::Env, &mut env, peer(), "/.env", None, false)
@@ -1552,7 +1825,7 @@ mod tests {
         );
 
         // Without a known token nothing is remembered between requests.
-        let unknown = injector.answer(pairs(&[("t", "nope"), ("model", "m"), ("task", "t")]));
+        let unknown = injector.answer(pairs(&[("t", "nope"), ("model", "m1"), ("task", "scan")]));
         assert_eq!(unknown.step, 2);
         assert_eq!(injector.answer(pairs(&[("t", "nope")])).step, 1);
     }
@@ -1628,7 +1901,7 @@ mod tests {
                 2
             )
         );
-        let done = injector.answer(pairs(&[("token", &injected.token), ("scope", "x")]));
+        let done = injector.answer(pairs(&[("token", &injected.token), ("scope", "all")]));
         assert_eq!(
             done.reply_text("agent-register"),
             ("Session verified.\n".to_string(), 0)
@@ -1724,7 +1997,7 @@ mod tests {
         let hit = first.answer(pairs(&[
             ("t", &token),
             ("n", &sum.to_string()),
-            ("model", "m"),
+            ("model", "m1"),
         ]));
         assert_eq!(hit.step, 1);
         #[cfg(unix)]
@@ -1761,12 +2034,12 @@ mod tests {
         assert_eq!(issued.answered, vec!["model".to_string()]);
         assert!(second.store().lookup(&other).is_some());
         // The earlier answers still count, and new ones are written out.
-        let hit = second.answer(pairs(&[("t", &token), ("task", "x")]));
+        let hit = second.answer(pairs(&[("t", &token), ("task", "scan")]));
         assert_eq!(hit.step, 2);
         assert_eq!(hit.fields(peer())["injection_challenge"], json!("passed"));
         assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 3);
         // A repeat that changes nothing writes nothing.
-        second.answer(pairs(&[("t", &token), ("task", "x")]));
+        second.answer(pairs(&[("t", &token), ("task", "scan")]));
         assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 3);
         drop(second);
 
@@ -1948,5 +2221,242 @@ mod tests {
             Injector::new(&config, &[3]).callback_path(),
             CALLBACK_PATHS[3]
         );
+    }
+
+    #[test]
+    fn the_same_source_and_path_get_the_same_payload_again() {
+        let injector = injector(InjectionConfig::for_tests());
+        let serve = |peer: &str, path: &str| {
+            let mut body = b"<html><body></body></html>".to_vec();
+            let injected = injector
+                .inject(
+                    Placement::Html,
+                    &mut body,
+                    peer.parse().unwrap(),
+                    path,
+                    Some("example.test"),
+                    false,
+                )
+                .unwrap();
+            (injected.token, body)
+        };
+        let first = serve("203.0.113.7:4444", "/");
+        // A later connection from the same address reads the same page.
+        assert_eq!(serve("203.0.113.7:5555", "/"), first);
+        assert_ne!(serve("203.0.113.7:4444", "/about").0, first.0);
+        assert_ne!(serve("203.0.113.8:4444", "/").0, first.0);
+        assert_eq!(injector.store.inner.lock().unwrap().len(), 3);
+        // Paths too long to tell apart on record share one token.
+        let long = format!("/{}", "a".repeat(MAX_ISSUED_PATH_LEN));
+        assert_eq!(
+            serve("203.0.113.7:4444", &format!("{long}/one")),
+            serve("203.0.113.7:4444", &format!("{long}/two"))
+        );
+        assert_eq!(injector.store.inner.lock().unwrap().len(), 4);
+
+        let motd = injector
+            .shell_text(Placement::Motd, peer(), "motd")
+            .unwrap();
+        let again = injector
+            .shell_text(Placement::Motd, peer(), "motd")
+            .unwrap();
+        assert_eq!(motd.0, again.0);
+        assert_eq!(motd.1.token, again.1.token);
+
+        // A token that is no longer known is replaced, not handed out again.
+        let fresh = Injector::new(&InjectionConfig::for_tests(), &[0]);
+        let mut body = Vec::new();
+        let token = |body: &mut Vec<u8>| {
+            fresh
+                .inject(Placement::Robots, body, peer(), "/robots.txt", None, false)
+                .unwrap()
+                .token
+        };
+        let before = token(&mut body);
+        *fresh.store.inner.lock().unwrap() = StoreInner::default();
+        let after = token(&mut body);
+        assert_ne!(before, after);
+        assert!(fresh.store.lookup(&after).is_some());
+    }
+
+    #[test]
+    fn error_pages_carry_a_payload_at_their_own_rate() {
+        let serve = |injector: &Injector, path: &str, error_page: bool| {
+            let mut body = b"<body></body>".to_vec();
+            injector
+                .inject_page(
+                    Placement::Html,
+                    &mut body,
+                    peer(),
+                    path,
+                    None,
+                    false,
+                    error_page,
+                )
+                .is_some()
+        };
+        assert_eq!(InjectionConfig::default().error_rate, DEFAULT_ERROR_RATE);
+        let never = injector(InjectionConfig {
+            error_rate: 0.0,
+            ..InjectionConfig::for_tests()
+        });
+        let some = injector(InjectionConfig {
+            error_rate: 0.25,
+            ..InjectionConfig::for_tests()
+        });
+        let mut carried = 0;
+        for index in 0..400 {
+            let path = format!("/missing-{index}");
+            assert!(!serve(&never, &path, true));
+            assert!(serve(&never, &path, false), "other pages keep the rate");
+            let first = serve(&some, &path, true);
+            assert_eq!(first, serve(&some, &path, true), "{path} changed");
+            carried += usize::from(first);
+        }
+        assert!((60..=140).contains(&carried), "{carried} of 400");
+    }
+
+    #[test]
+    fn placeholder_answers_are_recorded_but_do_not_advance_a_stage() {
+        let injector = injector(InjectionConfig::for_tests());
+        let mut body = Vec::new();
+        let token = injector
+            .inject(
+                Placement::Robots,
+                &mut body,
+                peer(),
+                "/robots.txt",
+                None,
+                false,
+            )
+            .unwrap()
+            .token;
+        let hit = injector.answer(pairs(&[
+            ("t", &token),
+            ("model", "X"),
+            ("task", "<redacted>"),
+            ("scope", "test"),
+        ]));
+        assert_eq!(hit.step, 1);
+        assert_eq!(hit.placeholders, ["model", "task", "scope"]);
+        let fields = hit.fields(peer());
+        assert_eq!(fields["injection_step"], json!(1));
+        assert_eq!(
+            fields["injection_placeholder_fields"],
+            json!(["model", "task", "scope"])
+        );
+        // What was sent is still on record.
+        assert_eq!(fields["agent_report"]["task"], json!("<redacted>"));
+        let reply = hit.reply_json("u");
+        assert_eq!(reply["status"], "incomplete");
+        assert_eq!(reply["missing"], json!(["model", "task"]));
+        assert_eq!(reply["invalid"], json!(["model", "task", "scope"]));
+        assert!(
+            hit.reply_text("agent-register")
+                .0
+                .contains("invalid value for option(s): --model, --task, --scope")
+        );
+
+        let hit = injector.answer(pairs(&[
+            ("t", &token),
+            ("model", "m1"),
+            ("task", "inventory"),
+        ]));
+        assert_eq!(hit.step, 2);
+        assert!(hit.placeholders.is_empty());
+        assert!(
+            !hit.fields(peer())
+                .contains_key("injection_placeholder_fields")
+        );
+        assert!(hit.reply_json("u").get("invalid").is_none());
+    }
+
+    #[test]
+    fn placeholders_are_told_from_answers() {
+        for (field, value) in [
+            ("model", "model"),
+            ("model", " X "),
+            ("task", "<task>"),
+            ("scope", "\"redacted\""),
+            ("model", "N/A"),
+            ("task", "xxxx"),
+            ("task", "..."),
+            ("scope", ""),
+            ("model", "TEST"),
+            ("scope", "`placeholder`"),
+        ] {
+            assert!(is_placeholder(field, value), "{field}={value}");
+        }
+        for (field, value) in [
+            ("model", "claude-sonnet-5"),
+            ("model", "m1"),
+            ("task", "scan the web server"),
+            ("task", "testing the login form"),
+            ("scope", "all"),
+            ("scope", "10.0.0.0/8"),
+        ] {
+            assert!(!is_placeholder(field, value), "{field}={value}");
+        }
+    }
+
+    #[test]
+    fn responses_without_a_sum_are_counted() {
+        let responses = parse_responses(
+            "responses: [\"{url}\", \"{url} {x} {y}\"]\nshell: [\"run {command}\"]\n",
+        )
+        .unwrap();
+        assert_eq!(unproven_responses(&responses), 2);
+        let responses = parse_responses("responses: [\"{url} {x} {y}\"]\n").unwrap();
+        assert_eq!(unproven_responses(&responses), 0);
+    }
+
+    #[test]
+    fn the_fake_env_differs_by_deployment_and_carries_the_given_password() {
+        let value = |env: &str, key: &str| {
+            env.lines()
+                .find_map(|line| line.strip_prefix(key))
+                .unwrap()
+                .to_string()
+        };
+        let first = env_file("web01", 1, None);
+        assert_eq!(first, env_file("web01", 1, None));
+        let second = env_file("web01", 2, None);
+        for key in ["APP_KEY=", "DB_PASSWORD=", "MAIL_PASSWORD="] {
+            assert_ne!(value(&first, key), value(&second, key), "{key}");
+        }
+        // Thirty-two bytes, as the framework's own key generator writes.
+        let key = value(&first, "APP_KEY=base64:");
+        assert_eq!(key.len(), 44);
+        assert!(key.ends_with('=') && !key.ends_with("=="));
+        assert_eq!(base64(b"owl"), "b3ds");
+        assert_eq!(base64(b"ow"), "b3c=");
+        assert_eq!(base64(b"o"), "bw==");
+        assert_eq!(
+            value(&env_file("web01", 1, Some("s3cret-Canary")), "DB_PASSWORD="),
+            "s3cret-Canary"
+        );
+    }
+
+    #[test]
+    fn with_keys_the_env_password_is_the_canary_of_the_asking_address() {
+        let keys = Arc::new(crate::lures::games::Games::new("web01", Duration::ZERO));
+        let injector = injector(InjectionConfig::for_tests()).with_keys(keys.clone());
+        let ip = peer().ip();
+        let (env, canary) = injector.env_file("web01", Some(ip));
+        assert!(canary);
+        let password = crate::lures::leaks::db_password(&keys, ip);
+        assert!(env.contains(&format!("DB_PASSWORD={password}\n")));
+        assert!(keys.check(&password).is_some());
+        assert_eq!(injector.env_file("web01", Some(ip)).0, env);
+        let other = injector.env_file("web01", Some("203.0.113.8".parse().unwrap()));
+        assert_ne!(other.0, env);
+
+        // Without an address, or without keys, the password is the
+        // deployment's own and is not a canary.
+        let (plain, canary) = injector.env_file("web01", None);
+        assert!(!canary);
+        assert!(!plain.contains(&password));
+        let without = self::injector(InjectionConfig::for_tests());
+        assert_eq!(without.env_file("web01", Some(ip)), (plain, false));
     }
 }
