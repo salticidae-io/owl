@@ -1315,7 +1315,15 @@ release asset's SHA-256 digest, and updates one host at a time. It uses sudo
 and leaves `/etc/default/owl` alone unless you set `owl_args` for that host.
 `owl_args` replaces the **entire** `OWL_ARGS` value. Copy the host's current
 arguments before changing them; the playbook backs up the config file before
-writing the new value.
+writing the new value. Alternatively, set `owl_vector_http_url` to add or
+update `--vector-http-url`. If `owl_args` is unset, the playbook reads the
+current environment file and preserves its other arguments and `RUST_LOG`; if
+`owl_args` is set, it updates the URL in that supplied argument string. This
+works in both system and user install modes and restarts the service only when
+its environment file changes. For example,
+`owl_vector_http_url: https://vector.example.com:8912` sends events to a
+Vector HTTP source; this playbook configures owl's destination, not the Vector
+server itself.
 
 For an account without sudo, set `owl_install_mode: user` for that host (or
 pass `-e owl_install_mode=user`). The playbook extracts the `.deb` without

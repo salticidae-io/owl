@@ -189,6 +189,12 @@
     path: "{{ owl_user_home }}/.config/owl/owl.env"
   register: owl_user_env_file
 
+- name: Add Vector HTTP output to user-mode owl arguments when configured
+  ansible.builtin.include_tasks: vector.yml
+  vars:
+    owl_env_file: "{{ owl_user_home }}/.config/owl/owl.env"
+    owl_env_default_args: "{{ owl_user_default_args }}"
+
 - name: Configure the user environment when explicit arguments are provided
   ansible.builtin.template:
     src: "{{ playbook_dir }}/templates/owl-user.env.j2"
