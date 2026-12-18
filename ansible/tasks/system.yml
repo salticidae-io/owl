@@ -106,6 +106,12 @@
     owl_env_file: /etc/default/owl
     owl_env_default_args: ""
 
+- name: Configure selected owl services when provided
+  ansible.builtin.include_tasks: services.yml
+  vars:
+    owl_env_file: /etc/default/owl
+    owl_env_default_args: ""
+
 - name: Configure owl when explicit arguments are provided
   ansible.builtin.template:
     src: "{{ playbook_dir }}/templates/owl.default.j2"

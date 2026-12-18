@@ -195,6 +195,12 @@
     owl_env_file: "{{ owl_user_home }}/.config/owl/owl.env"
     owl_env_default_args: "{{ owl_user_default_args }}"
 
+- name: Configure selected user-mode owl services when provided
+  ansible.builtin.include_tasks: services.yml
+  vars:
+    owl_env_file: "{{ owl_user_home }}/.config/owl/owl.env"
+    owl_env_default_args: "{{ owl_user_default_args }}"
+
 - name: Configure the user environment when explicit arguments are provided
   ansible.builtin.template:
     src: "{{ playbook_dir }}/templates/owl-user.env.j2"

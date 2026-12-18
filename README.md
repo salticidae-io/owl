@@ -1325,6 +1325,19 @@ its environment file changes. For example,
 Vector HTTP source; this playbook configures owl's destination, not the Vector
 server itself.
 
+Set `owl_services` per host to choose its enabled listeners, for example
+`owl_services: [http, https, mysql, redis]`. The list is an allowlist for the
+managed services: the playbook adds `--service` for each listed name and
+`--no-service` for every other managed service, replacing existing toggles
+while preserving unrelated arguments and listen-address options. Supported
+names are `mysql`, `http`, `https`, `imap`, `imaps`, `smtp`, `submission`,
+`smtps`, `netbios`, `netbios-ns`, `rdp`, `docker`, `redis`, `jupyter`, `ray`,
+`telnet`, `ollama` and `kube`. SSH is not included and remains enabled. If
+`owl_services` is unset, the playbook leaves service toggles alone. User-mode
+hosts may only enable Telnet with an explicit `--telnet-listen` port from 1024
+to 65535. The local inventory uses a different, fixed subset for each host;
+set the list you want in your own inventory.
+
 For an account without sudo, set `owl_install_mode: user` for that host (or
 pass `-e owl_install_mode=user`). The playbook extracts the `.deb` without
 installing it, puts the binary in `~/.local/bin/owl`, stores state in

@@ -36,6 +36,8 @@ all:
         honeypot-two:
           ansible_host: 192.0.2.11
           # Enable capture selectively by adding --capture-downloads to this host's full args.
+          # Optionally choose this host's listeners; all other optional services are disabled.
+          # owl_services: [http, https, mysql, redis, netbios]
         unprivileged-example:
           ansible_host: 192.0.2.12
           ansible_user: owl
