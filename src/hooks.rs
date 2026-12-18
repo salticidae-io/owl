@@ -517,6 +517,10 @@ mod tests {
                             Err(error) => panic!("accept test hook request: {error}"),
                         }
                     };
+                    // BSD/macOS accepted sockets inherit the listener's O_NONBLOCK.
+                    stream
+                        .set_nonblocking(false)
+                        .expect("set blocking test stream");
                     stream
                         .set_read_timeout(Some(Duration::from_secs(2)))
                         .expect("set test stream timeout");
