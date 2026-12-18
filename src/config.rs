@@ -130,11 +130,14 @@ pub struct Config {
     pub no_submission: bool,
     pub netbios_listen: SocketAddr,
     pub netbios_ns_listen: SocketAddr,
+    pub dns_listen: SocketAddr,
+    pub dns_zone: Option<String>,
     pub rdp_listen: SocketAddr,
     /// Silent TCP port for load-balancer health checks (see `health`).
     pub health_listen: Option<SocketAddr>,
     pub no_netbios: bool,
     pub no_netbios_ns: bool,
+    pub no_dns: bool,
     pub no_rdp: bool,
     pub persona_kind: PersonaKind,
     pub persona_seed: Option<String>,
@@ -198,6 +201,7 @@ struct FileConfig {
     submission: Option<ServiceFileConfig>,
     netbios: Option<ServiceFileConfig>,
     netbios_ns: Option<ServiceFileConfig>,
+    dns: Option<DnsFileConfig>,
     rdp: Option<ServiceFileConfig>,
     health: Option<HealthFileConfig>,
     persona: Option<PersonaFileConfig>,
@@ -309,6 +313,14 @@ struct ServiceFileConfig {
 #[serde(deny_unknown_fields)]
 struct HealthFileConfig {
     listen: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DnsFileConfig {
+    enabled: Option<bool>,
+    listen: Option<String>,
+    zone: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -605,6 +617,10 @@ pub struct Cli {
     #[arg(long)]
     netbios_ns_listen: Option<SocketAddr>,
     #[arg(long)]
+    dns_listen: Option<SocketAddr>,
+    #[arg(long)]
+    dns_zone: Option<String>,
+    #[arg(long)]
     rdp_listen: Option<SocketAddr>,
     /// Silent TCP port for load-balancer health checks; logs nothing (off by default)
     #[arg(long)]
@@ -617,6 +633,10 @@ pub struct Cli {
     netbios_ns: bool,
     #[arg(long = "no-netbios-ns", action = clap::ArgAction::SetTrue, overrides_with = "netbios_ns")]
     no_netbios_ns: bool,
+    #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_dns")]
+    dns: bool,
+    #[arg(long = "no-dns", action = clap::ArgAction::SetTrue, overrides_with = "dns")]
+    no_dns: bool,
     #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "no_rdp")]
     rdp: bool,
     #[arg(long = "no-rdp", action = clap::ArgAction::SetTrue, overrides_with = "rdp")]
@@ -835,6 +855,9 @@ impl Config {
         let mut no_submission = false;
         let mut netbios_listen = "0.0.0.0:1139".parse().expect("static socket address");
         let mut netbios_ns_listen = "0.0.0.0:1137".parse().expect("static socket address");
+        let mut dns_listen = "0.0.0.0:1053".parse().expect("static socket address");
+        let mut dns_zone = None;
+        let mut no_dns = true;
         let mut rdp_listen = "0.0.0.0:3389".parse().expect("static socket address");
         let mut health_listen = None;
         let mut no_netbios = false;
@@ -1081,6 +1104,15 @@ impl Config {
                         *listen = parse_socket(&value, &format!("{name}.listen"))?;
                     }
                 }
+            }
+            if let Some(dns) = file.dns {
+                if let Some(value) = dns.enabled {
+                    no_dns = !value;
+                }
+                if let Some(value) = dns.listen {
+                    dns_listen = parse_socket(&value, "dns.listen")?;
+                }
+                dns_zone = dns.zone.or(dns_zone);
             }
             for (section, name, enabled, listen) in [
                 (
@@ -1460,6 +1492,10 @@ impl Config {
         if let Some(value) = cli.netbios_ns_listen {
             netbios_ns_listen = value;
         }
+        if let Some(value) = cli.dns_listen {
+            dns_listen = value;
+        }
+        dns_zone = cli.dns_zone.or(dns_zone);
         if let Some(value) = cli.rdp_listen {
             rdp_listen = value;
         }
@@ -1477,6 +1513,12 @@ impl Config {
         }
         if cli.no_netbios_ns {
             no_netbios_ns = true;
+        }
+        if cli.dns {
+            no_dns = false;
+        }
+        if cli.no_dns {
+            no_dns = true;
         }
         if cli.rdp {
             no_rdp = false;
@@ -1718,6 +1760,9 @@ impl Config {
                 validate_http_header(name, value)?;
             }
         }
+        if let Some(zone) = &dns_zone {
+            validate_dns_zone(zone)?;
+        }
         let http_injection = if injection_enabled {
             if !(injection.rate.is_finite() && injection.rate > 0.0 && injection.rate <= 1.0) {
                 return Err("HTTP injection rate must be greater than 0 and at most 1".into());
@@ -1822,10 +1867,13 @@ impl Config {
             no_submission,
             netbios_listen,
             netbios_ns_listen,
+            dns_listen,
+            dns_zone,
             rdp_listen,
             health_listen,
             no_netbios,
             no_netbios_ns,
+            no_dns,
             no_rdp,
             persona_seed,
             persona_randomize,
@@ -1897,6 +1945,14 @@ fn validate_decoy_host(host: &str) -> Result<(), String> {
             "decoys.callback_host must be a hostname or IP address, got {host}"
         ))
     }
+}
+
+fn validate_dns_zone(zone: &str) -> Result<(), String> {
+    if zone.parse::<IpAddr>().is_ok() {
+        return Err("dns.zone must be a DNS hostname, not an IP address".into());
+    }
+    validate_decoy_host(zone)
+        .map_err(|_| format!("dns.zone must be a valid hostname, got {zone:?}"))
 }
 
 fn parse_hooks_config(file: HooksFileConfig, config_path: &Path) -> Result<HooksConfig, String> {
@@ -2003,6 +2059,8 @@ impl Config {
         add(!self.no_submission, self.submission_listen, Proto::Tcp);
         add(!self.no_netbios, self.netbios_listen, Proto::Tcp);
         add(!self.no_netbios_ns, self.netbios_ns_listen, Proto::Udp);
+        add(!self.no_dns, self.dns_listen, Proto::Udp);
+        add(!self.no_dns, self.dns_listen, Proto::Tcp);
         add(!self.no_rdp, self.rdp_listen, Proto::Tcp);
         add(!self.no_docker, self.docker_listen, Proto::Tcp);
         add(!self.no_redis, self.redis_listen, Proto::Tcp);
@@ -2314,6 +2372,63 @@ mod tests {
         let config =
             Config::parse_args(["owl", "--mysql", "--no-mysql"].map(str::to_string)).unwrap();
         assert!(config.no_mysql);
+
+        let config = Config::parse_args(["owl", "--dns", "--no-dns"].map(str::to_string)).unwrap();
+        assert!(config.no_dns);
+        let config = Config::parse_args(["owl", "--no-dns", "--dns"].map(str::to_string)).unwrap();
+        assert!(!config.no_dns);
+    }
+
+    #[test]
+    fn dns_is_disabled_by_default_and_cli_and_yaml_are_configurable() {
+        let defaults = Config::parse_args(["owl"].map(str::to_string)).unwrap();
+        assert!(defaults.no_dns);
+        assert_eq!(defaults.dns_listen.to_string(), "0.0.0.0:1053");
+        assert!(defaults.dns_zone.is_none());
+
+        let enabled = Config::parse_args(
+            [
+                "owl",
+                "--dns",
+                "--dns-listen",
+                "127.0.0.1:5300",
+                "--dns-zone",
+                "corp.example.test",
+            ]
+            .map(str::to_string),
+        )
+        .unwrap();
+        assert!(!enabled.no_dns);
+        assert_eq!(enabled.dns_listen.to_string(), "127.0.0.1:5300");
+        assert_eq!(enabled.dns_zone.as_deref(), Some("corp.example.test"));
+        assert!(enabled.reserved_ports().contains(&(5300, Proto::Udp)));
+        assert!(enabled.reserved_ports().contains(&(5300, Proto::Tcp)));
+
+        let from_yaml = parse_yaml(
+            "dns:\n  enabled: true\n  listen: 127.0.0.1:5301\n  zone: yaml.example.test\n",
+            &["--dns-zone", "cli.example.test"],
+        )
+        .unwrap();
+        assert!(!from_yaml.no_dns);
+        assert_eq!(from_yaml.dns_listen.to_string(), "127.0.0.1:5301");
+        assert_eq!(from_yaml.dns_zone.as_deref(), Some("cli.example.test"));
+        let disabled = parse_yaml("dns:\n  enabled: true\n", &["--no-dns"]).unwrap();
+        assert!(disabled.no_dns);
+    }
+
+    #[test]
+    fn dns_zone_requires_a_valid_hostname() {
+        for invalid in [
+            "192.0.2.1",
+            "bad_name.example.test",
+            "-bad.example.test",
+            "bad..test",
+        ] {
+            let option = format!("--dns-zone={invalid}");
+            let error = Config::parse_args(["owl".to_string(), option]).unwrap_err();
+            assert!(error.contains("dns.zone"), "{invalid}: {error}");
+        }
+        assert!(parse_yaml("dns:\n  extra: true\n", &[]).is_err());
     }
 
     #[test]

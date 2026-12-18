@@ -28,7 +28,7 @@ use lures::{decoys, desk, games, injection, loot, pivot, sqli, trail};
 use persona::Persona;
 use russh::keys::{Algorithm, PrivateKey, PublicKeyBase64, decode_secret_key};
 use services::mail::{imap, smtp};
-use services::{docker, jupyter, mail, mysql, netbios, ports, rdp, redis, ssh, telnet, web};
+use services::{dns, docker, jupyter, mail, mysql, netbios, ports, rdp, redis, ssh, telnet, web};
 use shell::gpu;
 use std::borrow::Cow;
 use std::error::Error;
@@ -93,6 +93,12 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         None
     } else {
         Some(UdpSocket::bind(config.netbios_ns_listen).await?)
+    };
+    let (dns_udp_socket, dns_tcp_listener) = if config.no_dns {
+        (None, None)
+    } else {
+        let (udp, tcp) = dns::bind(config.dns_listen).await?;
+        (Some(udp), Some(tcp))
     };
     let rdp_listener = bind_optional(config.no_rdp, config.rdp_listen).await?;
     let docker_listener = bind_optional(config.no_docker, config.docker_listen).await?;
@@ -537,6 +543,30 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         }
         Ok::<(), Box<dyn Error>>(())
     };
+    let dns_events = events.clone();
+    let dns_zone_name = config.dns_zone.clone().unwrap_or_else(|| {
+        if config.hostname.contains('.') {
+            config.hostname.clone()
+        } else {
+            format!("{}.localdomain", config.hostname)
+        }
+    });
+    let dns_zone = dns::Zone::new(
+        &dns_zone_name,
+        config.dns_listen.ip(),
+        &persona.os_id,
+        &persona.os_name,
+        &persona.os_version_id,
+    );
+    let dns_settings = dns::Settings::new(dns_zone, dns_events);
+    let dns_future = async move {
+        if let (Some(udp), Some(tcp)) = (dns_udp_socket, dns_tcp_listener) {
+            dns::serve(udp, tcp, dns_settings).await?;
+        } else {
+            std::future::pending::<()>().await;
+        }
+        Ok::<(), Box<dyn Error>>(())
+    };
 
     let tls_setup = if config.needs_tls() {
         Some(tls::configure(&config).await?)
@@ -758,6 +788,7 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         smtps_future,
         netbios_future,
         netbios_ns_future,
+        dns_future,
         rdp_future,
         health_future,
         random_ports_future

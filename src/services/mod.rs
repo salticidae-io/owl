@@ -1,3 +1,4 @@
+pub(crate) mod dns;
 pub(crate) mod docker;
 pub(crate) mod jupyter;
 pub(crate) mod mail;

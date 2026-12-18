@@ -22,6 +22,7 @@ prefix.
 | SMTPS   | `4465`       | The same Postfix over implicit TLS, as on port 465, also relaying only after `AUTH` |
 | NetBIOS session | `1139` | NetBIOS session requests and SMB1/SMB2 negotiate metadata |
 | NetBIOS name service | `1137/udp` | NBNS name and node-status responses |
+| DNS | `1053/udp`, `1053/tcp` | Authoritative-only fake zone with host records and query logging (off by default) |
 | RDP | `3389` | X.224 negotiation over TLS, with client metadata and CredSSP/NTLM message-type logging; standard RDP security handshake metadata for clients without TLS |
 
 ### Optional protocol emulations
@@ -35,6 +36,20 @@ Ray jobs and Redis replication or module loads are never executed, started or
 connected to. Docker release details and host resources follow the selected
 persona and fake-GPU setting; Redis `INFO` reports persona-specific system data
 and a per-process run ID.
+
+The optional DNS service is enabled with `--dns` (or `dns.enabled: true` in
+YAML); `--no-dns` disables it. It listens on UDP and TCP at `0.0.0.0:1053` by
+default, or at `--dns-listen` / `dns.listen`. Its zone defaults to the same
+hostname-derived domain used by the mail service; set `--dns-zone` or
+`dns.zone` to override it. It answers only for that zone, refuses other names,
+does not recurse, and logs questions as `dns_query` events. Small fake A, NS,
+MX, SOA and TXT records are generated deterministically for each zone. TCP
+AXFR/IXFR requests are logged as `dns_axfr` and return the bait zone; UDP
+transfers are refused. `version.bind` and `hostname.bind` return the persona's
+BIND version except for RouterOS personas. UDP answers are capped at 512 bytes
+unless EDNS is used, then at 1232 bytes, and per-source rate limiting is
+applied. Listening on port 53 requires root/capability or port forwarding, so
+the default uses an unprivileged port.
 
 Anything a client submits keeps it waiting. A Ray job sits in `PENDING` for a
 few seconds, then stays `RUNNING` forever. Its status, job-list entry and log
@@ -161,6 +176,12 @@ body structure, full bodies, header fields and partial ranges), `SEARCH`,
 `STORE`, `COPY`, `MOVE`, `EXPUNGE`, `APPEND`, `CREATE`/`DELETE`/`RENAME`,
 `IDLE` and the `UID` variants. As with the shell, changes only exist for that
 session.
+
+Message details are generated deterministically from the configured hostname,
+the active persona's NetBIOS name and MAC address, and the login address. The
+same account on the same host and persona sees the same content on later logins;
+other accounts or a rotated persona get different details. Message dates remain
+relative to the current time.
 
 ### Authentication policy
 
