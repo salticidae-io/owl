@@ -172,6 +172,12 @@
         - owl_fwknop_enabled | default(false) | bool
         - (owl_install_mode | default('system')) == 'system'
 
+    - name: Configure unattended package upgrades
+      ansible.builtin.include_tasks: tasks/unattended_upgrades.yml
+      when:
+        - (owl_install_mode | default('system')) == 'system'
+        - owl_unattended_upgrades | default(true) | bool
+
   handlers:
     - name: Restart owl (system)
       ansible.builtin.systemd:
@@ -203,3 +209,12 @@
         state: restarted
         daemon_reload: true
       when: owl_fwknop_close_port | default(true) | bool
+
+    - name: Restart apt package update timers
+      ansible.builtin.systemd:
+        name: "{{ item }}.timer"
+        state: restarted
+        daemon_reload: true
+      loop:
+        - apt-daily
+        - apt-daily-upgrade

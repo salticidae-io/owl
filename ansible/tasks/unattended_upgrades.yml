@@ -1,0 +1,104 @@
+---
+- name: Install unattended-upgrades
+  ansible.builtin.apt:
+    name: unattended-upgrades
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+    lock_timeout: 300
+
+- name: Configure apt periodic package updates
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/20auto-upgrades
+    content: |
+      APT::Periodic::Update-Package-Lists "always";
+      APT::Periodic::Unattended-Upgrade "always";
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Configure unattended-upgrades for all apt origins
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/52owl-unattended-upgrades
+    content: |
+      #clear Unattended-Upgrade::Origins-Pattern;
+      Unattended-Upgrade::Origins-Pattern {
+        "origin=*";
+      };
+      Dpkg::Options {
+        "--force-confdef";
+        "--force-confold";
+      };
+      Unattended-Upgrade::MinimalSteps "true";
+      Unattended-Upgrade::Remove-Unused-Dependencies "true";
+      Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+      Unattended-Upgrade::Automatic-Reboot "{{ owl_unattended_upgrades_automatic_reboot | default(false) | bool | ternary('true', 'false') }}";
+      APT::Get::Always-Include-Phased-Updates "true";
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Create apt timer override directories
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ item }}.timer.d"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - apt-daily
+    - apt-daily-upgrade
+
+- name: Run apt timers hourly with a short random delay
+  ansible.builtin.copy:
+    dest: "/etc/systemd/system/{{ item }}.timer.d/override.conf"
+    content: |
+      [Timer]
+      OnCalendar=
+      OnCalendar=hourly
+      RandomizedDelaySec=300
+      Persistent=true
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - apt-daily
+    - apt-daily-upgrade
+  notify: Restart apt package update timers
+
+- name: Apply apt timer changes immediately
+  ansible.builtin.meta: flush_handlers
+
+- name: Validate the effective apt unattended-upgrades configuration
+  ansible.builtin.command:
+    argv:
+      - apt-config
+      - dump
+  register: owl_apt_config_dump
+  changed_when: false
+
+- name: Require the intended unattended-upgrades configuration
+  ansible.builtin.assert:
+    that:
+      - >-
+        owl_apt_config_dump.stdout is search('APT::Periodic::Update-Package-Lists "always";')
+      - >-
+        owl_apt_config_dump.stdout is search('APT::Periodic::Unattended-Upgrade "always";')
+      - >-
+        owl_apt_config_dump.stdout is search('Unattended-Upgrade::Origins-Pattern:: "origin=\*";')
+      - >-
+        owl_apt_config_dump.stdout is search('DPkg::Options:: "--force-confdef";')
+      - >-
+        owl_apt_config_dump.stdout is search('DPkg::Options:: "--force-confold";')
+      - >-
+        owl_apt_config_dump.stdout is search('APT::Get::Always-Include-Phased-Updates "true";')
+    fail_msg: "apt-config did not load the expected owl unattended-upgrades policy."
+
+- name: Enable and start the apt package update timers
+  ansible.builtin.systemd:
+    name: "{{ item }}.timer"
+    enabled: true
+    state: started
+  loop:
+    - apt-daily
+    - apt-daily-upgrade
