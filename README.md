@@ -1359,6 +1359,15 @@ hosts may only enable Telnet with an explicit `--telnet-listen` port from 1024
 to 65535. The local inventory uses a different, fixed subset for each host;
 set the list you want in your own inventory.
 
+System-mode hosts also install and enable `unattended-upgrades` by default.
+Package lists and upgrades run hourly, with up to a five-minute randomized
+delay, and packages from **all configured apt origins** are eligible. This
+includes third-party repositories, so review their trust and package policies.
+Set `owl_unattended_upgrades: false` to opt out. Automatic reboots are disabled
+by default; set `owl_unattended_upgrades_automatic_reboot: true` only if
+rebooting a host after an update is acceptable. This configuration is skipped
+for user-mode hosts.
+
 For an account without sudo, set `owl_install_mode: user` for that host (or
 pass `-e owl_install_mode=user`). The playbook extracts the `.deb` without
 installing it, puts the binary in `~/.local/bin/owl`, stores state in

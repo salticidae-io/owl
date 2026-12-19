@@ -6,6 +6,10 @@ all:
     owl_version: latest
     # Optional HTTP endpoint for forwarding owl events to Vector.
     # owl_vector_http_url: https://vector.example.com:8912
+    # System-mode hosts install updates from all apt origins hourly by default.
+    # owl_unattended_upgrades: false
+    # Reboot automatically when an upgrade requires it (off by default).
+    # owl_unattended_upgrades_automatic_reboot: true
   children:
     owl:
       hosts:
