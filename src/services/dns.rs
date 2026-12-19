@@ -21,7 +21,7 @@ const UDP_RATE_BURST: f64 = 10.0;
 const UDP_RATE_PER_SECOND: f64 = 1.0;
 const MAX_RATE_LIMIT_IPS: usize = 4096;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
-const UDP_MAX_SIZE: usize = 1232;
+const UDP_MAX_SIZE: u16 = 1232;
 
 const TYPE_A: u16 = 1;
 const TYPE_NS: u16 = 2;
@@ -762,7 +762,9 @@ fn build_response(
 
     let max_size = match transport {
         Transport::Tcp => MAX_DNS_MESSAGE,
-        Transport::Udp => usize::from(query.edns_size.unwrap_or(512)).min(UDP_MAX_SIZE),
+        Transport::Udp => {
+            usize::from(query.edns_size.unwrap_or(512)).min(usize::from(UDP_MAX_SIZE))
+        }
     };
     let mut answer_count = 0u16;
     let mut authority_count = 0u16;
@@ -898,6 +900,44 @@ mod tests {
             .expect("parseable query should receive a response")
     }
 
+    fn assert_well_formed_opt_response(packet: &[u8]) {
+        let question_count = usize::from(read_u16(packet, 4).unwrap());
+        let counts = [
+            usize::from(read_u16(packet, 6).unwrap()),
+            usize::from(read_u16(packet, 8).unwrap()),
+            usize::from(read_u16(packet, 10).unwrap()),
+        ];
+        let mut cursor = HEADER_LEN;
+        for _ in 0..question_count {
+            let (_, end) = decode_name(packet, cursor).unwrap();
+            cursor = end + 4;
+        }
+
+        let mut opt = None;
+        for (section, count) in counts.into_iter().enumerate() {
+            for _ in 0..count {
+                let record_start = cursor;
+                let (_, name_end) = decode_name(packet, cursor).unwrap();
+                let rr_type = read_u16(packet, name_end).unwrap();
+                let class = read_u16(packet, name_end + 2).unwrap();
+                let ttl = read_u32(packet, name_end + 4).unwrap();
+                let rdlength = usize::from(read_u16(packet, name_end + 8).unwrap());
+                cursor = name_end + 10 + rdlength;
+                assert!(cursor <= packet.len());
+                if section == 2 && rr_type == TYPE_OPT {
+                    opt = Some((record_start, cursor, class, ttl, rdlength));
+                }
+            }
+        }
+
+        assert_eq!(cursor, packet.len(), "DNS response has trailing bytes");
+        let (start, end, payload_size, ttl, rdlength) = opt.expect("additional OPT record");
+        assert_eq!(end - start, 11);
+        assert_eq!(payload_size, 1232);
+        assert_eq!(ttl, 0);
+        assert_eq!(rdlength, 0);
+    }
+
     fn rdata(packet: &[u8], section_index: usize) -> &[u8] {
         let (owner, mut cursor) = decode_name(packet, HEADER_LEN).unwrap();
         assert!(!owner.is_empty());
@@ -952,6 +992,20 @@ mod tests {
     }
 
     #[test]
+    fn edns_opt_record_is_well_formed_for_answers_and_refusals() {
+        let zone = zone();
+        for (name, expected_rcode, expected_answers) in
+            [("www.example.test", 0, 1), ("dreamhost.com", 5, 0)]
+        {
+            let request = query_with_class(name, TYPE_A, CLASS_IN, true);
+            let response = answer(&request, &zone);
+            assert_eq!(read_u16(&response, 2).unwrap() & 0x000f, expected_rcode);
+            assert_eq!(read_u16(&response, 6).unwrap(), expected_answers);
+            assert_well_formed_opt_response(&response);
+        }
+    }
+
+    #[test]
     fn any_returns_a_minimal_hinfo_record() {
         let response = answer(&query("example.test", TYPE_ANY), &zone());
         assert_eq!(u16::from_be_bytes([response[6], response[7]]), 1);
@@ -1001,7 +1055,7 @@ mod tests {
             parse_message(&query_with_class("example.test", TYPE_A, CLASS_IN, true)).unwrap();
         let (response, _) =
             build_response(&edns_query, Transport::Udp, 0, vec![huge], Vec::new(), true);
-        assert!(response.len() <= UDP_MAX_SIZE);
+        assert!(response.len() <= usize::from(UDP_MAX_SIZE));
         assert_ne!(u16::from_be_bytes([response[2], response[3]]) & 0x0200, 0);
         assert_eq!(u16::from_be_bytes([response[10], response[11]]), 1);
     }
