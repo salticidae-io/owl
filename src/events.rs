@@ -399,6 +399,8 @@ pub(crate) fn service_for(kind: &str, fields: &Map<String, Value>) -> String {
         "rdp"
     } else if kind.starts_with("netbios_") {
         "netbios"
+    } else if kind.starts_with("dns_") {
+        "dns"
     } else if kind.starts_with("http_") {
         if fields.get("tls").and_then(Value::as_bool) == Some(true) {
             "https"
@@ -1081,6 +1083,8 @@ mod tests {
             ("telnet_auth", "telnet"),
             ("telnet_command", "telnet"),
             ("telnet_download", "telnet"),
+            ("dns_query", "dns"),
+            ("dns_axfr", "dns"),
             ("docker_request", "docker"),
             ("docker_container_create", "docker"),
             ("redis_command", "redis"),
